@@ -1,0 +1,86 @@
+name: firmware
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+    working-directory: firmware
+
+jobs:
+  # the images for the core; sizes in the log
+  rv32:
+    runs-on: ubuntu-latest
+    container: ubuntu:26.04      # gcc-riscv64-unknown-elf 14.2, picolibc 1.8.10: what the README names
+    timeout-minutes: 30
+    steps:
+      - name: Tools
+        working-directory: /
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends ca-certificates git make gcc g++ cmake ninja-build python3 python3-yaml \
+            python3-cryptography gcc-riscv64-unknown-elf picolibc-riscv64-unknown-elf
+      - uses: actions/checkout@v7
+        with:
+          submodules: recursive
+      - run: git config --global --add safe.directory '*'
+      - run: make otrcp-libs
+      - run: make rv32 rv32-otrcp native-otrcp
+      - name: Variants
+        run: |
+          variant() { mkdir -p build-$1; ln -sfn ../build/otrcp-libs-rv32 build-$1/otrcp-libs-rv32; }
+          variant lwip;  make rv32 rv32-otrcp OUT=$PWD/build-lwip LWIP=1 MDNS=1 MDNS_SERVICES="_bt-hci._udp:5002"
+          variant rfcat; make rv32-otrcp OUT=$PWD/build-rfcat RFCAT=1
+          variant wdt;   make rv32 rv32-otrcp OUT=$PWD/build-wdt WDT_FEED=1
+          make rv32 OUT=$PWD/build-sw AES=sw
+          variant full;  make rv32-otrcp OUT=$PWD/build-full CORESTAT=1 MBOX_CHUNK=16 STAGE=2 PLAIN_FIT=1 TX_FIT="25 450"
+      - name: Benches on the instruction-set simulator
+        run: |
+          make rpa-bench
+          make otrcp-bench
+          make lwip-bench OUT=$PWD/build-lwip LWIP=1 MDNS=1 MDNS_SERVICES="_etherbone._udp:60368 _litex._udp:1234 _bt-hci._udp:5002 _spinel._udp:5003"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: firmware
+          path: firmware/build*/rv32*/*.bin
+
+  # the firmware as a host process, on a simulated SoC and a simulated air
+  native:
+    runs-on: ubuntu-latest
+    container: ubuntu:26.04
+    timeout-minutes: 30
+    steps:
+      - name: Tools
+        working-directory: /
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends ca-certificates git make gcc g++ cmake ninja-build python3-venv
+          python3 -m venv /opt/venv
+          /opt/venv/bin/pip install pyyaml cryptography bumble==0.0.236
+          echo /opt/venv/bin >> "$GITHUB_PATH"
+      - uses: actions/checkout@v7
+        with:
+          submodules: recursive
+      - run: git config --global --add safe.directory '*'
+      - run: make native
+      - run: make test txpwr-test enc-test ra-test rfcat-test lonotice-test
+      - run: make smoke silence-smoke
+      - run: make lwip-test LWIP=1 OUT=$PWD/build-lwip
+      - run: make lwip-test LWIP=1 MDNS=1 OUT=$PWD/build-mdns MDNS_SERVICES="_etherbone._udp:60368 _litex._udp:1234 _bt-hci._udp:5002 _spinel._udp:5003"
+      - run: make air-test
+      - name: Core counters, PDUs prepared ahead
+        run: |
+          full() { make "$@" OUT=$PWD/build-full CORESTAT=1 MBOX_CHUNK=16 STAGE=2 PLAIN_FIT=1 TX_FIT="25 450"; }
+          full native
+          full corestat-smoke

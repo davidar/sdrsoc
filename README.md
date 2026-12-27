@@ -1,0 +1,39 @@
+# sdrsoc
+
+A small system-on-chip for a software-defined radio: a soft RISC-V core beside the radio's gateware that runs the
+link layers a PC is too far away for. The gateware does the modulation, the exact timing and the turnarounds; the core
+runs Bluetooth LE's link layer (Apache NimBLE's controller) and OpenThread's radio co-processor in one firmware, and
+the PC runs the host stacks over HCI and Spinel.
+
+This repository holds the firmware (`firmware/`). The gateware of the SoC is to follow. The radio's own signal
+processing blocks are in [amaranth-sdr](https://github.com/davidar/amaranth-sdr).
+
+## Building
+
+```
+git clone --recurse-submodules https://github.com/davidar/sdrsoc
+cd sdrsoc/firmware
+make rv32                        # NimBLE's controller for the core: build/rv32/sdrsoc-ll.bin
+make otrcp-libs rv32-otrcp       # with OpenThread's RCP beside it: build/rv32-ot/nimble-otrcp.bin
+make native smoke air-test       # the same firmware in a host process, on a simulated SoC and a simulated air
+```
+
+On Debian or Ubuntu this needs `gcc-riscv64-unknown-elf`, `picolibc-riscv64-unknown-elf`, `cmake`, `ninja-build`, a
+host `gcc` / `g++`, and for Python `pyyaml`, `cryptography` and `bumble` (the last two for the tests). No FPGA tools are
+needed. `firmware/README.md` has the rest: the hardware contract, build options (board addresses among them: the tree
+carries none), tests, and what has run on air.
+
+## Submodules
+
+| path | what | licence |
+|---|---|---|
+| `firmware/ext/nimble` | [Apache NimBLE](https://github.com/apache/mynewt-nimble) with three opt-in controller hooks and a fix to channel selection algorithm #1, on the branch `sdrsoc-hooks` of [a fork](https://github.com/davidar/mynewt-nimble) | Apache-2.0 |
+| `firmware/ext/openthread` | [OpenThread](https://github.com/openthread/openthread), unmodified | BSD-3-Clause |
+| `firmware/ext/lwip` | [lwIP](https://github.com/lwip-tcpip/lwip) 2.2.1, unmodified (only the `LWIP=1` builds use it) | BSD-3-Clause |
+
+## History and licence
+
+The firmware began as a port inside a NimBLE tree, based on Apache NimBLE commit
+`aadc1b104ab97fce8cd12dfb9baa2f9553e8ebaa`. This repository starts from its state when it moved out of there.
+
+The files in this repository are MIT licensed (`LICENSE`); the submodules keep their own licences.

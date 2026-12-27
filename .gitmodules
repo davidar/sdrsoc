@@ -1,0 +1,12 @@
+[submodule "firmware/ext/nimble"]
+	path = firmware/ext/nimble
+	url = https://github.com/davidar/mynewt-nimble
+	branch = sdrsoc-hooks
+[submodule "firmware/ext/openthread"]
+	path = firmware/ext/openthread
+	url = https://github.com/openthread/openthread
+	shallow = true
+[submodule "firmware/ext/lwip"]
+	path = firmware/ext/lwip
+	url = https://github.com/lwip-tcpip/lwip
+	shallow = true
