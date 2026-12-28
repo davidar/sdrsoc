@@ -1,0 +1,216 @@
+-- SPDX-License-Identifier: MIT
+-- Arithmetic in the model against arithmetic in the netlist's readings. Nothing here knows the netlist.
+from Prim.Native.Nat use bit_and, bit_or, bit_xor, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌, ◌<◌
+from native.Bool use eqb, leb, ltb
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.Path use ap, fun_ext, refl, sym, ◌≡◌, ◌∙◌
+from core.Base use b2n, bit, elem, field
+from core.Alu use cls, cls-is
+from core.Cond use absurd
+from core.Alu use once, shifts
+from core.Rv32 use Cpu, EBREAK, ECALL, W, alt, alu, exec, expand, f3, f7, fetch, goto, imm_b, imm_i, imm_j, imm_u, inv, is_alu, is_base, is_branch, is_jalr, is_load, is_store, legal, misaligned, opb, opc, rd, rs1, rs2, set, shift, step, taken, trap
+
+-- ---- a shift by n places is one place, and n - 1 more
+
+split : (x p : ℕ) → x * (2 * p) ≡ x % 2 ^ 31 * 2 * p + x / 2 ^ 31 * p * 2 ^ 32
+split x p = let e : x ≡ x / 2 ^ 31 * 2 ^ 31 + x % 2 ^ 31 = omega in ap (λ v. v * (2 * p)) e ∙ regroup (x / 2 ^ 31) (x % 2 ^ 31) p
+  where
+    regroup : (q r p : ℕ) → (q * 2 ^ 31 + r) * (2 * p) ≡ r * 2 * p + q * p * 2 ^ 32
+    regroup q r p = grind
+left-one : (x p : ℕ) → x % 2 ^ 31 * 2 * p % 2 ^ 32 ≡ x * (2 * p) % 2 ^ 32
+left-one x p = sym (ap (λ v. v % 2 ^ 32) (split x p) ∙ native.Nat.add-mul-mod_self_right (x % 2 ^ 31 * 2 * p) (x / 2 ^ 31 * p) (2 ^ 32))
+half-neg : (x : ℕ) → x < 2 ^ 32 → bit x 31 ≡ true → inv (1 * 2 ^ 31 + x / 2 % 2 ^ 31 % 2 ^ 31) ≡ inv x / 2
+half-neg x l b = grind
+two : (n : ℕ) → 2 ^ suc n ≡ 2 * 2 ^ n
+two n = grind
+half : (y n : ℕ) → y / 2 / 2 ^ n ≡ y / 2 ^ suc n
+half y n = native.Nat.div-div-eq-div-mul y 2 (2 ^ n) ∙ ap (λ v. y / v) (sym (two n))
+
+unfoldable right : Bool → ℕ → ℕ → ℕ
+right a x s = cond (a && bit x 31) (inv (inv x / 2 ^ s)) (x / 2 ^ s)
+right-one : (a : Bool) (x n : ℕ) → x < 2 ^ 32 → right a (cond a (x / 2 ^ 31 % 2) 0 * 2 ^ 31 + x / 2 % 2 ^ 31 % 2 ^ 31) n ≡ right a x (suc n)
+unfolding right
+right-one false x n l = ap (λ v. v / 2 ^ n) (low x l) ∙ half x n
+  where
+    low : (x : ℕ) → x < 2 ^ 32 → 0 * 2 ^ 31 + x / 2 % 2 ^ 31 % 2 ^ 31 ≡ x / 2
+    low x l = omega
+right-one true x n l = by (bit x 31) refl
+  where
+    by : (b : Bool) → bit x 31 ≡ b → right true (x / 2 ^ 31 % 2 * 2 ^ 31 + x / 2 % 2 ^ 31 % 2 ^ 31) n ≡ right true x (suc n)
+    by true e =
+        let y : ℕ = 1 * 2 ^ 31 + x / 2 % 2 ^ 31 % 2 ^ 31 in
+        let q : x / 2 ^ 31 % 2 * 2 ^ 31 + x / 2 % 2 ^ 31 % 2 ^ 31 ≡ y = grind in
+        let s : bit y 31 ≡ true = grind in
+        ap (λ v. right true v n) q ∙ (unfold right in ap (λ c. cond c (inv (inv y / 2 ^ n)) (y / 2 ^ n)) s
+          ∙ ap (λ v. inv (v / 2 ^ n)) (half-neg x l e) ∙ ap inv (half (inv x) n) ∙ ap (λ c. cond c (inv (inv x / 2 ^ suc n)) (x / 2 ^ suc n)) (sym e))
+    by false e =
+        let q : x / 2 ^ 31 % 2 * 2 ^ 31 + x / 2 % 2 ^ 31 % 2 ^ 31 ≡ x / 2 = grind in
+        let s : bit (x / 2) 31 ≡ false = grind in
+        ap (λ v. right true v n) q ∙ (unfold right in ap (λ c. cond c (inv (inv (x / 2) / 2 ^ n)) (x / 2 / 2 ^ n)) s
+          ∙ half x n ∙ ap (λ c. cond c (inv (inv x / 2 ^ suc n)) (x / 2 ^ suc n)) (sym e))
+
+tidy : (x : ℕ) → x / 1 % 2 ^ 31 * 2 + 0 ≡ x % 2 ^ 31 * 2
+tidy x = omega
+place' : (b d a : Bool) (x n : ℕ) → x < 2 ^ 32 → (b ≡ false → a ≡ d)
+    → cond b (cond b (x / 1 % 2 ^ 31 * 2 + 0) (cond d (x / 2 ^ 31 % 2) 0 * 2 ^ 31 + x / 2 % 2 ^ 31 % 2 ^ 31) * 2 ^ n % W)
+        (right a (cond b (x / 1 % 2 ^ 31 * 2 + 0) (cond d (x / 2 ^ 31 % 2) 0 * 2 ^ 31 + x / 2 % 2 ^ 31 % 2 ^ 31)) n)
+      ≡ cond b (x * 2 ^ suc n % W) (right a x (suc n))
+place' true d a x n l q = ap (λ v. v * 2 ^ n % W) (tidy x) ∙ left-one x (2 ^ n) ∙ ap (λ v. x * v % W) (sym (two n))
+place' false d a x n l q = ap (λ c. right a (cond c (x / 2 ^ 31 % 2) 0 * 2 ^ 31 + x / 2 % 2 ^ 31 % 2 ^ 31) n) (sym (q refl)) ∙ right-one a x n l
+pub place : (k : ℕ) (d a : Bool) (x n : ℕ) → x < 2 ^ 32 → (eqb k 1 ≡ false → a ≡ d)
+    → shift k a (cond (eqb k 1) (x / 1 % 2 ^ 31 * 2 + 0) (cond d (x / 2 ^ 31 % 2) 0 * 2 ^ 31 + x / 2 % 2 ^ 31 % 2 ^ 31)) n ≡ shift k a x (suc n)
+unfolding shift right
+place k d a x n l q = place' (eqb k 1) d a x n l q
+pub no-place : (k : ℕ) (a : Bool) (x : ℕ) → x < 2 ^ 32 → shift k a x 0 ≡ x
+unfolding shift
+no-place k a x l = grind
+
+pred : (n : ℕ) → suc n - 1 ≡ n
+pred n = omega
+-- `left` places of `part` still to go: one more, and what it leaves
+pub placed : (w x n : ℕ) → x < 2 ^ 32 → shifts w ≡ true → eqb n 0 ≡ false → shift (f3 w) (alt w) (once w x) (n - 1) ≡ shift (f3 w) (alt w) x n
+placed w x zero l s z = grind
+placed w x (suc n) l s z = ap (λ v. shift (f3 w) (alt w) (once w x) v) (pred n) ∙ place (f3 w) (bit w 30) (alt w) x n l (λ e. grind)
+
+-- ---- the class
+
+-- `step` with the word and its length given
+unfoldable pub does-word : Cpu → ℕ → ℕ → ℕ → Cpu
+does-word c w len ld =
+    cond (not (legal w)) (trap c (cond (eqb w ECALL) 11 (cond (eqb w EBREAK) 3 2)))
+    (cond (misaligned c w) (trap c (cond (is_load w) 4 6))
+      (exec c w len ld))
+pub step-word : (m : ℕ → ℕ) (c : Cpu) (ld w len : ℕ) → w ≡ (fetch m c.pc).0 → len ≡ (fetch m c.pc).1 → does-word c w len ld ≡ step m c ld
+unfolding does-word step
+step-word m c ld w len p q = ap (λ w. does-word c w len ld) p ∙ ap (λ l. does-word c (fetch m c.pc).0 l ld) q
+pub plain-word : (c : Cpu) (w len ld : ℕ) → legal w ≡ true → is_load w || is_store w ≡ false → does-word c w len ld ≡ exec c w len ld
+unfolding does-word misaligned
+plain-word c w len ld l n = ap (λ b. cond (not b) (trap c (cond (eqb w ECALL) 11 (cond (eqb w EBREAK) 3 2))) (cond (misaligned c w) (trap c (cond (is_load w) 4 6)) (exec c w len ld))) l
+    ∙ ap (λ b. cond (b && not (eqb (core.Rv32.eaddr c w % 2 ^ (f3 w % 4)) 0)) (trap c (cond (is_load w) 4 6)) (exec c w len ld)) n
+
+pub mem-word : (c : Cpu) (w len ld : ℕ) → legal w ≡ true → misaligned c w ≡ false → does-word c w len ld ≡ exec c w len ld
+unfolding does-word
+mem-word c w len ld l n = ap (λ b. cond (not b) (trap c (cond (eqb w ECALL) 11 (cond (eqb w EBREAK) 3 2))) (cond (misaligned c w) (trap c (cond (is_load w) 4 6)) (exec c w len ld))) l
+    ∙ ap (λ b. cond b (trap c (cond (is_load w) 4 6)) (exec c w len ld)) n
+crooked-mem : (c : Cpu) (w : ℕ) → misaligned c w ≡ true → is_load w || is_store w ≡ true
+unfolding misaligned
+crooked-mem c w h = grind only (h)
+-- an instruction that traps, and the cause
+abbrev pub unlawful : ℕ → ℕ → Bool
+unlawful w k = not (legal w) && eqb k (cond (eqb w ECALL) 11 (cond (eqb w EBREAK) 3 2))
+unfoldable pub due : Cpu → ℕ → ℕ → Bool
+due c w k = unlawful w k || (misaligned c w && eqb k (cond (is_load w) 4 6))
+pub mem-legal : (w : ℕ) → is_load w || is_store w ≡ true → legal w ≡ true
+unfolding legal
+mem-legal w h = grind only (h)
+pub due-step : (m : ℕ → ℕ) (c : Cpu) (ld k : ℕ) → due c (fetch m c.pc).0 k ≡ true → step m c ld ≡ trap c k
+unfolding step due
+due-step m c ld k h = let w : ℕ = (fetch m c.pc).0 in by (legal w) (misaligned c w) refl refl
+  where
+    by : (l a : Bool) → legal (fetch m c.pc).0 ≡ l → misaligned c (fetch m c.pc).0 ≡ a → step m c ld ≡ trap c k
+    by true a p q = grind only (h, p, q)
+    by false true p q = absurd (sym p ∙ mem-legal (fetch m c.pc).0 (crooked-mem c (fetch m c.pc).0 q))
+    by false false p q = grind only (h, p, q)
+
+-- what an instruction of the class writes, and where the program goes on
+unfoldable pub result : Cpu → ℕ → ℕ → ℕ
+result c w len = cond (is_alu w) (alu (f3 w) (alt w) (c.x (rs1 w)) (opb c w)) (cond (eqb (opc w) 55) (imm_u w) (cond (eqb (opc w) 23) ((c.pc + imm_u w) % W) ((c.pc + len) % W)))
+unfoldable pub target : Cpu → ℕ → ℕ → ℕ
+target c w len = cond (eqb (opc w) 111) ((c.pc + imm_j w) % W) (cond (is_jalr w) ((c.x (rs1 w) + imm_i w) % W / 2 * 2)
+    (cond (is_branch w) (cond (taken (f3 w) (c.x (rs1 w)) (c.x (rs2 w))) ((c.pc + imm_b w) % W) ((c.pc + len) % W)) ((c.pc + len) % W)))
+unfoldable pub wrote : (ℕ → ℕ) → ℕ → ℕ → ℕ → ℕ
+wrote x w v i = cond (eqb i (rd w) && not (is_branch w || eqb (rd w) 0)) v (x i)
+abbrev pub does-base : Cpu → ℕ → ℕ → Cpu
+does-base c w len = record c { pc = target c w len; x = wrote c.x w (result c w len) }
+
+alu-op : (w : ℕ) → is_alu w ≡ true → (k : ℕ) → eqb k 51 ≡ false → eqb k 19 ≡ false → eqb (opc w) k ≡ false
+unfolding is_alu
+alu-op w h k p q = grind
+opcodes : (w : ℕ) → is_base w ≡ true → is_load w || is_store w ≡ false
+unfolding is_base is_alu elem
+opcodes w h = grind
+legal-base : (w : ℕ) → is_base w ≡ true → legal w ≡ true
+unfolding legal is_base is_alu elem
+legal-base w h = grind
+aligned-base : (c : Cpu) (w : ℕ) → is_base w ≡ true → misaligned c w ≡ false
+unfolding misaligned
+aligned-base c w h = ap (λ b. b && not (eqb (core.Rv32.eaddr c w % 2 ^ (f3 w % 4)) 0)) (opcodes w h)
+to-exec : (m : ℕ → ℕ) (c : Cpu) (ld : ℕ) → is_base (fetch m c.pc).0 ≡ true → step m c ld ≡ exec c (fetch m c.pc).0 (fetch m c.pc).1 ld
+unfolding step
+to-exec m c ld h = grind (legal-base (fetch m c.pc).0 h, aligned-base c (fetch m c.pc).0 h)
+
+-- the choices of `exec`, with their conditions as given
+abbrev choice : {A : Type 0} → Bool → Bool → Bool → Bool → Bool → Bool → Bool → A → A → A → A → A → A → A → A → A
+choice a m l u j r b xa xm xl xu xj xr xb x = cond a xa (cond m xm (cond l xl (cond u xu (cond j xj (cond r xr (cond b xb x))))))
+pub record Kinds (w : ℕ) (a l u j r b : Bool) : Type 0 where
+  pub ka : is_alu w ≡ a
+  pub kl : eqb (opc w) 55 ≡ l
+  pub ku : eqb (opc w) 23 ≡ u
+  pub kj : eqb (opc w) 111 ≡ j
+  pub kr : is_jalr w ≡ r
+  pub kb : is_branch w ≡ b
+  pub km : core.Rv32.is_mul w ≡ false
+
+-- the class's six kinds
+k-alu : (w : ℕ) → is_alu w ≡ true → Kinds w true false false false false false
+unfolding is_alu
+k-alu w h = record { ka = h; kl = grind; ku = grind; kj = grind; kr = grind; kb = grind; km = grind }
+k-lui : (w : ℕ) → eqb (opc w) 55 ≡ true → Kinds w false true false false false false
+unfolding is_alu
+k-lui w h = record { ka = grind; kl = h; ku = grind; kj = grind; kr = grind; kb = grind; km = grind }
+k-auipc : (w : ℕ) → eqb (opc w) 23 ≡ true → Kinds w false false true false false false
+unfolding is_alu
+k-auipc w h = record { ka = grind; kl = grind; ku = h; kj = grind; kr = grind; kb = grind; km = grind }
+k-jal : (w : ℕ) → eqb (opc w) 111 ≡ true → Kinds w false false false true false false
+unfolding is_alu
+k-jal w h = record { ka = grind; kl = grind; ku = grind; kj = h; kr = grind; kb = grind; km = grind }
+k-jalr : (w : ℕ) → is_jalr w ≡ true → Kinds w false false false false true false
+unfolding is_alu
+k-jalr w h = record { ka = grind; kl = grind; ku = grind; kj = grind; kr = h; kb = grind; km = grind }
+k-branch : (w : ℕ) → is_branch w ≡ true → Kinds w false false false false false true
+unfolding is_alu
+k-branch w h = record { ka = grind; kl = grind; ku = grind; kj = grind; kr = grind; kb = h; km = grind }
+pub six : {P : Type 0} (w : ℕ) → is_base w ≡ true → (Kinds w true false false false false false → P) → (Kinds w false true false false false false → P)
+    → (Kinds w false false true false false false → P) → (Kinds w false false false true false false → P) → (Kinds w false false false false true false → P)
+    → (Kinds w false false false false false true → P) → P
+unfolding is_base
+six {P = P} w h A L U J R B = by (is_alu w) (eqb (opc w) 55) (eqb (opc w) 23) (eqb (opc w) 111) (is_jalr w) (is_branch w) refl refl refl refl refl refl h
+  where
+    by : (a l u j r b : Bool) → is_alu w ≡ a → eqb (opc w) 55 ≡ l → eqb (opc w) 23 ≡ u → eqb (opc w) 111 ≡ j → is_jalr w ≡ r → is_branch w ≡ b
+        → (a || l || u || j || r || b) ≡ true → P
+    by true l u j r b pa pl pu pj pr pb h = A (k-alu w pa)
+    by false true u j r b pa pl pu pj pr pb h = L (k-lui w pl)
+    by false false true j r b pa pl pu pj pr pb h = U (k-auipc w pu)
+    by false false false true r b pa pl pu pj pr pb h = J (k-jal w pj)
+    by false false false false true b pa pl pu pj pr pb h = R (k-jalr w pr)
+    by false false false false false true pa pl pu pj pr pb h = B (k-branch w pb)
+    by false false false false false false pa pl pu pj pr pb h = grind
+
+abbrev upd : Cpu → ℕ → (ℕ → ℕ) → Cpu
+upd c p x = record c { pc = p; x = x }
+writes-it : (c : Cpu) (w p v : ℕ) → is_branch w ≡ false → goto (set c (rd w) v) p ≡ upd c p (wrote c.x w v)
+unfolding set wrote
+writes-it c w p v b = ap (λ b. upd c p (λ i. cond (eqb i (rd w) && not (b || eqb (rd w) 0)) v (c.x i))) (sym b)
+writes-none : (c : Cpu) (w p v : ℕ) → is_branch w ≡ true → goto c p ≡ upd c p (wrote c.x w v)
+unfolding wrote
+writes-none c w p v b = ap (upd c p) (fun_ext (λ i. nowhere (eqb i (rd w)) v (c.x i))) ∙ ap (λ b. upd c p (λ i. cond (eqb i (rd w) && not (b || eqb (rd w) 0)) v (c.x i))) (sym b)
+  where
+    nowhere : (e : Bool) (v x : ℕ) → x ≡ cond (e && not true) v x
+    nowhere true v x = refl
+    nowhere false v x = refl
+there : (c : Cpu) (w len p v : ℕ) → p ≡ target c w len → v ≡ result c w len → upd c p (wrote c.x w v) ≡ does-base c w len
+there c w len p v e f = ap (λ p. upd c p (wrote c.x w v)) e ∙ ap (λ v. upd c (target c w len) (wrote c.x w v)) f
+
+exec-base : (c : Cpu) (w len ld : ℕ) → is_base w ≡ true → exec c w len ld ≡ does-base c w len
+unfolding exec target result
+exec-base c w len ld h = let on : ℕ = (c.pc + len) % W in six w h
+    (λ k. (grind only (k.ka)) ∙ writes-it c w on (alu (f3 w) (alt w) (c.x (rs1 w)) (opb c w)) k.kb ∙ there c w len on (alu (f3 w) (alt w) (c.x (rs1 w)) (opb c w)) (grind only (k.kj, k.kr, k.kb)) (grind only (k.ka)))
+    (λ k. (grind only (k.ka, k.km, k.kl)) ∙ writes-it c w on (imm_u w) k.kb ∙ there c w len on (imm_u w) (grind only (k.kj, k.kr, k.kb)) (grind only (k.ka, k.kl)))
+    (λ k. (grind only (k.ka, k.km, k.kl, k.ku)) ∙ writes-it c w on ((c.pc + imm_u w) % W) k.kb ∙ there c w len on ((c.pc + imm_u w) % W) (grind only (k.kj, k.kr, k.kb)) (grind only (k.ka, k.kl, k.ku)))
+    (λ k. (grind only (k.ka, k.km, k.kl, k.ku, k.kj)) ∙ writes-it c w ((c.pc + imm_j w) % W) on k.kb ∙ there c w len ((c.pc + imm_j w) % W) on (grind only (k.kj)) (grind only (k.ka, k.kl, k.ku)))
+    (λ k. (grind only (k.ka, k.km, k.kl, k.ku, k.kj, k.kr)) ∙ writes-it c w ((c.x (rs1 w) + imm_i w) % W / 2 * 2) on k.kb
+        ∙ there c w len ((c.x (rs1 w) + imm_i w) % W / 2 * 2) on (grind only (k.kj, k.kr)) (grind only (k.ka, k.kl, k.ku)))
+    (λ k. (grind only (k.ka, k.km, k.kl, k.ku, k.kj, k.kr, k.kb)) ∙ writes-none c w (cond (taken (f3 w) (c.x (rs1 w)) (c.x (rs2 w))) ((c.pc + imm_b w) % W) on) on k.kb
+        ∙ there c w len (cond (taken (f3 w) (c.x (rs1 w)) (c.x (rs2 w))) ((c.pc + imm_b w) % W) on) on (grind only (k.kj, k.kr, k.kb)) (grind only (k.ka, k.kl, k.ku)))
+pub base-step : (m : ℕ → ℕ) (c : Cpu) (ld : ℕ) → is_base (fetch m c.pc).0 ≡ true → step m c ld ≡ does-base c (fetch m c.pc).0 (fetch m c.pc).1
+base-step m c ld h = to-exec m c ld h ∙ exec-base c (fetch m c.pc).0 (fetch m c.pc).1 ld h

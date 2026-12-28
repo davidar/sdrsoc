@@ -1,0 +1,269 @@
+-- SPDX-License-Identifier: MIT
+-- mret, wfi, fence and the CSR instructions: the clock on which one retires is the model's step.
+from Prim.Native.Nat use bit_and, bit_or, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌, ◌<◌, ◌≤◌
+from native.Bits use bit_not
+from native.Bool use eqb, leb, ltb
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use [], ◌∷◌
+from std.Path use ap, fun_ext, refl, sym, ◌≡◌, ◌∙◌
+from core.Base use b2n, bit, elem, field
+from core.Alu use counts, branch, cover, csr-new, csr-old, csr-puts, csr-src, csrs, ev, exc, fire, idle, inst, mret, pc, pc', short, silent, trapped
+use core.Alu
+use core.Cond
+from core.Cond use absurd
+use core.Net
+from core.Classes use covered, csrs-is, cover-is, f3-low
+from core.Core use Halves, Here, Sound, X, X', X-rf, a-write, cpu, kept-csrs, len, literal, look, look', no-write, one-digit
+from core.Exec use does-word, plain-word, step-word
+use core.Read
+from core.Regs use dest, on, value, writes
+from core.Rv32 use Cpu, MRET, W, WFI, csr, csr_read, csr_write, exec, f3, goto, inv, is_alu, is_branch, is_csr, is_fence, is_jalr, is_load, is_mul, is_store, legal, opc, rd, rs1, set, step
+use core.Say
+from core.Steps use Facts
+
+-- a retiring instruction that writes no register
+silently : (E : ℕ → ℕ) → Facts E → fire E ≡ true → cover (inst E) ≡ true → silent (inst E) ≡ true → X' E ≡ X E
+silently E f r c s = no-write E f (Read.class-writes E f r c ∙ ap (λ b. not (cond b true (eqb (dest E) 0))) s)
+
+-- the model's step for an instruction of opcode 15 or 115
+returns : (c : Cpu) (len ld : ℕ) → does-word c MRET len ld ≡ record c { pc = c.mepc; mie = c.mpie; mpie = true }
+unfolding does-word legal exec is_alu elem core.Rv32.misaligned
+returns c len ld = refl
+waits : (c : Cpu) (len ld : ℕ) → does-word c WFI len ld ≡ goto c ((c.pc + len) % W)
+unfolding does-word legal exec is_alu elem core.Rv32.misaligned
+waits c len ld = refl
+unfoldable pub does-csr : Cpu → ℕ → ℕ → ℕ → Cpu
+does-csr c w len ld =
+    let old : ℕ = csr_read c ld (csr w) in
+    let v : ℕ = cond (bit w 14) (rs1 w) (c.x (rs1 w)) in
+    let new : ℕ = cond (eqb (f3 w % 4) 1) v (cond (eqb (f3 w % 4) 2) (bit_or old v) (bit_and old (inv v))) in
+    goto (set (cond (eqb (f3 w % 4) 1 || not (eqb (rs1 w) 0)) (csr_write c (csr w) new) c) (rd w) old) ((c.pc + len) % W)
+pub no-op : (w k : ℕ) → eqb (opc w) k ≡ true → (j : ℕ) → eqb k j ≡ false → eqb (opc w) j ≡ false
+no-op w k h j n = ap (λ v. eqb v j) (Cond.same h) ∙ n
+pub no-alu : (w k : ℕ) → eqb (opc w) k ≡ true → eqb k 51 ≡ false → eqb k 19 ≡ false → is_alu w ≡ false
+unfolding is_alu
+no-alu w k h a b = grind only (no-op w k h 51 a, no-op w k h 19 b)
+pub record Else (w : ℕ) : Type 0 where
+  pub a : is_alu w ≡ false
+  pub m : is_mul w ≡ false
+  pub l : eqb (opc w) 55 ≡ false
+  pub u : eqb (opc w) 23 ≡ false
+  pub j : eqb (opc w) 111 ≡ false
+  pub r : is_jalr w ≡ false
+  pub b : is_branch w ≡ false
+  pub d : is_load w ≡ false
+  pub s : is_store w ≡ false
+pub else-of : (w k : ℕ) → eqb (opc w) k ≡ true → elem k (51 ∷ 19 ∷ 55 ∷ 23 ∷ 111 ∷ 103 ∷ 99 ∷ 3 ∷ 35 ∷ []) ≡ false → Else w
+unfolding elem
+else-of w k h n = let o = no-op w k h in record
+    { a = no-alu w k h (grind only (n)) (grind only (n)); m = ap (λ b. b && eqb (core.Rv32.f7 w) 1) (o 51 (grind only (n))); l = o 55 (grind only (n)); u = o 23 (grind only (n)); j = o 111 (grind only (n))
+    ; r = ap (λ b. b && eqb (f3 w) 0) (o 103 (grind only (n))); b = ap (λ b. b && not (eqb (f3 w) 2 || eqb (f3 w) 3)) (o 99 (grind only (n)))
+    ; d = ap (λ b. b && elem (f3 w) (0 ∷ 1 ∷ 2 ∷ 4 ∷ 5 ∷ [])) (o 3 (grind only (n))); s = ap (λ b. b && ltb (f3 w) 3) (o 35 (grind only (n))) }
+pub exec-else : (c : Cpu) (w len ld : ℕ) → Else w → exec c w len ld
+    ≡ cond (is_csr w) (does-csr c w len ld) (cond (eqb w MRET) (record c { pc = c.mepc; mie = c.mpie; mpie = true }) (goto c ((c.pc + len) % W)))
+unfolding exec does-csr
+exec-else c w len ld e = grind only (e.a, e.m, e.l, e.u, e.j, e.r, e.b, e.d)
+
+-- ---- mret
+
+pub mret-class : (m E : ℕ → ℕ) → Sound m E → fire E ≡ true → Here m E → (ld : ℕ) → mret (inst E) ≡ true → look' E ≡ step m (look E) ld
+unfolding look look'
+mret-class m E s r e ld k =
+    let f : Facts E = s.clock.now in let t : trapped E ≡ false = Say.fire-no-trap E f r in
+    let c : cover (inst E) ≡ true = Cond.inr {a = Alu.base (inst E)} (Cond.inl {a = mret (inst E)} k) in
+    let d = Say.mret-does E f r k in let q = any (cond (fire E) false true) (Alu.base (inst E)) (idle (inst E)) (cond (Alu.loads (inst E)) true (Alu.stores (inst E))) (Alu.muls (inst E)) (mret (inst E)) k in
+    cpu (d.0 ∙ plus-0 (E Net.v_CsrPlugin_mepc_base % 2 ^ 31 * 2)) (silently E f r c (Cond.inr {a = branch (inst E)} (Cond.inl {a = mret (inst E)} k)))
+      (one-digit d.1.0) d.1.1 (one-digit (Say.keep-mie-MSIE E f t q)) (one-digit (Say.keep-mie-MTIE E f t q)) (one-digit (Say.keep-mie-MEIE E f t q))
+      (ap (λ v. v * 4) (Say.keep-mtvec-base E f t q)) (ap (λ v. v * 2) (Say.keep-mepc-base E f t q))
+      (cause (Say.keep-mcause-interrupt E f t q) (Say.keep-mcause-exceptionCode E f t q)) (Say.keep-mscratch E f t q)
+    ∙ sym (returns (look E) (len E) ld) ∙ ap (λ w. does-word (look E) w (len E) ld) (sym (Cond.same k)) ∙ step-word m (look E) ld (inst E) (len E) e.it e.long
+  where
+    any : (a b c m n d : Bool) → d ≡ true → cond a true (cond b true (cond c true (cond m true (cond n true d)))) ≡ true
+    any a b c m n d h = Cond.inr {a = a} (Cond.inr {a = b} (Cond.inr {a = c} (Cond.inr {a = m} (Cond.inr {a = n} h))))
+    plus-0 : (a : ℕ) → a + 0 ≡ a
+    plus-0 a = omega
+    cause : {a b c d : ℕ} → a % 2 ^ 1 ≡ b % 2 ^ 1 → c ≡ d → 2 ^ 31 * (a % 2) + c ≡ 2 ^ 31 * (b % 2) + d
+    cause p q = grind
+
+-- ---- wfi, fence
+
+stays : (c : Cpu) (w len ld : ℕ) → idle w ≡ true → does-word c w len ld ≡ goto c ((c.pc + len) % W)
+unfolding legal elem
+stays c w len ld h = by (eqb w 273678451) refl
+  where
+    by : (b : Bool) → eqb w 273678451 ≡ b → does-word c w len ld ≡ goto c ((c.pc + len) % W)
+    by true p = ap (λ w. does-word c w len ld) (Cond.same p) ∙ waits c len ld
+    by false p =
+        let k = Cond.mp {a = true} {b = cond (eqb (opc w) 15) (ltb (f3 w) 2) false} (sym (ap (λ b. cond b true (cond (eqb (opc w) 15) (ltb (f3 w) 2) false)) p) ∙ h) refl in
+        let o : eqb (opc w) 15 ≡ true = Cond.fst {b = ltb (f3 w) 2} k in let e : Else w = else-of w 15 o refl in
+        plain-word c w len ld (grind only (o, Cond.snd {a = eqb (opc w) 15} {b = ltb (f3 w) 2} k)) (grind only (e.d, e.s)) ∙ exec-else c w len ld e
+          ∙ ap (λ b. cond b (does-csr c w len ld) (cond (eqb w MRET) (record c { pc = c.mepc; mie = c.mpie; mpie = true }) (goto c ((c.pc + len) % W)))) (ap (λ b. b && not (eqb (f3 w % 4) 0) && (elem (csr w) (768 ∷ 769 ∷ 772 ∷ 773 ∷ 832 ∷ 833 ∷ 834 ∷ 836 ∷ []) || core.Rv32.reads_0 w)) (no-op w 15 o 115 refl))
+          ∙ ap (λ b. cond b (record c { pc = c.mepc; mie = c.mpie; mpie = true }) (goto c ((c.pc + len) % W))) (literal (λ w. eqb (opc w) 15) w MRET o refl)
+
+pub idle-class : (m E : ℕ → ℕ) → Sound m E → fire E ≡ true → Here m E → (ld : ℕ) → idle (inst E) ≡ true → look' E ≡ step m (look E) ld
+unfolding look
+idle-class m E s r e ld k =
+    let f : Facts E = s.clock.now in let i : ℕ = inst E in
+    let c : cover i ≡ true = Cond.inr {a = Alu.base i} (Cond.inr {a = mret i} (Cond.inl {a = idle i} k)) in
+    kept-csrs E f (Say.fire-no-trap E f r) (Cond.inr {a = cond (fire E) false true} (Cond.inr {a = Alu.base i} (Cond.inl {a = idle i} k)))
+      (Say.pc-sys E f r (Cond.inl {a = idle i} k)) (silently E f r c (Cond.inr {a = branch i} (Cond.inr {a = mret i} k)))
+    ∙ sym (stays (look E) i (len E) ld k) ∙ step-word m (look E) ld i (len E) e.it e.long
+
+-- ---- CSR instructions
+
+-- mip as the core shows it: the three interrupt inputs, one clock before
+unfoldable pub pending : (ℕ → ℕ) → ℕ
+pending E = 8 * b2n (on E Net.v_CsrPlugin_mip_MSIP) + 128 * b2n (on E Net.v_CsrPlugin_mip_MTIP) + 2048 * b2n (on E Net.v_CsrPlugin_mip_MEIP)
+
+-- every CSR after the write of v to number k, if p
+unfoldable after : Cpu → Bool → ℕ → ℕ → Cpu
+after c p k v = record c
+    { mie = cond (p && eqb k 768) (bit v 3) c.mie; mpie = cond (p && eqb k 768) (bit v 7) c.mpie
+    ; msie = cond (p && eqb k 772) (bit v 3) c.msie; mtie = cond (p && eqb k 772) (bit v 7) c.mtie; meie = cond (p && eqb k 772) (bit v 11) c.meie
+    ; mtvec = cond (p && eqb k 773) (v / 4 * 4) c.mtvec; mepc = cond (p && eqb k 833) (v / 2 * 2) c.mepc
+    ; mcause = cond (p && eqb k 834) (2 ^ 31 * (v / 2 ^ 31) + v % 16) c.mcause; mscratch = cond (p && eqb k 832) v c.mscratch }
+is-num : (P : ℕ → Type 0) (k n : ℕ) → P n → (eqb k n ≡ false → P k) → P k
+is-num P k n h g = by (eqb k n) refl
+  where
+    by : (b : Bool) → eqb k n ≡ b → P k
+    by true e = std.Path.subst P (sym (Cond.same e)) h
+    by false e = g e
+written : (c : Cpu) (p : Bool) (k v : ℕ) → cond p (csr_write c k v) c ≡ after c p k v
+unfolding csr_write after
+written c false k v = refl
+written c true k v = let P : ℕ → Type 0 = λ k. csr_write c k v ≡ after c true k v in
+    is-num P k 768 refl (λ a. is-num P k 772 refl (λ b. is-num P k 773 refl (λ d. is-num P k 833 refl (λ e. is-num P k 834 refl (λ f. is-num P k 832 refl (λ g. none k a b d e f g))))))
+  where
+    none : (k : ℕ) → eqb k 768 ≡ false → eqb k 772 ≡ false → eqb k 773 ≡ false → eqb k 833 ≡ false → eqb k 834 ≡ false → eqb k 832 ≡ false → csr_write c k v ≡ after c true k v
+    none k a b d e f g = grind only (a, b, d, e, f, g)
+
+-- the core's CSR word is the model's
+pick : (b : Bool) {x x' y y' : ℕ} → x ≡ x' → y ≡ y' → cond b x y ≡ cond b x' y'
+pick b p q = grind only (p, q)
+two-flags : (h a b : ℕ) → Alu.flags h (a % 2 ^ 1) (b % 2 ^ 1) ≡ 2048 * h + 128 * b2n (eqb (a % 2) 1) + 8 * b2n (eqb (b % 2) 1)
+two-flags h a b = grind
+three-flags : (e a b : ℕ) → Alu.flags (0 * 2 ^ 1 + e % 2 ^ 1 % 2 ^ 1) (a % 2 ^ 1) (b % 2 ^ 1) ≡ 2048 * b2n (eqb (e % 2) 1) + 128 * b2n (eqb (a % 2) 1) + 8 * b2n (eqb (b % 2) 1)
+three-flags e a b = two-flags (0 * 2 ^ 1 + e % 2 ^ 1 % 2 ^ 1) a b ∙ ap (λ v. 2048 * v + 128 * b2n (eqb (a % 2) 1) + 8 * b2n (eqb (b % 2) 1)) (one e)
+  where
+    one : (e : ℕ) → 0 * 2 ^ 1 + e % 2 ^ 1 % 2 ^ 1 ≡ b2n (eqb (e % 2) 1)
+    one e = grind
+mip-word : (e t s : Bool) → 2048 * b2n e + 128 * b2n t + 8 * b2n s ≡ core.Rv32.pending (8 * b2n s + 128 * b2n t + 2048 * b2n e)
+mip-word false false false = refl
+mip-word false false true = refl
+mip-word false true false = refl
+mip-word false true true = refl
+mip-word true false false = refl
+mip-word true false true = refl
+mip-word true true false = refl
+mip-word true true true = refl
+low-0 : (a n : ℕ) → a + 0 % n ≡ a
+low-0 a n = grind
+old-is : (E : ℕ → ℕ) → csr-old E ≡ csr_read (look E) (pending E) (csr (inst E))
+unfolding csr_read look pending
+old-is E = pick (eqb (csr (inst E)) 768) (two-flags 3 (E Net.v_CsrPlugin_mstatus_MPIE) (E Net.v_CsrPlugin_mstatus_MIE))
+    (pick (eqb (csr (inst E)) 772) (three-flags (E Net.v_CsrPlugin_mie_MEIE) (E Net.v_CsrPlugin_mie_MTIE) (E Net.v_CsrPlugin_mie_MSIE))
+    (pick (eqb (csr (inst E)) 773) (low-0 (E Net.v_CsrPlugin_mtvec_base % 2 ^ 30 * 4) 4) (pick (eqb (csr (inst E)) 833) (low-0 (E Net.v_CsrPlugin_mepc_base % 2 ^ 31 * 2) 2) (pick (eqb (csr (inst E)) 834) (cause (E Net.v_CsrPlugin_mcause_interrupt) (E Net.v_CsrPlugin_mcause_exceptionCode))
+    (pick (eqb (csr (inst E)) 836) (three-flags (E Net.v_CsrPlugin_mip_MEIP) (E Net.v_CsrPlugin_mip_MTIP) (E Net.v_CsrPlugin_mip_MSIP) ∙ mip-word (on E Net.v_CsrPlugin_mip_MEIP) (on E Net.v_CsrPlugin_mip_MTIP) (on E Net.v_CsrPlugin_mip_MSIP)) refl)))))
+  where
+    cause : (a b : ℕ) → (a % 2 ^ 1 * 2 ^ 27 + 0 % 2 ^ 27) * 2 ^ 4 + b % 2 ^ 4 % 2 ^ 4 ≡ 2 ^ 31 * (a % 2) + b % 2 ^ 4
+    cause a b = omega
+
+below : (b : Bool) {x y n : ℕ} → x < n → y < n → cond b x y < n
+below true p q = p
+below false p q = q
+old-32 : (E : ℕ → ℕ) → csr-old E < 2 ^ 32
+old-32 E = below (eqb (csr (inst E)) 768) (fl 3 (omega) (E Net.v_CsrPlugin_mstatus_MPIE % 2 ^ 1) (E Net.v_CsrPlugin_mstatus_MIE % 2 ^ 1)) (below (eqb (csr (inst E)) 772) (fl (0 * 2 ^ 1 + E Net.v_CsrPlugin_mie_MEIE % 2 ^ 1 % 2 ^ 1) (omega) (E Net.v_CsrPlugin_mie_MTIE % 2 ^ 1) (E Net.v_CsrPlugin_mie_MSIE % 2 ^ 1))
+    (below (eqb (csr (inst E)) 773) (omega) (below (eqb (csr (inst E)) 833) (omega) (below (eqb (csr (inst E)) 834) (omega) (below (eqb (csr (inst E)) 836) (fl (0 * 2 ^ 1 + E Net.v_CsrPlugin_mip_MEIP % 2 ^ 1 % 2 ^ 1) (omega) (E Net.v_CsrPlugin_mip_MTIP % 2 ^ 1) (E Net.v_CsrPlugin_mip_MSIP % 2 ^ 1)) (below (eqb (csr (inst E)) 832) (omega) (below (eqb (csr (inst E)) 769) (omega) (omega))))))))
+  where
+    fl : (h : ℕ) → h < 4 → (a b : ℕ) → Alu.flags h a b < 2 ^ 32
+    fl h l a b = omega
+src-32 : (E : ℕ → ℕ) → csr-src E < 2 ^ 32
+src-32 E = below (bit (inst E) 14) (omega) (omega)
+new-32 : (E : ℕ → ℕ) → csr-new E < 2 ^ 32
+new-32 E = below (eqb (inst E / 2 ^ 12 % 2 ^ 2) 1) (src-32 E) (below (eqb (inst E / 2 ^ 12 % 2 ^ 2) 2) (native.Bits.bit_or-lt-two-pow 32 (csr-old E) (csr-src E) (old-32 E) (src-32 E)) (under (native.Bits.bit_and-le_left (csr-old E) (bit_not 32 (csr-src E))) (old-32 E)))
+  where
+    under : {a b n : ℕ} → a ≤ b → b < n → a < n
+    under p q = omega
+src-is : (m E : ℕ → ℕ) → Sound m E → fire E ≡ true → csrs (inst E) ≡ true → csr-src E ≡ cond (bit (inst E) 14) (rs1 (inst E)) (X E (rs1 (inst E)))
+src-is m E s r c = by (bit (inst E) 14) refl
+  where
+    small : (w : ℕ) → 0 * 2 ^ 5 + rs1 w % 2 ^ 5 ≡ rs1 w
+    small w = omega
+    by : (b : Bool) → bit (inst E) 14 ≡ b → cond b (0 * 2 ^ 5 + rs1 (inst E) % 2 ^ 5) (E Net.v_zz_RegFilePlugin_regFile_port0 % 2 ^ 32) ≡ cond b (rs1 (inst E)) (X E (rs1 (inst E)))
+    by true e = small (inst E)
+    by false e = Say.csr-src E s.clock.now r c e ∙ X-rf E s.clock.i0 (Say.fire-valid E s.clock.now r) (rs1 (inst E))
+not-is-inv : (a : ℕ) → a < 2 ^ 32 → bit_not 32 a ≡ inv a
+not-is-inv a l = omega
+abbrev model-new : ℕ → ℕ → ℕ → ℕ
+model-new w old v = cond (eqb (f3 w % 4) 1) v (cond (eqb (f3 w % 4) 2) (bit_or old v) (bit_and old (inv v)))
+new-is : (E : ℕ → ℕ) → csr-new E ≡ model-new (inst E) (csr-old E) (csr-src E)
+new-is E = let i : ℕ = inst E in let o : ℕ = csr-old E in let v : ℕ = csr-src E in
+    ap (λ b. cond b v (cond (eqb (i / 2 ^ 12 % 2 ^ 2) 2) (bit_or o v) (bit_and o (bit_not 32 v)))) (f3-low i 1)
+    ∙ ap (λ b. cond (eqb (f3 i % 4) 1) v (cond b (bit_or o v) (bit_and o (bit_not 32 v)))) (f3-low i 2)
+    ∙ ap (λ n. cond (eqb (f3 i % 4) 1) v (cond (eqb (f3 i % 4) 2) (bit_or o v) (bit_and o n))) (not-is-inv v (src-32 E))
+puts-is : (w : ℕ) → csr-puts w ≡ (eqb (f3 w % 4) 1 || not (eqb (rs1 w) 0))
+puts-is w = Cond.or-is (f3-low w 1) (Cond.not-is {a = eqb (rs1 w) 0} refl)
+
+flag : (i o v : ℕ) (p q : Bool) {n : ℕ} → n % 2 ^ 1 ≡ cond (cond p q false) (v / 2 ^ i % 2 ^ 1) (o % 2 ^ 1) → eqb (n % 2) 1 ≡ cond (p && q) (bit v i) (eqb (o % 2) 1)
+flag i o v true true h = ap (λ v. eqb v 1) h
+flag i o v true false h = ap (λ v. eqb v 1) h
+flag i o v false q h = ap (λ v. eqb v 1) h
+word : (f : ℕ → ℕ) (o a : ℕ) (p q : Bool) {n a' : ℕ} → n ≡ cond (cond p q false) a o → f a ≡ a' → f n ≡ cond (p && q) a' (f o)
+word f o a true true h e = ap f h ∙ e
+word f o a true false h e = ap f h
+word f o a false q h e = ap f h
+two-parts : (a' b' a0 b0 : ℕ) (p q : Bool) {a b z : ℕ} → a % 2 ^ 1 ≡ cond (cond p q false) a' (a0 % 2 ^ 1) → b ≡ cond (cond p q false) b' b0 → 2 ^ 31 * a' + b' ≡ z
+    → 2 ^ 31 * (a % 2) + b ≡ cond (p && q) z (2 ^ 31 * (a0 % 2) + b0)
+two-parts a' b' a0 b0 true true g h k = grind only (g, h, k)
+two-parts a' b' a0 b0 true false g h k = grind only (g, h)
+two-parts a' b' a0 b0 false q g h k = grind only (g, h)
+csr-silent : (w : ℕ) → csrs w ≡ true → silent w ≡ false
+csr-silent w c = ap (λ b. cond (cond b (cond (cond (eqb (f3 w) 2) true (eqb (f3 w) 3)) false true) false) true (cond (mret w) true (idle w))) (no-op w 115 o 99 refl)
+    ∙ ap (λ b. cond b true (idle w)) (literal csrs w 807403635 c refl) ∙ ap (λ b. cond b true (cond (eqb (opc w) 15) (ltb (f3 w) 2) false)) (literal csrs w 273678451 c refl)
+    ∙ ap (λ b. cond b (ltb (f3 w) 2) false) (no-op w 115 o 15 refl)
+  where
+    o : eqb (opc w) 115 ≡ true
+    o = Cond.fst (Cond.fst c)
+as-model : (m E : ℕ → ℕ) → Sound m E → fire E ≡ true → csrs (inst E) ≡ true
+    → goto (set (cond (csr-puts (inst E)) (csr_write (look E) (csr (inst E)) (csr-new E)) (look E)) (rd (inst E)) (csr-old E)) ((pc E + len E) % W) ≡ does-csr (look E) (inst E) (len E) (pending E)
+unfolding does-csr look
+as-model m E s r c =
+    let i : ℕ = inst E in let G : Bool → ℕ → ℕ → Cpu = λ p o v. goto (set (cond p (csr_write (look E) (csr i) v) (look E)) (rd i) o) ((pc E + len E) % W) in
+    ap (λ p. G p (csr-old E) (csr-new E)) (puts-is i) ∙ ap (G (eqb (f3 i % 4) 1 || not (eqb (rs1 i) 0)) (csr-old E)) (new-is E ∙ ap (model-new i (csr-old E)) (src-is m E s r c))
+      ∙ ap (λ o. G (eqb (f3 i % 4) 1 || not (eqb (rs1 i) 0)) o (model-new i o (cond (bit i 14) (rs1 i) (X E (rs1 i))))) (old-is E)
+pub csr-class : (m E : ℕ → ℕ) → Sound m E → fire E ≡ true → Here m E → csrs (inst E) ≡ true → counts (inst E) ≡ false → look' E ≡ step m (look E) (pending E)
+unfolding look look' after does-csr set elem
+csr-class m E s r e c nc =
+    let f : Facts E = s.clock.now in let i : ℕ = inst E in let v : ℕ = csr-new E in let l = new-32 E in let u : Bool = csr-puts i in let k : ℕ = csr i in
+    cpu {x' = λ j. cond (eqb j (rd i) && not (eqb (rd i) 0)) (csr-old E) (X E j)} (Say.pc-sys E f r (Cond.inr {a = idle i} c)) (written-x f i c)
+      (flag 3 (E Net.v_CsrPlugin_mstatus_MIE) v u (eqb k 768) (Say.put-mstatus-MIE E f r c)) (flag 7 (E Net.v_CsrPlugin_mstatus_MPIE) v u (eqb k 768) (Say.put-mstatus-MPIE E f r c)) (flag 3 (E Net.v_CsrPlugin_mie_MSIE) v u (eqb k 772) (Say.put-mie-MSIE E f r c)) (flag 7 (E Net.v_CsrPlugin_mie_MTIE) v u (eqb k 772) (Say.put-mie-MTIE E f r c)) (flag 11 (E Net.v_CsrPlugin_mie_MEIE) v u (eqb k 772) (Say.put-mie-MEIE E f r c))
+      (word (λ v. v * 4) (E Net.v_CsrPlugin_mtvec_base % 2 ^ 30) (v / 2 ^ 2 % 2 ^ 30) u (eqb k 773) (Say.put-mtvec-base E f r c) (quarters v l)) (word (λ v. v * 2) (E Net.v_CsrPlugin_mepc_base % 2 ^ 31) (v / 2 ^ 1 % 2 ^ 31) u (eqb k 833) (Say.put-mepc-base E f r c) (halves v l))
+      (two-parts (v / 2 ^ 31 % 2 ^ 1) (v / 2 ^ 0 % 2 ^ 4) (E Net.v_CsrPlugin_mcause_interrupt) (E Net.v_CsrPlugin_mcause_exceptionCode % 2 ^ 4) u (eqb k 834) (Say.put-mcause-interrupt E f r c) (Say.put-mcause-exceptionCode E f r c) (top v l)) (word (λ v. v) (E Net.v_CsrPlugin_mscratch % 2 ^ 32) (v / 2 ^ 0 % 2 ^ 32) u (eqb k 832) (Say.put-mscratch E f r c) (whole v l))
+    ∙ ap (λ d. goto (set d (rd i) (csr-old E)) ((pc E + len E) % W)) (sym (written (look E) (csr-puts i) (csr i) v)) ∙ as-model m E s r c
+    ∙ sym (plain-word (look E) i (len E) (pending E) (is-legal i c) (no-mem i c) ∙ exec-else (look E) i (len E) (pending E) (e-of i c)
+        ∙ ap (λ b. cond b (does-csr (look E) i (len E) (pending E)) (cond (eqb i MRET) (record (look E) { pc = (look E).mepc; mie = (look E).mpie; mpie = true }) (goto (look E) ((pc E + len E) % W)))) (sym (csrs-is i) ∙ c))
+    ∙ step-word m (look E) (pending E) i (len E) e.it e.long
+  where
+    quarters : (v : ℕ) → v < 2 ^ 32 → v / 2 ^ 2 % 2 ^ 30 * 4 ≡ v / 4 * 4
+    quarters v l = omega
+    halves : (v : ℕ) → v < 2 ^ 32 → v / 2 ^ 1 % 2 ^ 31 * 2 ≡ v / 2 * 2
+    halves v l = omega
+    whole : (v : ℕ) → v < 2 ^ 32 → v / 2 ^ 0 % 2 ^ 32 ≡ v
+    whole v l = omega
+    top : (v : ℕ) → v < 2 ^ 32 → 2 ^ 31 * (v / 2 ^ 31 % 2 ^ 1) + v / 2 ^ 0 % 2 ^ 4 ≡ 2 ^ 31 * (v / 2 ^ 31) + v % 16
+    top v l = omega
+    op : (w : ℕ) → csrs w ≡ true → eqb (opc w) 115 ≡ true
+    op w c = Cond.fst (Cond.fst c)
+    e-of : (w : ℕ) → csrs w ≡ true → Else w
+    e-of w c = else-of w 115 (op w c) refl
+    no-mem : (w : ℕ) → csrs w ≡ true → is_load w || is_store w ≡ false
+    no-mem w c = let e = e-of w c in grind only (e.d, e.s)
+    is-legal : (w : ℕ) → csrs w ≡ true → legal w ≡ true
+    is-legal w c = let k : is_csr w ≡ true = sym (csrs-is w) ∙ c in unfold legal in grind only (k)
+    written-x : Facts E → (i : ℕ) → csrs (inst E) ≡ true → X' E ≡ (λ j. cond (eqb j (rd (inst E)) && not (eqb (rd (inst E)) 0)) (csr-old E) (X E j))
+    written-x f i c = let n = Read.class-writes E f r (Cond.inr {a = Alu.base (inst E)} (Cond.inr {a = mret (inst E)} (Cond.inr {a = idle (inst E)} c))) ∙ ap (λ b. not (cond b true (eqb (dest E) 0))) (csr-silent (inst E) c) in
+        a-write E false f n ∙ fun_ext (λ j. by (eqb (dest E) 0) refl j n)
+      where
+        by : (b : Bool) → eqb (dest E) 0 ≡ b → (j : ℕ) → writes E ≡ not (eqb (dest E) 0) → cond (eqb j (dest E) && not (eqb (dest E) 0)) (value E) (X E j) ≡ cond (eqb j (dest E) && not (eqb (dest E) 0)) (csr-old E) (X E j)
+        by true z j n = grind only (z)
+        by false z j n = ap (λ v. cond (eqb j (dest E) && not (eqb (dest E) 0)) v (X E j)) (Say.csr-value E f (n ∙ ap not z) c nc)

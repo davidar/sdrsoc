@@ -1,0 +1,404 @@
+-- SPDX-License-Identifier: MIT
+-- What the invariants and facts say, in the model's words. Conditions keep the circuits' form: `cond a b false` is `a && b`.
+from Prim.Native.Nat use bit_and, bit_or, bit_xor, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌, ◌<◌
+from native.Bits use bit_not
+from native.Bool use eqb, leb, ltb
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.Path use ap, refl, sym, ◌≡◌, ◌∙◌
+from core.Base use b2n, bit, field
+use core.Clauses
+from core.Cond use and-is, not-is, or-is
+from core.Mean use reader, said-of
+use core.Net
+from core.Regs use Later, dest, on, table, value, writes, before, after, rf-next
+use core.Signs
+from core.Rv32 use Cpu, W, act, alt, alu, csr, exec, expand, f3, f7, fetch, goto, imm_i, is_alu, is_base, is_branch, is_csr, is_fence, is_jalr, is_load, is_mul, is_store, legal, misaligned, opc, rd, reserved, rs1, rs2, set, shift, step, sx
+from core.Steps use Facts, Given, Inv
+
+-- ---- the netlist's values, by their names in the text
+
+abbrev pub inst : (ℕ → ℕ) → ℕ                 -- the instruction in execute, and in decode
+inst E = E Net.v_execute_INSTRUCTION % 2 ^ 32
+abbrev pub dinst : (ℕ → ℕ) → ℕ
+dinst E = E Net.v_IBusSimplePlugin_injector_decodeInput_payload_rsp_inst % 2 ^ 32
+abbrev pub epc : (ℕ → ℕ) → ℕ
+epc E = E Net.v_decode_to_execute_PC % 2 ^ 32
+abbrev pub dpc : (ℕ → ℕ) → ℕ
+dpc E = E Net.v_IBusSimplePlugin_decodePc_pcReg % 2 ^ 32
+abbrev pub ev : (ℕ → ℕ) → Bool                -- execute, decode hold an instruction
+ev E = on E Net.v_execute_arbitration_isValid
+abbrev pub dv : (ℕ → ℕ) → Bool
+dv E = on E Net.v_IBusSimplePlugin_injector_decodeInput_valid
+abbrev pub short : (ℕ → ℕ) → Bool             -- it was a compressed one
+short E = on E Net.v_decode_to_execute_IS_RVC
+abbrev pub dshort : (ℕ → ℕ) → Bool
+dshort E = on E Net.v_IBusSimplePlugin_injector_decodeInput_payload_isRvc
+abbrev pub fire : (ℕ → ℕ) → Bool              -- an instruction retires; an exception is taken; an interrupt is taken
+fire E = on E Net.w_execute_arbitration_isFiring
+abbrev pub exc : (ℕ → ℕ) → Bool
+exc E = on E Net.v_CsrPlugin_hadException
+abbrev pub intr : (ℕ → ℕ) → Bool
+intr E = on E Net.w_CsrPlugin_interruptJump
+-- the address of the next instruction to retire
+abbrev pub pc : (ℕ → ℕ) → ℕ
+pc E = cond (cond (ev E) true (exc E)) (epc E) (dpc E)
+
+-- ---- arithmetic instructions
+
+abbrev pub cls : ℕ → Bool
+cls w =
+    let sh = cond (eqb (f3 w) 1) true (eqb (f3 w) 5) in
+    cond (cond (eqb (opc w) 51) (cond (eqb (f7 w) 0) true (cond (eqb (f7 w) 32) (cond (eqb (f3 w) 0) true (eqb (f3 w) 5)) false)) false) true
+      (cond (eqb (opc w) 19) (cond (cond sh false true) true (cond (eqb (f7 w) 0) true (cond (eqb (f7 w) 32) (eqb (f3 w) 5) false))) false)
+
+cls-eq : (a b c d e f g : Bool) → cond (cond a (cond b true (cond c (cond d true e) false)) false) true
+      (cond f (cond (cond (cond g true e) false true) true (cond b true (cond c e false))) false)
+    ≡ ((a && (b || (c && (d || e)))) || (f && (not (g || e) || b || (c && e))))
+cls-eq true true c d e f g = refl
+cls-eq true false true true e f g = refl
+cls-eq true false true false true f g = refl
+cls-eq true false true false false true true = refl
+cls-eq true false true false false true false = refl
+cls-eq true false true false false false g = refl
+cls-eq true false false d true true true = refl
+cls-eq true false false d true true false = refl
+cls-eq true false false d true false g = refl
+cls-eq true false false d false true true = refl
+cls-eq true false false d false true false = refl
+cls-eq true false false d false false g = refl
+cls-eq false true c d true true true = refl
+cls-eq false true c d true true false = refl
+cls-eq false true c d true false g = refl
+cls-eq false true c d false true true = refl
+cls-eq false true c d false true false = refl
+cls-eq false true c d false false g = refl
+cls-eq false false true d true true true = refl
+cls-eq false false true d true true false = refl
+cls-eq false false true d true false g = refl
+cls-eq false false true d false true true = refl
+cls-eq false false true d false true false = refl
+cls-eq false false true d false false g = refl
+cls-eq false false false d true true true = refl
+cls-eq false false false d true true false = refl
+cls-eq false false false d true false g = refl
+cls-eq false false false d false true true = refl
+cls-eq false false false d false true false = refl
+cls-eq false false false d false false g = refl
+
+pub cls-is : (w : ℕ) → cls w ≡ is_alu w
+unfolding is_alu
+cls-is w = cls-eq (eqb (opc w) 51) (eqb (f7 w) 0) (eqb (f7 w) 32) (eqb (f3 w) 0) (eqb (f3 w) 5) (eqb (opc w) 19) (eqb (f3 w) 1)
+
+-- the same for the wider class: jalr, branches, what goes on behind itself, all of it
+abbrev pub jalr : ℕ → Bool
+jalr w = cond (eqb (opc w) 103) (eqb (f3 w) 0) false
+abbrev pub branch : ℕ → Bool
+branch w = cond (eqb (opc w) 99) (cond (cond (eqb (f3 w) 2) true (eqb (f3 w) 3)) false true) false
+abbrev pub onward : ℕ → Bool
+onward w = cond (cls w) true (cond (eqb (opc w) 55) true (eqb (opc w) 23))
+abbrev pub base : ℕ → Bool
+base w = cond (onward w) true (cond (eqb (opc w) 111) true (cond (jalr w) true (branch w)))
+pub branch-is : (w : ℕ) → branch w ≡ is_branch w
+branch-is w = by (eqb (opc w) 99) (eqb (f3 w) 2) (eqb (f3 w) 3)
+  where
+    by : (a b c : Bool) → cond a (cond (cond b true c) false true) false ≡ (a && not (b || c))
+    by true true c = refl
+    by true false true = refl
+    by true false false = refl
+    by false b c = refl
+pub base-is : (w : ℕ) → base w ≡ is_base w
+unfolding is_base
+base-is w = ap (λ c. cond (cond c true (cond (eqb (opc w) 55) true (eqb (opc w) 23))) true (cond (eqb (opc w) 111) true (cond (jalr w) true (branch w)))) (cls-is w)
+    ∙ ors (is_alu w) (eqb (opc w) 55) (eqb (opc w) 23) (eqb (opc w) 111) (jalr w) (branch w)
+    ∙ ap (λ c. is_alu w || eqb (opc w) 55 || eqb (opc w) 23 || eqb (opc w) 111 || c || branch w) (and (eqb (opc w) 103) (eqb (f3 w) 0))
+    ∙ ap (λ c. is_alu w || eqb (opc w) 55 || eqb (opc w) 23 || eqb (opc w) 111 || (eqb (opc w) 103 && eqb (f3 w) 0) || c) (branch-is w)
+  where
+    and : (a b : Bool) → cond a b false ≡ (a && b)
+    and true b = refl
+    and false b = refl
+    ors : (a b c d e f : Bool) → cond (cond a true (cond b true c)) true (cond d true (cond e true f)) ≡ (a || b || c || d || e || f)
+    ors true b c d e f = refl
+    ors false true c d e f = refl
+    ors false false true d e f = refl
+    ors false false false true e f = refl
+    ors false false false false true f = refl
+    ors false false false false false f = refl
+
+-- ---- more values
+
+abbrev pub s1 : (ℕ → ℕ) → ℕ                   -- the operands, as execute sees them
+s1 E = E Net.w_execute_SRC1 % 2 ^ 32
+abbrev pub s2 : (ℕ → ℕ) → ℕ
+s2 E = E Net.w_execute_SRC2 % 2 ^ 32
+abbrev pub rf : (ℕ → ℕ) → ℕ → ℕ               -- the register file
+rf E i = table E before 0 i
+abbrev pub opb : (ℕ → ℕ) → ℕ
+opb E = cond (bit (inst E) 5) (rf E (rs2 (inst E))) (imm_i (inst E))
+abbrev pub busy : (ℕ → ℕ) → Bool              -- a shift is under way; places still to go; the word so far
+busy E = on E Net.v_execute_LightShifterPlugin_isActive
+abbrev pub left : (ℕ → ℕ) → ℕ
+left E = E Net.v_execute_LightShifterPlugin_amplitudeReg % 2 ^ 5
+abbrev pub part : (ℕ → ℕ) → ℕ
+part E = E Net.v_execute_LightShifterPlugin_shiftReg % 2 ^ 32
+abbrev pub busy' : (ℕ → ℕ) → Bool
+busy' E = on E Net.n_execute_LightShifterPlugin_isActive
+abbrev pub left' : (ℕ → ℕ) → ℕ
+left' E = E Net.n_execute_LightShifterPlugin_amplitudeReg % 2 ^ 5
+abbrev pub part' : (ℕ → ℕ) → ℕ
+part' E = E Net.n_execute_LightShifterPlugin_shiftReg % 2 ^ 32
+abbrev pub shifts : ℕ → Bool
+shifts w = cond (cls w) (cond (eqb (f3 w) 1) true (eqb (f3 w) 5)) false
+-- one place
+abbrev pub once : ℕ → ℕ → ℕ
+once w x = cond (eqb (f3 w) 1) (x / 1 % 2 ^ 31 * 2 + 0) (cond (bit w 30) (x / 2 ^ 31 % 2) 0 * 2 ^ 31 + x / 2 % 2 ^ 31 % 2 ^ 31)
+abbrev pub now-left : (ℕ → ℕ) → ℕ
+now-left E = cond (busy E) (left E) (s2 E / 1 % 2 ^ 5)
+abbrev pub now-part : (ℕ → ℕ) → ℕ
+now-part E = cond (busy E) (part E) (s1 E)
+abbrev pub pc' : (ℕ → ℕ) → ℕ
+pc' E = cond (cond (on E Net.n_execute_arbitration_isValid) true (on E Net.n_CsrPlugin_hadException)) (E Net.n_decode_to_execute_PC % 2 ^ 32) (E Net.n_IBusSimplePlugin_decodePc_pcReg % 2 ^ 32)
+abbrev pub trapped : (ℕ → ℕ) → Bool
+trapped E = cond (exc E) true (intr E)
+
+-- ---- mret, wfi, fence, CSR instructions
+
+abbrev pub mret : ℕ → Bool
+mret w = eqb w 807403635
+abbrev pub idle : ℕ → Bool                     -- wfi, fence
+idle w = cond (eqb w 273678451) true (cond (eqb (opc w) 15) (ltb (f3 w) 2) false)
+abbrev pub quiet-csr : ℕ → Bool                -- reads 0, ignores writes
+quiet-csr w =
+    let k : ℕ = csr w in let page : ℕ = k / 2 ^ 5 % 2 ^ 7 in let up = ltb 2 (k / 2 ^ 0 % 2 ^ 5) in
+    cond (cond (cond (cond (eqb (k / 2 ^ 2 % 2 ^ 10) 232) true (eqb (k / 2 ^ 4 % 2 ^ 8) 59)) true (cond (eqb k 784) true (cond (eqb k 835) true (cond (eqb k 2816) true (cond (eqb k 2818) true (cond (eqb k 2944) true (cond (eqb k 2946) true false))))))) true
+      (cond up (cond (eqb page 25) true (cond (eqb page 88) true (cond (eqb page 92) true false))) false)) true
+      (cond (cond (cond (eqb (w / 2 ^ 12 % 2 ^ 2) 1) false true) (eqb (rs1 w) 0) false)
+        (cond (cond up (cond (eqb page 96) true (cond (eqb page 100) true false)) false) true
+          (cond (eqb k 3857) true (cond (eqb k 3858) true (cond (eqb k 3859) true (cond (eqb k 3860) true (cond (eqb k 3861) true false)))))) false)
+abbrev pub counts : ℕ → Bool                   -- names mcycle, minstret, mcycleh or minstreth
+counts w = let k : ℕ = csr w in
+    cond (cond (eqb (opc w) 115) (cond (eqb (w / 2 ^ 12 % 2 ^ 2) 0) false true) false) (cond (eqb k 2816) true (cond (eqb k 2818) true (cond (eqb k 2944) true (cond (eqb k 2946) true false)))) false
+abbrev pub csrs : ℕ → Bool
+csrs w = let k : ℕ = csr w in
+    cond (cond (eqb (opc w) 115) (cond (eqb (w / 2 ^ 12 % 2 ^ 2) 0) false true) false)
+      (cond (cond (eqb k 768) true (cond (eqb k 769) true (cond (eqb k 772) true (cond (eqb k 773) true (cond (eqb k 832) true (cond (eqb k 833) true (cond (eqb k 834) true (cond (eqb k 836) true false))))))))
+        true (quiet-csr w)) false
+abbrev pub cover : ℕ → Bool                    -- all classes that are done
+cover w = cond (base w) true (cond (mret w) true (cond (idle w) true (csrs w)))
+abbrev pub silent : ℕ → Bool                   -- writes no register
+silent w = cond (branch w) true (cond (mret w) true (idle w))
+-- two flags at digits 7 and 3, under what is above them
+abbrev pub flags : ℕ → ℕ → ℕ → ℕ
+flags h a b = ((((h * 2 ^ 3 + 0 % 2 ^ 3) * 2 ^ 1 + a % 2 ^ 1) * 2 ^ 3 + 0 % 2 ^ 3) * 2 ^ 1 + b % 2 ^ 1) * 2 ^ 3 + 0 % 2 ^ 3
+abbrev pub csr-puts : ℕ → Bool                 -- the instruction writes the CSR
+csr-puts w = cond (eqb (w / 2 ^ 12 % 2 ^ 2) 1) true (cond (eqb (rs1 w) 0) false true)
+abbrev pub csr-old : (ℕ → ℕ) → ℕ               -- the CSR's word, and the word written to it
+csr-old E = let k : ℕ = csr (inst E) in
+    cond (eqb k 768) (flags (0 * 2 ^ 2 + 3 % 2 ^ 2) (E Net.v_CsrPlugin_mstatus_MPIE % 2 ^ 1) (E Net.v_CsrPlugin_mstatus_MIE % 2 ^ 1))
+    (cond (eqb k 772) (flags (0 * 2 ^ 1 + E Net.v_CsrPlugin_mie_MEIE % 2 ^ 1 % 2 ^ 1) (E Net.v_CsrPlugin_mie_MTIE % 2 ^ 1) (E Net.v_CsrPlugin_mie_MSIE % 2 ^ 1))
+    (cond (eqb k 773) (E Net.v_CsrPlugin_mtvec_base % 2 ^ 30 * 2 ^ 2 + 0 % 2 ^ 2)
+    (cond (eqb k 833) (E Net.v_CsrPlugin_mepc_base % 2 ^ 31 * 2 ^ 1 + 0 % 2 ^ 1)
+    (cond (eqb k 834) ((E Net.v_CsrPlugin_mcause_interrupt % 2 ^ 1 * 2 ^ 27 + 0 % 2 ^ 27) * 2 ^ 4 + E Net.v_CsrPlugin_mcause_exceptionCode % 2 ^ 4 % 2 ^ 4)
+    (cond (eqb k 836) (flags (0 * 2 ^ 1 + E Net.v_CsrPlugin_mip_MEIP % 2 ^ 1 % 2 ^ 1) (E Net.v_CsrPlugin_mip_MTIP % 2 ^ 1) (E Net.v_CsrPlugin_mip_MSIP % 2 ^ 1))
+    (cond (eqb k 832) (E Net.v_CsrPlugin_mscratch % 2 ^ 32) (cond (eqb k 769) 1073746180 0)))))))
+abbrev pub csr-src : (ℕ → ℕ) → ℕ
+csr-src E = cond (bit (inst E) 14) (0 * 2 ^ 5 + rs1 (inst E) % 2 ^ 5) (E Net.v_zz_RegFilePlugin_regFile_port0 % 2 ^ 32)
+abbrev pub csr-new : (ℕ → ℕ) → ℕ
+csr-new E = cond (eqb (inst E / 2 ^ 12 % 2 ^ 2) 1) (csr-src E) (cond (eqb (inst E / 2 ^ 12 % 2 ^ 2) 2) (bit_or (csr-old E) (csr-src E)) (bit_and (csr-old E) (bit_not 32 (csr-src E))))
+
+-- ---- loads and stores, what is an instruction at all, exceptions
+
+abbrev pub loads : ℕ → Bool
+loads w = cond (eqb (opc w) 3) (cond (eqb (f3 w) 0) true (cond (eqb (f3 w) 1) true (cond (eqb (f3 w) 2) true (cond (eqb (f3 w) 4) true (cond (eqb (f3 w) 5) true false))))) false
+abbrev pub stores : ℕ → Bool
+stores w = cond (eqb (opc w) 35) (ltb (f3 w) 3) false
+abbrev pub lawful : ℕ → Bool
+lawful w = cond (cond (cond (cond (cond (cond (cond (cond (cond (cond (cls w) true (cond (eqb (opc w) 51) (eqb (f7 w) 1) false)) true (branch w)) true (loads w)) true (stores w)) true (jalr w)) true
+    (cond (eqb (opc w) 15) (ltb (f3 w) 2) false)) true (csrs w)) true (cond (eqb (opc w) 55) true (cond (eqb (opc w) 23) true (cond (eqb (opc w) 111) true false)))) true (mret w)) true (eqb w 273678451)
+abbrev pub port : (ℕ → ℕ) → ℕ                  -- rs1 as execute reads it; the address of a load or store by it; is it misaligned?
+port E = E Net.v_zz_RegFilePlugin_regFile_port0 % 2 ^ 32
+abbrev pub addr : (ℕ → ℕ) → ℕ
+addr E = (port E + cond (bit (inst E) 5) ((cond (bit (inst E) 31) 1048575 0 * 2 ^ 7 + inst E / 2 ^ 25 % 2 ^ 7 % 2 ^ 7) * 2 ^ 5 + dest E % 2 ^ 5) (cond (bit (inst E) 31) 1048575 0 * 2 ^ 12 + csr (inst E) % 2 ^ 12)) % 2 ^ 32
+abbrev pub crooked : (ℕ → ℕ) → Bool
+crooked E = cond (eqb (inst E / 2 ^ 12 % 2 ^ 2) 1) (bit (addr E) 0) (cond (eqb (inst E / 2 ^ 12 % 2 ^ 2) 2) (cond (eqb (addr E / 2 ^ 0 % 2 ^ 2) 0) false true) false)
+abbrev pub ld-half : ℕ → ℕ → ℕ                  -- out of the word d on the bus: the half-word and the byte at address a; what a load of kind k makes of it
+ld-half a d = cond (bit a 1) (d / 2 ^ 16 % 2 ^ 16) (d / 2 ^ 0 % 2 ^ 16)
+abbrev pub ld-byte : ℕ → ℕ → ℕ
+ld-byte a d = cond (bit a 0) (ld-half a d / 2 ^ 8 % 2 ^ 8) (ld-half a d / 2 ^ 0 % 2 ^ 8)
+abbrev pub ld-of : ℕ → ℕ → ℕ → ℕ
+ld-of k a d = cond (eqb k 0) (cond (bit (ld-byte a d) 7) 16777215 0 * 2 ^ 8 + ld-byte a d % 2 ^ 8) (cond (eqb k 1) (cond (bit (ld-half a d) 15) 65535 0 * 2 ^ 16 + ld-half a d % 2 ^ 16)
+    (cond (eqb k 2) d (cond (eqb k 4) (0 * 2 ^ 8 + ld-byte a d % 2 ^ 8) (0 * 2 ^ 16 + ld-half a d % 2 ^ 16))))
+abbrev pub ld-word : (ℕ → ℕ) → ℕ
+ld-word E = ld-of (f3 (inst E)) (addr E) (E Net.i_ddat % 2 ^ 32)
+abbrev pub sent : (ℕ → ℕ) → Bool               -- the data bus: the load in execute has asked; and on the next clock. A request is out; the memory answers it; one goes out next
+sent E = on E Net.v_zz_dBus_cmd_valid
+abbrev pub sent' : (ℕ → ℕ) → Bool
+sent' E = on E Net.n_zz_dBus_cmd_valid
+abbrev pub asking : (ℕ → ℕ) → Bool
+asking E = on E Net.w_dcyc
+abbrev pub acked : (ℕ → ℕ) → Bool
+acked E = on E Net.i_dack
+abbrev pub began : (ℕ → ℕ) → Bool
+began E = cond (on E Net.n_dcyc) (cond (asking E) false true) false
+abbrev pub code : (ℕ → ℕ) → ℕ                  -- the cause of the exception that waits; on the next clock
+code E = E Net.v_CsrPlugin_exceptionPortCtrl_exceptionContext_code % 2 ^ 4
+abbrev pub code' : (ℕ → ℕ) → ℕ
+code' E = E Net.n_CsrPlugin_exceptionPortCtrl_exceptionContext_code % 2 ^ 4
+abbrev pub exd : (ℕ → ℕ) → Bool                -- an exception waits in decode; in execute
+exd E = on E Net.v_CsrPlugin_exceptionPendings_0
+abbrev pub exe : (ℕ → ℕ) → Bool
+exe E = on E Net.v_CsrPlugin_exceptionPendings_1
+
+-- the pc is even, in decode and in execute
+abbrev pub evens : Bool → ℕ → ℕ → Bool
+evens v d e = cond (cond (bit d 0) false true) (cond v (cond (bit e 0) false true) true) false
+abbrev pub even-now : (ℕ → ℕ) → Bool
+even-now E = evens (cond (ev E) true (exc E)) (dpc E) (epc E)
+abbrev pub even-next : (ℕ → ℕ) → Bool
+even-next E = evens (cond (on E Net.n_execute_arbitration_isValid) true (on E Net.n_CsrPlugin_hadException)) (E Net.n_IBusSimplePlugin_decodePc_pcReg % 2 ^ 32) (E Net.n_decode_to_execute_PC % 2 ^ 32)
+
+-- ---- which word stands in execute and in decode, for the halves of the chosen word of the code memory
+
+abbrev pub mA : (ℕ → ℕ) → ℕ
+mA E = E Net.v_memA % 2 ^ 30
+abbrev pub half : (ℕ → ℕ) → ℕ → ℕ             -- the half that address p is in, and what it stands for as a compressed instruction
+half E p = cond (bit p 1) (E Net.v_memU % 2 ^ 16) (E Net.v_memL % 2 ^ 16)
+abbrev pub long : (ℕ → ℕ) → ℕ → ℕ
+long E p = cond (bit p 1) (E Net.v_memXU % 2 ^ 32) (E Net.v_memXL % 2 ^ 32)
+
+abbrev pub rsv : ℕ → Bool                      -- Rv32.reserved
+rsv h =
+    let k : ℕ = h / 2 ^ 0 % 2 ^ 2 * 2 ^ 3 + h / 2 ^ 13 % 2 ^ 3 % 2 ^ 3 in let s : ℕ = h / 2 ^ 12 % 2 ^ 1 in
+    cond (cond (cond (cond (cond (cond (cond (eqb k 0) (eqb (h / 2 ^ 5 % 2 ^ 8) 0) false) (cond (eqb h 0) false true) false) true (cond (cond (eqb k 11) (eqb s 0) false) (eqb (h / 2 ^ 2 % 2 ^ 5) 0) false)) true
+      (cond (cond (eqb k 12) (eqb s 1) false) (cond (eqb (h / 2 ^ 10 % 2 ^ 2) 2) false true) false)) true (cond (eqb k 16) (eqb s 1) false)) true (cond (eqb k 18) (eqb (h / 2 ^ 7 % 2 ^ 5) 0) false)) true (eqb h 32770)
+
+-- what is known of the word w at p, s = it is a compressed one, when the half it starts in is h, standing for x: its first half; its second
+pub record First (h x w : ℕ) (s : Bool) : Type 0 where
+  pub kind : s ≡ not (eqb (h % 4) 3)
+  pub whole : s ≡ true → rsv h ≡ false → w ≡ x
+  pub low : s ≡ false → w % 2 ^ 16 ≡ h
+
+pull : (b : Bool) (u l : ℕ) → rsv (cond b u l) ≡ cond b (rsv u) (rsv l)
+pull true u l = refl
+pull false u l = refl
+first : (ve vs p a hu hl xu xl w : ℕ) → eqb (ve % 2) 1 ≡ true → p / 4 % 2 ^ 30 ≡ a
+    → cond (cond (eqb (ve % 2) 1) (eqb (p / 4 % 2 ^ 30) a) false)
+        (cond (eqb (vs % 2) (cond (eqb (cond (bit p 1) hu hl / 1 % 4) 3) 0 1))
+          (cond (eqb (vs % 2) 1) (cond (bit p 1) (cond (rsv hu) true (eqb w xu)) (cond (rsv hl) true (eqb w xl))) (eqb (w / 1 % 2 ^ 16) (cond (bit p 1) hu hl))) false) true ≡ true
+    → First (cond (bit p 1) hu hl) (cond (bit p 1) xu xl) w (eqb (vs % 2) 1)
+first ve vs p a hu hl xu xl w e q r = go (rsv hu) (rsv hl) (pull (bit p 1) hu hl) r
+  where
+    fw : (s k xu xl w l h : ℕ) (b ru rl : Bool) → cond (eqb s k) (cond (eqb s 1) (cond b (cond ru true (eqb w xu)) (cond rl true (eqb w xl))) (eqb l h)) false ≡ true
+        → eqb s 1 ≡ true → cond b ru rl ≡ false → w ≡ cond b xu xl
+    fw s k xu xl w l h true ru rl r a c = grind
+    fw s k xu xl w l h false ru rl r a c = grind
+    go : (ru rl : Bool) → rsv (cond (bit p 1) hu hl) ≡ cond (bit p 1) ru rl
+        → cond (cond (eqb (ve % 2) 1) (eqb (p / 4 % 2 ^ 30) a) false)
+          (cond (eqb (vs % 2) (cond (eqb (cond (bit p 1) hu hl / 1 % 4) 3) 0 1))
+            (cond (eqb (vs % 2) 1) (cond (bit p 1) (cond ru true (eqb w xu)) (cond rl true (eqb w xl))) (eqb (w / 1 % 2 ^ 16) (cond (bit p 1) hu hl))) false) true ≡ true
+        → First (cond (bit p 1) hu hl) (cond (bit p 1) xu xl) w (eqb (vs % 2) 1)
+    go ru rl g r = let h : ℕ = cond (bit p 1) hu hl in record
+        { kind = grind only (e, q, r)
+        ; whole = λ a c. fw (vs % 2) (cond (eqb (h / 1 % 4) 3) 0 1) xu xl w (w / 1 % 2 ^ 16) h (bit p 1) ru rl (grind only (e, q, r)) a (sym g ∙ c)
+        ; low = λ a. grind only (e, q, r, a) }
+
+second : (ve vs p a w h : ℕ) → eqb (ve % 2) 1 ≡ true → eqb (vs % 2) 1 ≡ false → (p + 2) % 2 ^ 32 / 4 % 2 ^ 30 ≡ a
+    → cond (cond (eqb (ve % 2) 1) (cond (cond (eqb (vs % 2) 1) false true) (eqb ((p + 2) % 2 ^ 32 / 4 % 2 ^ 30) a) false) false) (eqb (w / 2 ^ 16 % 2 ^ 16) h) true ≡ true
+    → w / 2 ^ 16 % 2 ^ 16 ≡ h
+second ve vs p a w h e s q r = grind only (e, s, q, r)
+
+pub e-first : (E : ℕ → ℕ) → Inv E → ev E ≡ true → epc E / 4 % 2 ^ 30 ≡ mA E → First (half E (epc E)) (long E (epc E)) (inst E) (short E)
+unfolding reader Clauses.c_e_lo Net.V
+e-first E i e q = first (E Net.v_execute_arbitration_isValid) (E Net.v_decode_to_execute_IS_RVC) (epc E) (mA E) (E Net.v_memU % 2 ^ 16) (E Net.v_memL % 2 ^ 16) (E Net.v_memXU % 2 ^ 32) (E Net.v_memXL % 2 ^ 32) (inst E) e q
+    (said-of E (Clauses.now Clauses.c_e_lo) i.h_e_lo)
+pub d-first : (E : ℕ → ℕ) → Inv E → dv E ≡ true → dpc E / 4 % 2 ^ 30 ≡ mA E → First (half E (dpc E)) (long E (dpc E)) (dinst E) (dshort E)
+unfolding reader Clauses.c_d_lo Net.V
+d-first E i e q = first (E Net.v_IBusSimplePlugin_injector_decodeInput_valid) (E Net.v_IBusSimplePlugin_injector_decodeInput_payload_isRvc) (dpc E) (mA E) (E Net.v_memU % 2 ^ 16) (E Net.v_memL % 2 ^ 16) (E Net.v_memXU % 2 ^ 32) (E Net.v_memXL % 2 ^ 32) (dinst E) e q
+    (said-of E (Clauses.now Clauses.c_d_lo) i.h_d_lo)
+pub e-second : (E : ℕ → ℕ) → Inv E → ev E ≡ true → short E ≡ false → (epc E + 2) % 2 ^ 32 / 4 % 2 ^ 30 ≡ mA E
+    → inst E / 2 ^ 16 % 2 ^ 16 ≡ half E ((epc E + 2) % 2 ^ 32)
+unfolding reader Clauses.c_e_hi Net.V
+e-second E i e s q = second (E Net.v_execute_arbitration_isValid) (E Net.v_decode_to_execute_IS_RVC) (epc E) (mA E) (inst E) (half E ((epc E + 2) % 2 ^ 32)) e s q
+    (said-of E (Clauses.now Clauses.c_e_hi) i.h_e_hi)
+pub d-second : (E : ℕ → ℕ) → Inv E → dv E ≡ true → dshort E ≡ false → (dpc E + 2) % 2 ^ 32 / 4 % 2 ^ 30 ≡ mA E
+    → dinst E / 2 ^ 16 % 2 ^ 16 ≡ half E ((dpc E + 2) % 2 ^ 32)
+unfolding reader Clauses.c_d_hi Net.V
+d-second E i e s q = second (E Net.v_IBusSimplePlugin_injector_decodeInput_valid) (E Net.v_IBusSimplePlugin_injector_decodeInput_payload_isRvc) (dpc E) (mA E) (dinst E) (half E ((dpc E + 2) % 2 ^ 32)) e s q
+    (said-of E (Clauses.now Clauses.c_d_hi) i.h_d_hi)
+
+-- ---- the same without the chosen address: the word at p is the code memory's
+
+-- ---- multiply and divide. Which operand has its sign taken off (k: funct3), and is the quotient or remainder turned at the end
+
+abbrev pub muls : ℕ → Bool
+muls w = cond (eqb (opc w) 51) (eqb (f7 w) 1) false
+abbrev pub mulw : ℕ → Bool
+mulw w = cond (muls w) (cond (bit (f3 w) 2) false true) false
+abbrev pub divw : ℕ → Bool
+divw w = cond (muls w) (bit (f3 w) 2) false
+abbrev pub port2 : (ℕ → ℕ) → ℕ
+port2 E = E Net.v_zz_RegFilePlugin_regFile_port1 % 2 ^ 32
+abbrev pub minus-a : (ℕ → ℕ) → Bool
+minus-a E = core.Signs.minus1 (f3 (inst E)) (port E)
+abbrev pub minus-b : (ℕ → ℕ) → Bool
+minus-b E = core.Signs.minus2 (f3 (inst E)) (port2 E)
+abbrev pub turned : (ℕ → ℕ) → Bool
+turned E = core.Signs.turn (f3 (inst E)) (port E) (port2 E)
+abbrev pub on-it : (ℕ → ℕ) → Bool               -- the operands are taken, the places are being done
+on-it E = on E Net.v_execute_MulDivIterativePlugin_frontendOk
+abbrev pub on-it' : (ℕ → ℕ) → Bool
+on-it' E = on E Net.n_execute_MulDivIterativePlugin_frontendOk
+abbrev pub rev : (ℕ → ℕ) → Bool
+rev E = on E Net.v_zz_execute_MulDivIterativePlugin_div_result_5
+abbrev pub rev' : (ℕ → ℕ) → Bool
+rev' E = on E Net.n_zz_execute_MulDivIterativePlugin_div_result_5
+abbrev pub mul-at : (ℕ → ℕ) → ℕ
+mul-at E = E Net.v_execute_MulDivIterativePlugin_mul_counter_value % 2 ^ 6
+abbrev pub mul-at' : (ℕ → ℕ) → ℕ
+mul-at' E = E Net.n_execute_MulDivIterativePlugin_mul_counter_value % 2 ^ 6
+abbrev pub div-at : (ℕ → ℕ) → ℕ
+div-at E = E Net.v_execute_MulDivIterativePlugin_div_counter_value % 2 ^ 6
+abbrev pub div-at' : (ℕ → ℕ) → ℕ
+div-at' E = E Net.n_execute_MulDivIterativePlugin_div_counter_value % 2 ^ 6
+abbrev pub ra : (ℕ → ℕ) → ℕ
+ra E = E Net.v_execute_MulDivIterativePlugin_rs1 % 2 ^ 33
+abbrev pub ra' : (ℕ → ℕ) → ℕ
+ra' E = E Net.n_execute_MulDivIterativePlugin_rs1 % 2 ^ 33
+abbrev pub rb : (ℕ → ℕ) → ℕ
+rb E = E Net.v_execute_MulDivIterativePlugin_rs2 % 2 ^ 32
+abbrev pub rb' : (ℕ → ℕ) → ℕ
+rb' E = E Net.n_execute_MulDivIterativePlugin_rs2 % 2 ^ 32
+abbrev pub acc : (ℕ → ℕ) → ℕ
+acc E = E Net.v_execute_MulDivIterativePlugin_accumulator % 2 ^ 65
+abbrev pub acc' : (ℕ → ℕ) → ℕ
+acc' E = E Net.n_execute_MulDivIterativePlugin_accumulator % 2 ^ 65
+abbrev pub quo : (ℕ → ℕ) → ℕ
+quo E = E Net.v_execute_MulDivIterativePlugin_div_result % 2 ^ 32
+abbrev pub quo' : (ℕ → ℕ) → ℕ
+quo' E = E Net.n_execute_MulDivIterativePlugin_div_result % 2 ^ 32
+
+-- instruction w at p, as the memory m has it; if m has a reserved encoding there, nothing is said of w
+pub record Word (m : ℕ → ℕ) (p w : ℕ) (s : Bool) : Type 0 where
+  pub len : s ≡ not (eqb (m (p / 2) % 4) 3)
+  pub is : (s ≡ true → reserved (m (p / 2)) ≡ false) → w ≡ (fetch m p).0
+
+pub rsv-is : (h : ℕ) → rsv h ≡ reserved h
+unfolding reserved
+rsv-is h = let one : (k : ℕ) → eqb (h / 2 ^ 0 % 2 ^ 2 * 2 ^ 3 + h / 2 ^ 13 % 2 ^ 3 % 2 ^ 3) k ≡ eqb (8 * (h % 4) + field h 13 3) k = λ k. ap (λ v. eqb v k) (key h) in
+    or-is (or-is (or-is (or-is (or-is (and-is (and-is (one 0) (self (eqb (field h 5 8) 0))) (not-is (self (eqb h 0)))) (and-is (and-is (one 11) (self (eqb (field h 12 1) 0))) (self (eqb (field h 2 5) 0))))
+      (and-is (and-is (one 12) (self (eqb (field h 12 1) 1))) (not-is (self (eqb (field h 10 2) 2))))) (and-is (one 16) (self (eqb (field h 12 1) 1)))) (and-is (one 18) (self (eqb (field h 7 5) 0)))) (self (eqb h 32770))
+  where
+    key : (h : ℕ) → h / 2 ^ 0 % 2 ^ 2 * 2 ^ 3 + h / 2 ^ 13 % 2 ^ 3 % 2 ^ 3 ≡ 8 * (h % 4) + field h 13 3
+    key h = omega
+    self : (a : Bool) → a ≡ a
+    self a = refl
+halves : (w a b : ℕ) → w < 2 ^ 32 → w % 2 ^ 16 ≡ a → w / 2 ^ 16 % 2 ^ 16 ≡ b → w ≡ a + 2 ^ 16 * b
+halves w a b l p q = omega
+
+pub word : (m : ℕ → ℕ) (p w : ℕ) (s : Bool) → w < 2 ^ 32 → First (m (p / 2)) (expand (m (p / 2))) w s → (s ≡ false → w / 2 ^ 16 % 2 ^ 16 ≡ m ((p / 2 + 1) % 2 ^ 31))
+    → Word m p w s
+word m p w s l f g = record { len = f.kind; is = is s f.kind (λ a b. f.whole a (rsv-is (m (p / 2)) ∙ b)) f.low g }
+  where
+    is : (s : Bool) → s ≡ not (eqb (m (p / 2) % 4) 3) → (s ≡ true → reserved (m (p / 2)) ≡ false → w ≡ expand (m (p / 2))) → (s ≡ false → w % 2 ^ 16 ≡ m (p / 2))
+        → (s ≡ false → w / 2 ^ 16 % 2 ^ 16 ≡ m ((p / 2 + 1) % 2 ^ 31)) → (s ≡ true → reserved (m (p / 2)) ≡ false) → w ≡ (fetch m p).0
+    is true k a b c r = unfold fetch in grind only (k, a refl (r refl))
+    is false k a b c r = unfold fetch in grind only (k, halves w (m (p / 2)) (m ((p / 2 + 1) % 2 ^ 31)) l (b refl) (c refl))

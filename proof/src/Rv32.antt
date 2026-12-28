@@ -1,0 +1,358 @@
+-- SPDX-License-Identifier: MIT
+-- The instruction set as the firmware uses it: RV32IMC, machine mode only, `wfi`, `mret`, `ecall`, `ebreak`, and the CSRs
+-- mstatus, mie, mip, mtvec, mepc, mcause.
+-- Hand-written, as total functions on natural numbers, and read against the RISC-V manuals of 8 May 2025: U = Volume I, unprivileged;
+-- P = Volume II, privileged. Section numbers stand at what is not obvious. One `step` is one instruction or one trap. What is not here: A, F, D, other CSRs and privilege levels, the memory's contents (a load's answer is an argument).
+from Prim.Native.Nat use bit_and, bit_or, bit_xor, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+from native.Bool use eqb, leb, ltb
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from core.Base use b2n, bit, elem, field
+from std.List use [], ◌∷◌
+
+pub record Cpu : Type 0 where
+  pub pc : ℕ              -- the next instruction's address
+  pub x : ℕ → ℕ           -- x0 .. x31; x0 is 0
+  pub mie : Bool          -- mstatus.MIE and MPIE (P 3.1.6.1). MPP is always M: the least-privileged mode there is
+  pub mpie : Bool
+  pub msie : Bool         -- mie.MSIE, MTIE, MEIE
+  pub mtie : Bool
+  pub meie : Bool
+  pub mtvec : ℕ           -- direct mode: a multiple of 4 (P 3.1.7)
+  pub mepc : ℕ
+  pub mcause : ℕ
+  pub mscratch : ℕ
+
+-- what an instruction asks of the data memory. Addresses are bytes; size is 1, 2 or 4
+pub data Act : Type 0 where
+  none : Act
+  load : ℕ → ℕ → Act
+  store : ℕ → ℕ → ℕ → Act   -- address, size, value
+
+-- ---- words
+
+abbrev pub W : ℕ
+W = 2 ^ 32
+-- v, of w binary digits, as a signed number, in 32 digits
+abbrev pub sx : ℕ → ℕ → ℕ
+sx w v = cond (bit v (w - 1)) (v + (W - 2 ^ w)) v
+abbrev pub flip : ℕ → ℕ              -- unsigned order on `flip` is signed order
+flip a = (a + 2 ^ 31) % W
+abbrev pub inv : ℕ → ℕ
+inv a = W - 1 - a
+
+-- ---- fields of an instruction
+
+abbrev pub opc : ℕ → ℕ
+opc w = field w 0 7
+abbrev pub rd : ℕ → ℕ
+rd w = field w 7 5
+abbrev pub f3 : ℕ → ℕ
+f3 w = field w 12 3
+abbrev pub rs1 : ℕ → ℕ
+rs1 w = field w 15 5
+abbrev pub rs2 : ℕ → ℕ
+rs2 w = field w 20 5
+abbrev pub f7 : ℕ → ℕ
+f7 w = field w 25 7
+abbrev pub csr : ℕ → ℕ
+csr w = field w 20 12
+
+abbrev pub imm_i : ℕ → ℕ
+imm_i w = sx 12 (field w 20 12)
+unfoldable pub imm_s : ℕ → ℕ
+imm_s w = sx 12 (field w 7 5 + 2 ^ 5 * field w 25 7)
+unfoldable pub imm_b : ℕ → ℕ
+imm_b w = sx 13 (2 * field w 8 4 + 2 ^ 5 * field w 25 6 + 2 ^ 11 * field w 7 1 + 2 ^ 12 * field w 31 1)
+unfoldable pub imm_u : ℕ → ℕ
+imm_u w = field w 12 20 * 2 ^ 12
+unfoldable pub imm_j : ℕ → ℕ
+imm_j w = sx 21 (2 * field w 21 10 + 2 ^ 11 * field w 20 1 + 2 ^ 12 * field w 12 8 + 2 ^ 20 * field w 31 1)
+
+-- ---- arithmetic. `alt` is bit 30: subtract, or shift in the sign
+
+unfoldable pub shift : ℕ → Bool → ℕ → ℕ → ℕ
+shift k alt a s =
+    cond (eqb k 1) (a * 2 ^ s % W) (
+      cond (alt && bit a 31) (inv (inv a / 2 ^ s)) (a / 2 ^ s))
+
+unfoldable pub alu : ℕ → Bool → ℕ → ℕ → ℕ
+alu k alt a b =
+    cond (eqb k 0) (cond alt ((a + (W - b)) % W) ((a + b) % W)) (
+    cond (eqb k 1) (shift 1 alt a (b % 2 ^ 5)) (
+    cond (eqb k 2) (b2n (ltb (flip a) (flip b))) (
+    cond (eqb k 3) (b2n (ltb a b)) (
+    cond (eqb k 4) (bit_xor a b) (
+    cond (eqb k 5) (shift 5 alt a (b % 2 ^ 5)) (
+    cond (eqb k 6) (bit_or a b) (
+      bit_and a b)))))))
+
+abbrev pub neg : ℕ → ℕ
+neg a = (W - a) % W
+abbrev pub mag : ℕ → ℕ
+mag a = cond (bit a 31) (neg a) a
+abbrev pub long : Bool → ℕ → ℕ         -- as a 64-bit number, signed or not
+long s a = cond (s && bit a 31) (a + (2 ^ 64 - W)) a
+
+-- division by zero and overflow give values, not traps (U 12.2, table of results)
+unfoldable pub muldiv : ℕ → ℕ → ℕ → ℕ
+muldiv k a b =
+    cond (eqb k 0) (a * b % W) (
+    cond (eqb k 1) (long true a * long true b % 2 ^ 64 / W) (
+    cond (eqb k 2) (long true a * long false b % 2 ^ 64 / W) (
+    cond (eqb k 3) (a * b / W) (
+    cond (eqb k 4) (cond (eqb b 0) (W - 1) (let q = mag a / mag b in cond (eqb (b2n (bit a 31)) (b2n (bit b 31))) q (neg q))) (
+    cond (eqb k 5) (cond (eqb b 0) (W - 1) (a / b)) (
+    cond (eqb k 6) (cond (eqb b 0) a (let r = mag a % mag b in cond (bit a 31) (neg r) r)) (
+      cond (eqb b 0) a (a % b))))))))
+
+unfoldable pub taken : ℕ → ℕ → ℕ → Bool
+taken k a b =
+    cond (eqb k 0) (eqb a b) (
+    cond (eqb k 1) (not (eqb a b)) (
+    cond (eqb k 4) (ltb (flip a) (flip b)) (
+    cond (eqb k 5) (not (ltb (flip a) (flip b))) (
+    cond (eqb k 6) (ltb a b) (
+      not (ltb a b))))))
+
+-- ---- which words are instructions, by class
+
+-- register-register and register-immediate arithmetic, without the M extension (U 2.4). A shift by an immediate has funct7 0 or 32 (U 2.4.1)
+unfoldable pub is_alu : ℕ → Bool
+is_alu w =
+    let sh = eqb (f3 w) 1 || eqb (f3 w) 5 in
+    (eqb (opc w) 51 && (eqb (f7 w) 0 || (eqb (f7 w) 32 && (eqb (f3 w) 0 || eqb (f3 w) 5))))
+    || (eqb (opc w) 19 && (not sh || eqb (f7 w) 0 || (eqb (f7 w) 32 && eqb (f3 w) 5)))
+abbrev pub is_mul : ℕ → Bool
+is_mul w = eqb (opc w) 51 && eqb (f7 w) 1
+abbrev pub is_branch : ℕ → Bool
+is_branch w = eqb (opc w) 99 && not (eqb (f3 w) 2 || eqb (f3 w) 3)
+-- all that has to do with nothing but the registers and the pc: arithmetic, lui, auipc, jal, jalr, branches
+unfoldable pub is_base : ℕ → Bool
+is_base w = is_alu w || eqb (opc w) 55 || eqb (opc w) 23 || eqb (opc w) 111 || (eqb (opc w) 103 && eqb (f3 w) 0) || is_branch w
+abbrev pub is_load : ℕ → Bool
+is_load w = eqb (opc w) 3 && elem (f3 w) (0 ∷ 1 ∷ 2 ∷ 4 ∷ 5 ∷ [])
+abbrev pub is_store : ℕ → Bool
+is_store w = eqb (opc w) 35 && ltb (f3 w) 3
+abbrev pub is_jalr : ℕ → Bool
+is_jalr w = eqb (opc w) 103 && eqb (f3 w) 0
+abbrev pub is_fence : ℕ → Bool         -- U 2.7. Nothing to do on this memory
+is_fence w = eqb (opc w) 15 && ltb (f3 w) 2
+-- CSRs that read 0 and ignore writes, as they may where there is nothing behind them: pmpcfg0-3, pmpaddr0-15 (P 3.7), mhpmevent3-31,
+-- mhpmcounter3-31 and their upper halves (P 3.1.11), mstatush (P 3.1.6), mtval (P 3.1.16). Read-only, so that a write is illegal (P 2.1):
+-- hpmcounter3-31, mvendorid, marchid, mimpid, mhartid, mconfigptr (P 3.1.2 to 3.1.5, 3.1.17). What shows the counters to
+-- other modes is not there: cycle, instret (P 3.1.10), mcounteren (P 3.1.11: only with U-mode). For mcycle and minstret, 0 is a placeholder: see `counter`
+unfoldable pub reads_0 : ℕ → Bool
+reads_0 w =
+    let k : ℕ = csr w in
+    eqb (k / 4) 232 || eqb (k / 16) 59 || elem k (784 ∷ 835 ∷ 2816 ∷ 2818 ∷ 2944 ∷ 2946 ∷ []) || (leb 3 (k % 32) && elem (k / 32) (25 ∷ 88 ∷ 92 ∷ []))
+    || (not (eqb (f3 w % 4) 1) && eqb (rs1 w) 0 && ((leb 3 (k % 32) && elem (k / 32) (96 ∷ 100 ∷ [])) || elem k (3857 ∷ 3858 ∷ 3859 ∷ 3860 ∷ 3861 ∷ [])))
+-- an instruction on mcycle, minstret, mcycleh or minstreth (P 3.1.10). The model does not count: it has the instruction as the machine does it but for
+-- the value read, for which it says 0, so its result is not to be relied on (the theorem leaves these instructions out)
+unfoldable pub counter : ℕ → Bool
+counter w = eqb (opc w) 115 && not (eqb (f3 w % 4) 0) && elem (csr w) (2816 ∷ 2818 ∷ 2944 ∷ 2946 ∷ [])
+abbrev pub is_csr : ℕ → Bool
+is_csr w = eqb (opc w) 115 && not (eqb (f3 w % 4) 0) && (elem (csr w) (768 ∷ 769 ∷ 772 ∷ 773 ∷ 832 ∷ 833 ∷ 834 ∷ 836 ∷ []) || reads_0 w)
+abbrev pub MRET : ℕ
+MRET = 807403635                      -- 0x30200073 (P 3.3.2)
+abbrev pub WFI : ℕ
+WFI = 273678451                       -- 0x10500073; doing nothing is legal (P 3.3.3)
+abbrev pub ECALL : ℕ
+ECALL = 115                           -- 0x00000073: always a trap (P 3.3.1)
+abbrev pub EBREAK : ℕ
+EBREAK = 1048691                      -- 0x00100073
+-- the rest of the system instructions that do not trap: mret, wfi, fence
+abbrev pub is_sys : ℕ → Bool
+is_sys w = eqb w MRET || eqb w WFI || is_fence w
+unfoldable pub legal : ℕ → Bool
+legal w = is_alu w || is_mul w || is_branch w || is_load w || is_store w || is_jalr w || is_fence w || is_csr w
+    || elem (opc w) (55 ∷ 23 ∷ 111 ∷ []) || eqb w MRET || eqb w WFI
+
+-- ---- CSRs
+
+-- `up`: the interrupts that are pending, as mip shows them; it is the surroundings that raise and clear them (P 3.1.9)
+abbrev pub pending : ℕ → ℕ
+pending up = 2048 * b2n (bit up 11) + 128 * b2n (bit up 7) + 8 * b2n (bit up 3)
+abbrev pub MISA : ℕ
+MISA = 1073746180                      -- 0x40001104: 32 digits wide, with I, M and C (P 3.1.1). Writes change nothing
+unfoldable pub csr_read : Cpu → ℕ → ℕ → ℕ
+csr_read c up k =
+    cond (eqb k 768) (6144 + 128 * b2n c.mpie + 8 * b2n c.mie) (   -- mstatus, MPP = 3
+    cond (eqb k 772) (2048 * b2n c.meie + 128 * b2n c.mtie + 8 * b2n c.msie) (
+    cond (eqb k 773) (c.mtvec) (
+    cond (eqb k 833) (c.mepc) (
+    cond (eqb k 834) (c.mcause) (
+    cond (eqb k 836) (pending up) (
+    cond (eqb k 832) (c.mscratch) (
+    cond (eqb k 769) MISA 0)))))))
+
+unfoldable pub csr_write : Cpu → ℕ → ℕ → Cpu
+csr_write c k v =
+    cond (eqb k 768) (record c { mie = bit v 3; mpie = bit v 7 }) (
+    cond (eqb k 772) (record c { msie = bit v 3; mtie = bit v 7; meie = bit v 11 }) (
+    cond (eqb k 773) (record c { mtvec = v / 4 * 4 }) (
+    cond (eqb k 833) (record c { mepc = v / 2 * 2 }) (   -- bit 0 of mepc is always 0, bit 1 is kept with C (P 3.1.14)
+    cond (eqb k 834) (record c { mcause = 2 ^ 31 * (v / 2 ^ 31) + v % 16 }) (   -- WLRL: only codes that exist need be kept (P 3.1.15)
+    cond (eqb k 832) (record c { mscratch = v }) (
+      c))))))                                                                -- mip: its three bits are read-only (P 3.1.9); misa; reads_0
+
+-- ---- one instruction
+
+unfoldable pub set : Cpu → ℕ → ℕ → Cpu
+set c r v = record c { x = λ i. cond (eqb i r && not (eqb r 0)) v (c.x i) }
+
+abbrev pub goto : Cpu → ℕ → Cpu
+goto c a = record c { pc = a }
+
+-- the second operand of arithmetic: rs2, or the immediate
+abbrev pub opb : Cpu → ℕ → ℕ
+opb c w = cond (bit w 5) (c.x (rs2 w)) (imm_i w)
+-- bit 30 means something for register-register arithmetic, and for shifts
+abbrev pub alt : ℕ → Bool
+alt w = bit w 30 && (bit w 5 || eqb (f3 w) 5)
+
+-- the memory's answer `ld` is the word at the address with its low two bits cleared
+unfoldable pub loaded : ℕ → ℕ → ℕ → ℕ
+loaded k a ld =
+    cond (eqb k 0) (sx 8 (ld / 2 ^ (8 * (a % 4)) % 2 ^ 8)) (
+    cond (eqb k 1) (sx 16 (ld / 2 ^ (8 * (a % 4)) % 2 ^ 16)) (
+    cond (eqb k 2) (ld) (
+    cond (eqb k 4) (ld / 2 ^ (8 * (a % 4)) % 2 ^ 8) (
+      ld / 2 ^ (8 * (a % 4)) % 2 ^ 16))))
+
+abbrev pub eaddr : Cpu → ℕ → ℕ
+eaddr c w = (c.x (rs1 w) + cond (bit w 5) (imm_s w) (imm_i w)) % W
+
+unfoldable pub act : Cpu → ℕ → Act
+act c w = cond (is_load w) (load (eaddr c w) (2 ^ (f3 w % 4)))
+    (cond (is_store w) (store (eaddr c w) (2 ^ f3 w) (c.x (rs2 w) % 2 ^ (8 * 2 ^ f3 w))) none)
+
+-- a load or store that is not aligned may trap instead of being done (U 2.6): this machine traps. Jumps cannot be misaligned with C (U 2.5)
+unfoldable pub misaligned : Cpu → ℕ → Bool
+misaligned c w = (is_load w || is_store w) && not (eqb (eaddr c w % 2 ^ (f3 w % 4)) 0)
+
+-- instruction w, `len` bytes long (2 or 4), with what the surroundings answer: the data memory's word, or for a CSR instruction the pending interrupts
+unfoldable pub exec : Cpu → ℕ → ℕ → ℕ → Cpu
+exec c w len ld =
+    let a : ℕ = c.x (rs1 w) in
+    let on : ℕ = (c.pc + len) % W in
+    let to : ℕ → Cpu = λ v. goto (set c (rd w) v) on in
+    cond (is_alu w) (to (alu (f3 w) (alt w) a (opb c w)))
+    (cond (is_mul w) (to (muldiv (f3 w) a (c.x (rs2 w))))
+    (cond (eqb (opc w) 55) (to (imm_u w))
+    (cond (eqb (opc w) 23) (to ((c.pc + imm_u w) % W))
+    (cond (eqb (opc w) 111) (goto (set c (rd w) on) ((c.pc + imm_j w) % W))
+    (cond (is_jalr w) (goto (set c (rd w) on) ((a + imm_i w) % W / 2 * 2))
+    (cond (is_branch w) (goto c (cond (taken (f3 w) a (c.x (rs2 w))) ((c.pc + imm_b w) % W) on))
+    (cond (is_load w) (to (loaded (f3 w) (eaddr c w) ld))
+    (cond (is_csr w)
+      (let old : ℕ = csr_read c ld (csr w) in
+       let v : ℕ = cond (bit w 14) (rs1 w) a in
+       let new : ℕ = cond (eqb (f3 w % 4) 1) v (cond (eqb (f3 w % 4) 2) (bit_or old v) (bit_and old (inv v))) in
+       goto (set (cond (eqb (f3 w % 4) 1 || not (eqb (rs1 w) 0)) (csr_write c (csr w) new) c) (rd w) old) on)
+    (cond (eqb w MRET) (record c { pc = c.mepc; mie = c.mpie; mpie = true })
+      (goto c on))))))))))                                                -- store, fence, wfi
+
+-- ---- compressed instructions, as the 32-bit instruction each stands for. 0 is no instruction
+-- U 27.3 (loads, stores), 27.4 (jumps, branches), 27.5 (arithmetic). 0 for what is reserved: c.addi4spn, c.lui and c.addi16sp with immediate 0,
+-- c.lwsp to x0, c.jr of x0; and for shifts with bit 12 set, which RV32 leaves to custom extensions (U 27.5.2). HINTs do what they stand for
+
+unfoldable pub r_type : ℕ → ℕ → ℕ → ℕ → ℕ → ℕ
+r_type f7 r2 r1 f3 d = 2 ^ 25 * f7 + 2 ^ 20 * r2 + 2 ^ 15 * r1 + 2 ^ 12 * f3 + 2 ^ 7 * d + 51
+unfoldable pub i_type : ℕ → ℕ → ℕ → ℕ → ℕ → ℕ
+i_type imm r1 f3 d op = 2 ^ 20 * imm + 2 ^ 15 * r1 + 2 ^ 12 * f3 + 2 ^ 7 * d + op
+unfoldable pub sw_type : ℕ → ℕ → ℕ → ℕ
+sw_type imm r2 r1 = 2 ^ 25 * (imm / 32) + 2 ^ 20 * r2 + 2 ^ 15 * r1 + 2 ^ 12 * 2 + 2 ^ 7 * (imm % 32) + 35
+unfoldable pub j_type : ℕ → ℕ → ℕ              -- offset of 21 digits
+j_type o d = 2 ^ 31 * field o 20 1 + 2 ^ 21 * field o 1 10 + 2 ^ 20 * field o 11 1 + 2 ^ 12 * field o 12 8 + 2 ^ 7 * d + 111
+unfoldable pub b_type : ℕ → ℕ → ℕ → ℕ          -- offset of 13 digits; against x0
+b_type o r1 f3 = 2 ^ 31 * field o 12 1 + 2 ^ 25 * field o 5 6 + 2 ^ 15 * r1 + 2 ^ 12 * f3 + 2 ^ 8 * field o 1 4 + 2 ^ 7 * field o 11 1 + 99
+
+-- the sign digit `s` over n digits
+abbrev pub signs : ℕ → ℕ → ℕ
+signs s n = cond (eqb s 0) 0 (2 ^ n - 1)
+
+unfoldable pub expand : ℕ → ℕ
+expand h =
+    let r7 : ℕ = field h 7 5 in let r2 : ℕ = field h 2 5 in
+    let p7 : ℕ = 8 + field h 7 3 in let p2 : ℕ = 8 + field h 2 3 in
+    let s : ℕ = field h 12 1 in
+    let i6 : ℕ = r2 + 2 ^ 5 * signs s 7 in                                -- imm[5:0], signed, 12 digits
+    let lw_o : ℕ = 4 * field h 6 1 + 8 * field h 10 3 + 64 * field h 5 1 in
+    let j_o : ℕ = 2 * field h 3 3 + 2 ^ 4 * field h 11 1 + 2 ^ 5 * field h 2 1 + 2 ^ 6 * field h 7 1 + 2 ^ 7 * field h 6 1
+        + 2 ^ 8 * field h 9 2 + 2 ^ 10 * field h 8 1 + 2 ^ 11 * signs s 10 in
+    let b_o : ℕ = 2 * field h 3 2 + 2 ^ 3 * field h 10 2 + 2 ^ 5 * field h 2 1 + 2 ^ 6 * field h 5 2 + 2 ^ 8 * signs s 5 in
+    let k : ℕ = 8 * (h % 4) + field h 13 3 in
+    cond (eqb k 0) (cond (eqb (field h 5 8) 0) 0                                                                        -- c.addi4spn
+        (i_type (4 * field h 6 1 + 8 * field h 5 1 + 16 * field h 11 2 + 64 * field h 7 4) 2 0 p2 19))
+    (cond (eqb k 2) (i_type lw_o p7 2 p2 3)                                                                              -- c.lw
+    (cond (eqb k 6) (sw_type lw_o p2 p7)                                                                                 -- c.sw
+    (cond (eqb k 8) (i_type i6 r7 0 r7 19)                                                                               -- c.addi, c.nop
+    (cond (eqb k 9) (j_type j_o 1)                                                                                       -- c.jal
+    (cond (eqb k 10) (i_type i6 0 0 r7 19)                                                                               -- c.li
+    (cond (eqb k 11) (cond (eqb s 0 && eqb r2 0) 0 (cond (eqb r7 2)
+        (i_type (16 * field h 6 1 + 32 * field h 2 1 + 64 * field h 5 1 + 128 * field h 3 2 + 2 ^ 9 * signs s 3) 2 0 2 19)  -- c.addi16sp
+        (2 ^ 17 * signs s 15 + 2 ^ 12 * r2 + 2 ^ 7 * r7 + 55)))                                                          -- c.lui
+    (cond (eqb k 12)
+        (cond (eqb (field h 10 2) 0) (cond (eqb s 0) (i_type r2 p7 5 p7 19) 0)                                           -- c.srli
+        (cond (eqb (field h 10 2) 1) (cond (eqb s 0) (i_type (1024 + r2) p7 5 p7 19) 0)                                  -- c.srai
+        (cond (eqb (field h 10 2) 2) (i_type i6 p7 7 p7 19)                                                              -- c.andi
+        (cond (eqb s 0) (r_type (cond (eqb (field h 5 2) 0) 32 0) p2 p7                                                  -- c.sub, xor, or, and
+            (cond (eqb (field h 5 2) 0) 0 (cond (eqb (field h 5 2) 1) 4 (cond (eqb (field h 5 2) 2) 6 7))) p7) 0))))
+    (cond (eqb k 13) (j_type j_o 0)                                                                                      -- c.j
+    (cond (eqb k 14) (b_type b_o p7 0)                                                                                   -- c.beqz
+    (cond (eqb k 15) (b_type b_o p7 1)                                                                                   -- c.bnez
+    (cond (eqb k 16) (cond (eqb s 0) (i_type r2 r7 1 r7 19) 0)                                                           -- c.slli
+    (cond (eqb k 18) (cond (eqb r7 0) 0 (i_type (4 * field h 4 3 + 32 * s + 64 * field h 2 2) 2 2 r7 3))                 -- c.lwsp
+    (cond (eqb k 20)
+        (cond (eqb r2 0)
+          (cond (eqb r7 0) (cond (eqb s 0) 0 1048691)                                                                    -- c.ebreak
+            (i_type 0 r7 0 s 103))                                                                                       -- c.jr, c.jalr
+          (r_type 0 r2 (cond (eqb s 0) 0 r7) 0 r7))                                                                      -- c.mv, c.add
+    (cond (eqb k 22) (sw_type (4 * field h 9 4 + 64 * field h 7 2) r2 2)                                                 -- c.swsp
+        0))))))))))))))
+
+-- compressed encodings to which the manual gives no meaning on this machine: reserved (each entry of the tables in U 27.8 and the sections named above `expand`),
+-- left to custom extensions, or belonging to an extension or a width that is not here (F, D, RV64). A machine may do anything with them (U 2.2: UNSPECIFIED).
+-- `expand` says 0 for all of these; the halfword 0 is none of them: it is defined to be illegal (U 27.5.4). HINTs (U 27.7) are none of them either
+unfoldable pub unspecified : ℕ → Bool
+unspecified h = not (eqb (h % 4) 3) && eqb (expand h) 0 && not (eqb h 0)
+-- those of them on which a core that decodes less than all the digits may well run a neighbouring instruction; on the others, `step` says trap, and the core
+-- does. c.addi4spn, c.lui and c.addi16sp with immediate 0 (U 27.5.1, 27.5.2); c.srli, c.srai with bit 12 set (U 27.5.2), and what is c.subw, c.addw and
+-- reserved on RV64 (U 27.5.3); c.slli with bit 12 set (U 27.5.2); c.lwsp to x0 (U 27.3.1); c.jr of x0 (U 27.4)
+unfoldable pub reserved : ℕ → Bool
+reserved h =
+    let k : ℕ = 8 * (h % 4) + field h 13 3 in let s : ℕ = field h 12 1 in
+    (eqb k 0 && eqb (field h 5 8) 0 && not (eqb h 0)) || (eqb k 11 && eqb s 0 && eqb (field h 2 5) 0) || (eqb k 12 && eqb s 1 && not (eqb (field h 10 2) 2))
+    || (eqb k 16 && eqb s 1) || (eqb k 18 && eqb (field h 7 5) 0) || eqb h 32770
+
+-- ---- fetch, traps, the step
+-- a trap keeps MIE in MPIE and clears it (P 3.1.6.1), mepc is the instruction's own address, bit 0 always 0 (P 3.1.14); causes 2, 3, 4, 6, 11 and 2^31 + k: P 3.1.15
+
+-- code memory: m i is the halfword at byte address 2 i
+unfoldable pub fetch : (ℕ → ℕ) → ℕ → ℕ × ℕ       -- the instruction word, and its length
+fetch m pc =
+    let h : ℕ = m (pc / 2) in
+    cond (eqb (h % 4) 3) (h + 2 ^ 16 * m ((pc / 2 + 1) % 2 ^ 31), 4) (expand h, 2)
+
+-- the model says what the ISA says of the instruction at the pc. The only two things left out: a compressed encoding without a meaning, which is the manual's own
+-- gap, and an instruction on mcycle or minstret, which is this model's
+unfoldable pub defined : (ℕ → ℕ) → Cpu → Bool
+defined m c = not (unspecified (m (c.pc / 2))) && not (counter (fetch m c.pc).0)
+
+unfoldable pub trap : Cpu → ℕ → Cpu
+trap c cause = record c { pc = c.mtvec; mepc = c.pc / 2 * 2; mcause = cause; mpie = c.mie; mie = false }
+
+unfoldable pub step : (ℕ → ℕ) → Cpu → ℕ → Cpu
+step m c ld =
+    let i : ℕ × ℕ = fetch m c.pc in
+    cond (not (legal i.0)) (trap c (cond (eqb i.0 ECALL) 11 (cond (eqb i.0 EBREAK) 3 2)))
+    (cond (misaligned c i.0) (trap c (cond (is_load i.0) 4 6))
+      (exec c i.0 i.1 ld))
+
+-- the interrupt to take, or 0: mstatus.MIE is on, and of those that are pending (`up`: mip) and enabled in mie external goes before software, software before timer
+-- (P 3.1.9)
+unfoldable pub chosen : Cpu → ℕ → ℕ
+chosen c up = cond c.mie (cond (c.meie && bit up 11) 11 (cond (c.msie && bit up 3) 3 (cond (c.mtie && bit up 7) 7 0))) 0
+-- an interrupt taken instead of the next instruction: 3 software, 7 timer, 11 external. Between which instructions it is taken is the machine's choice here
+unfoldable pub interrupt : Cpu → ℕ → Cpu
+interrupt c k = trap c (2 ^ 31 + k)

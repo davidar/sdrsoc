@@ -1,0 +1,89 @@
+-- SPDX-License-Identifier: MIT
+-- Signed multiplication, one place at a time: the arithmetic of the iterative multiplier, with no reference to the core.
+-- A signed number is kept as itself plus an offset, so that all of it is about natural numbers: `up a` = a + 2^32 for the 33-bit factor, `bias s` = s + 2^64 for the 65-bit sum.
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌, ◌<◌, ◌≤◌
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, true
+from std.Path use ap, refl, sym, ◌≡◌, ◌∙◌
+from core.Base use bit
+from core.Cond use absurd
+use native.Nat
+
+abbrev pub up : ℕ → ℕ
+up a = (a + 2 ^ 32) % 2 ^ 33
+abbrev pub bias : ℕ → ℕ
+bias s = (s + 2 ^ 64) % 2 ^ 65
+-- the adder and the shift, as the circuit has them: the upper 33 digits and the factor, both signed, in 34 digits; then one place down
+abbrev pub sum : ℕ → ℕ → ℕ → ℕ
+sum a b s = let h : ℕ = s / 2 ^ 32 % 2 ^ 33 in (h / 2 ^ 32 % 2 * 2 ^ 33 + h + cond (eqb (b % 2) 1) (a / 2 ^ 32 % 2 * 2 ^ 33 + a) 0) % 2 ^ 34
+abbrev pub shifted : ℕ → ℕ → ℕ → ℕ
+shifted a b s = sum a b s * 2 ^ 31 + s % 2 ^ 32 / 2
+
+-- what one place does to the number: twice the new one is the old one, and the factor 2^32 times if the digit is 1. In offsets:
+-- (h: the upper digits of s, l the lower ones, t the signs, as numbers)
+signs : (a h l ta th : ℕ) → a < 2 ^ 32 → h < 2 ^ 32 → l < 2 ^ 32 → l % 2 ≡ 0 → ta < 2 → th < 2 → 0 < up (ta * 2 ^ 32 + a) → (b : ℕ) → b < 2
+    → 2 * bias ((th * 2 ^ 33 + (th * 2 ^ 32 + h) + cond (eqb b 1) (ta * 2 ^ 33 + (ta * 2 ^ 32 + a)) 0) % 2 ^ 34 * 2 ^ 31 + l / 2) + b * 2 ^ 64
+      ≡ bias ((th * 2 ^ 32 + h) * 2 ^ 32 + l) + b * (up (ta * 2 ^ 32 + a) * 2 ^ 32) + 2 ^ 64
+signs a h l zero zero la lh ll e lt lu p zero lb = omega
+signs a h l zero zero la lh ll e lt lu p (suc zero) lb = omega
+signs a h l zero (suc zero) la lh ll e lt lu p zero lb = omega
+signs a h l zero (suc zero) la lh ll e lt lu p (suc zero) lb = omega
+signs a h l (suc zero) zero la lh ll e lt lu p zero lb = omega
+signs a h l (suc zero) zero la lh ll e lt lu p (suc zero) lb = omega
+signs a h l (suc zero) (suc zero) la lh ll e lt lu p zero lb = omega
+signs a h l (suc zero) (suc zero) la lh ll e lt lu p (suc zero) lb = omega
+signs a h l (suc (suc ta)) th la lh ll e lt lu p b lb = absurd (grind)
+signs a h l ta (suc (suc th)) la lh ll e lt lu p b lb = absurd (grind)
+signs a h l ta th la lh ll e lt lu p (suc (suc b)) lb = absurd (grind)
+
+halves : (a b s : ℕ) → a < 2 ^ 33 → s < 2 ^ 65 → s % 2 ≡ 0 → 0 < up a → 2 * bias (shifted a b s) + b % 2 * 2 ^ 64 ≡ bias s + b % 2 * (up a * 2 ^ 32) + 2 ^ 64
+halves a b s la ls e pa =
+    let h : ℕ = s / 2 ^ 32 % 2 ^ 33 in let th : ℕ = h / 2 ^ 32 % 2 in let ta : ℕ = a / 2 ^ 32 % 2 in let l : ℕ = s % 2 ^ 32 in let c : Bool = eqb (b % 2) 1 in
+    let ha : a ≡ ta * 2 ^ 32 + a % 2 ^ 32 = top a la in let hh : h ≡ th * 2 ^ 32 + h % 2 ^ 32 = top h (native.Nat.mod-lt (s / 2 ^ 32) (omega)) in
+    let sh : shifted a b s ≡ (th * 2 ^ 33 + (th * 2 ^ 32 + h % 2 ^ 32) + cond c (ta * 2 ^ 33 + (ta * 2 ^ 32 + a % 2 ^ 32)) 0) % 2 ^ 34 * 2 ^ 31 + l / 2
+        = ap (λ h. (th * 2 ^ 33 + h + cond c (ta * 2 ^ 33 + a) 0) % 2 ^ 34 * 2 ^ 31 + l / 2) hh
+          ∙ ap (λ a. (th * 2 ^ 33 + (th * 2 ^ 32 + h % 2 ^ 32) + cond c (ta * 2 ^ 33 + a) 0) % 2 ^ 34 * 2 ^ 31 + l / 2) ha in
+    ap (λ v. 2 * bias v + b % 2 * 2 ^ 64) sh
+      ∙ signs (a % 2 ^ 32) (h % 2 ^ 32) l ta th (native.Nat.mod-lt a (omega)) (native.Nat.mod-lt h (omega)) (native.Nat.mod-lt s (omega)) (low s e) (native.Nat.mod-lt (a / 2 ^ 32) (omega)) (native.Nat.mod-lt (h / 2 ^ 32) (omega))
+          (std.Path.subst (λ a. 0 < up a) ha pa) (b % 2) (native.Nat.mod-lt b (omega))
+      ∙ ap (λ v. bias v + b % 2 * (up (ta * 2 ^ 32 + a % 2 ^ 32) * 2 ^ 32) + 2 ^ 64) (sym (ap (λ h. h * 2 ^ 32 + l) hh) ∙ all s ls) ∙ ap (λ a. bias s + b % 2 * (up a * 2 ^ 32) + 2 ^ 64) (sym ha)
+  where
+    top : (a : ℕ) → a < 2 ^ 33 → a ≡ a / 2 ^ 32 % 2 * 2 ^ 32 + a % 2 ^ 32
+    top a l = omega
+    low : (s : ℕ) → s % 2 ≡ 0 → s % 2 ^ 32 % 2 ≡ 0
+    low s e = omega
+    all : (s : ℕ) → s < 2 ^ 65 → s / 2 ^ 32 % 2 ^ 33 * 2 ^ 32 + s % 2 ^ 32 ≡ s
+    all s l = omega
+
+-- after the lower digits m of the other factor, with K = 2^(places still to go): s is the signed factor times m times K
+unfoldable pub Multiplying : ℕ → ℕ → ℕ → ℕ → Type 0
+Multiplying a m K s = bias s + m * 2 ^ 32 * K ≡ up a * m * K + 2 ^ 64
+even : (a m K s : ℕ) → Multiplying a m (2 * K) s → s % 2 ≡ 0
+unfolding Multiplying
+even a m K s h = low s (halved (m * 2 ^ 32 * K) (up a * m * K) (sides (m * 2 ^ 32) K) (sides (up a * m) K) h)
+  where
+    sides : (x K : ℕ) → x * (2 * K) ≡ 2 * (x * K)
+    sides x K = grind
+    halved : (u v : ℕ) {u' v' : ℕ} → u' ≡ 2 * u → v' ≡ 2 * v → bias s + u' ≡ v' + 2 ^ 64 → bias s % 2 ≡ 0
+    halved u v p q e = omega
+    low : (s : ℕ) → bias s % 2 ≡ 0 → s % 2 ≡ 0
+    low s e = omega
+-- one place; d is the digit, J K = 2^31 (J = 2^(places done))
+pub place : (a b m J K s : ℕ) → a < 2 ^ 33 → s < 2 ^ 65 → 0 < up a → J * K ≡ 2 ^ 31 → Multiplying a m (2 * K) s → Multiplying a (m + b % 2 * J) K (shifted a b s)
+unfolding Multiplying
+place a b m J K s la ls pa e h = let d : ℕ = b % 2 in let u : ℕ = up a in
+    end (m * K) (u * m * K) (u * d) (bias s) (bias (shifted a b s)) d (halves a b s la ls (even a m K s h) pa ∙ ap (λ v. bias s + v + 2 ^ 64) (r1 d u)) (ap (λ v. bias s + v) (r2 m K) ∙ h ∙ ap (λ v. v + 2 ^ 64) (r3 (u * m) K))
+      (r4 m d J K ∙ ap (λ v. 2 ^ 32 * (m * K) + 2 ^ 32 * (d * v)) e) (r5 u m d J K ∙ ap (λ v. u * m * K + u * d * v) e)
+  where
+    r1 : (d u : ℕ) → d * (u * 2 ^ 32) ≡ 2 ^ 32 * (u * d)
+    r1 d u = grind
+    r2 : (m K : ℕ) → 2 ^ 33 * (m * K) ≡ m * 2 ^ 32 * (2 * K)
+    r2 m K = grind
+    r3 : (v K : ℕ) → v * (2 * K) ≡ 2 * (v * K)
+    r3 v K = grind
+    r4 : (m d J K : ℕ) → (m + d * J) * 2 ^ 32 * K ≡ 2 ^ 32 * (m * K) + 2 ^ 32 * (d * (J * K))
+    r4 m d J K = grind
+    r5 : (u m d J K : ℕ) → u * (m + d * J) * K ≡ u * m * K + u * d * (J * K)
+    r5 u m d J K = grind
+    end : (x y z s s' d : ℕ) {p q : ℕ} → 2 * s' + d * 2 ^ 64 ≡ s + 2 ^ 32 * z + 2 ^ 64 → s + 2 ^ 33 * x ≡ 2 * y + 2 ^ 64 → p ≡ 2 ^ 32 * x + 2 ^ 32 * (d * 2 ^ 31) → q ≡ y + z * 2 ^ 31 → s' + p ≡ q + 2 ^ 64
+    end x y z s s' d a b c e = omega

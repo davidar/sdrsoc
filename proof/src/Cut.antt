@@ -1,0 +1,320 @@
+-- SPDX-License-Identifier: MIT
+-- One fact about one clock of a large netlist, by one small certificate. Generic: nothing here knows the block.
+--   A clause is a small circuit of its own whose inputs are numbered signals; `at` says which netlist node each signal is. So one text
+--   gives a clause of the registers before the clock (at = the nodes that read them) and after it (at = the nodes of their next values).
+--   `goal` keeps only the netlist nodes the fact needs (table T: 0 = left out, else its new number + 1), puts the clauses after them, and
+--   `cut-goal` turns the refutation of that small circuit into the fact about the whole netlist.
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+from native.Bool use eqb, ltb
+from native.Nat use add-suc, suc-add
+from std.Bool use Bool, cond, false, not, true, ◌&&◌
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Path use ap, refl, sym, ◌≡◌, ◌∙◌
+from sat.Sat.Circuit use Node, add, band, bnot, bor, bxor, concat, const, eq, eval, evals, input, ite, nval, set, slice, sub, ult
+from sat.Sat.Lrat use Step, check
+from sat.Sat.Seq use allone, evals-app, evals-below, goal_imp, nlen, node-imp, ready_imp
+
+-- ---- nodes
+
+unfoldable pub args : (ℕ → Bool) → Node → Bool
+args P (input w k) = true
+args P (const w v) = true
+args P (bnot w a) = P a
+args P (band w a b) = P a && P b
+args P (bor w a b) = P a && P b
+args P (bxor w a b) = P a && P b
+args P (ite w c a b) = P c && P a && P b
+args P (slice a u l) = P a
+args P (concat wb a b) = P a && P b
+args P (eq w a b) = P a && P b
+args P (ult w a b) = P a && P b
+args P (add w a b) = P a && P b
+args P (sub w a b) = P a && P b
+
+unfoldable pub ren : (ℕ → ℕ) → Node → Node
+ren f (input w k) = input w k
+ren f (const w v) = const w v
+ren f (bnot w a) = bnot w (f a)
+ren f (band w a b) = band w (f a) (f b)
+ren f (bor w a b) = bor w (f a) (f b)
+ren f (bxor w a b) = bxor w (f a) (f b)
+ren f (ite w c a b) = ite w (f c) (f a) (f b)
+ren f (slice a u l) = slice (f a) u l
+ren f (concat wb a b) = concat wb (f a) (f b)
+ren f (eq w a b) = eq w (f a) (f b)
+ren f (ult w a b) = ult w (f a) (f b)
+ren f (add w a b) = add w (f a) (f b)
+ren f (sub w a b) = sub w (f a) (f b)
+
+-- a renamed node computes what the node does, if its arguments do
+pub ren-val : (xs e e' : ℕ → ℕ) (f : ℕ → ℕ) (P : ℕ → Bool) (nd : Node) → ((a : ℕ) → P a ≡ true → e a ≡ e' (f a)) → args P nd ≡ true
+    → nval xs e nd ≡ nval xs e' (ren f nd)
+unfolding args ren nval
+ren-val xs e e' f P (input w k) h o = refl
+ren-val xs e e' f P (const w v) h o = refl
+ren-val xs e e' f P (bnot w a) h o = grind (h a)
+ren-val xs e e' f P (band w a b) h o = grind (h a, h b)
+ren-val xs e e' f P (bor w a b) h o = grind (h a, h b)
+ren-val xs e e' f P (bxor w a b) h o = grind (h a, h b)
+ren-val xs e e' f P (ite w c a b) h o = grind (h c, h a, h b)
+ren-val xs e e' f P (slice a u l) h o = grind (h a)
+ren-val xs e e' f P (concat w a b) h o = grind (h a, h b)
+ren-val xs e e' f P (eq w a b) h o = grind (h a, h b)
+ren-val xs e e' f P (ult w a b) h o = grind (h a, h b)
+ren-val xs e e' f P (add w a b) h o = grind (h a, h b)
+ren-val xs e e' f P (sub w a b) h o = grind (h a, h b)
+
+-- ---- the netlist, cut
+
+abbrev pub kept : (ℕ → ℕ) → ℕ → Bool
+kept T a = not (eqb (T a) 0)
+abbrev pub pos : (ℕ → ℕ) → ℕ → ℕ
+pos T a = T a - 1
+
+unfoldable pub cut : (ℕ → ℕ) → ℕ → List Node → List Node
+cut T i [] = []
+cut T i (nd ∷ ns) = cond (kept T i) (ren (pos T) nd ∷ cut T (suc i) ns) (cut T (suc i) ns)
+
+-- a kept node names kept nodes before it, and gets the next number
+unfoldable pub cutok : (ℕ → ℕ) → ℕ → ℕ → List Node → Bool
+cutok T i p [] = true
+cutok T i p (nd ∷ ns) =
+    cond (kept T i) (args (λ a. ltb a i && kept T a) nd && eqb (T i) (suc p) && cutok T (suc i) (suc p) ns) (cutok T (suc i) p ns)
+
+-- up to node i of the netlist and node p of the cut, kept nodes have their values
+pub Same : (ℕ → ℕ) → ℕ → ℕ → (ℕ → ℕ) → (ℕ → ℕ) → Type 0
+Same T i p e e' = (a : ℕ) → ltb a i ≡ true → kept T a ≡ true → (e a ≡ e' (pos T a)) × (ltb (pos T a) p ≡ true)
+
+cut-one : (xs : ℕ → ℕ) (T : ℕ → ℕ) (nd : Node) (ns : List Node) (i p : ℕ) (e e' : ℕ → ℕ) → Same T i p e e'
+    → cutok T i p (nd ∷ ns) ≡ true → (K : Bool) → kept T i ≡ K
+    → ((i p : ℕ) (e e' : ℕ → ℕ) → Same T i p e e' → cutok T i p ns ≡ true
+        → Same T (i + nlen ns) (p + nlen (cut T i ns)) (evals xs i e ns) (evals xs p e' (cut T i ns)))
+    → Same T (i + nlen (nd ∷ ns)) (p + nlen (cut T i (nd ∷ ns))) (evals xs i e (nd ∷ ns)) (evals xs p e' (cut T i (nd ∷ ns)))
+unfolding Same cut cutok evals nlen
+cut-one xs T nd ns i p e e' s o false q ih =
+    let s1 : Same T (suc i) p (set e i (nval xs e nd)) e' = λ a l k. grind (s a) in
+    λ a l k. grind (ih (suc i) p (set e i (nval xs e nd)) e' s1 (grind) a, suc-add i (nlen ns), add-suc i (nlen ns))
+cut-one xs T nd ns i p e e' s o true q ih =
+    let v : ℕ = nval xs e nd in
+    let v' : ℕ = nval xs e' (ren (pos T) nd) in
+    let vv : v ≡ v' = ren-val xs e e' (pos T) (λ a. ltb a i && kept T a) nd (λ a h. grind (s a)) (grind) in
+    let s1 : Same T (suc i) (suc p) (set e i v) (set e' p v') = λ a l k. grind (s a) in
+    λ a l k. grind (ih (suc i) (suc p) (set e i v) (set e' p v') s1 (grind) a, suc-add i (nlen ns), add-suc i (nlen ns),
+      suc-add p (nlen (cut T (suc i) ns)), add-suc p (nlen (cut T (suc i) ns)))
+
+pub cut-val : (xs : ℕ → ℕ) (T : ℕ → ℕ) (ns : List Node) (i p : ℕ) (e e' : ℕ → ℕ) → Same T i p e e' → cutok T i p ns ≡ true
+    → Same T (i + nlen ns) (p + nlen (cut T i ns)) (evals xs i e ns) (evals xs p e' (cut T i ns))
+unfolding Same cut cutok evals nlen
+cut-val xs T [] i p e e' s o = λ a l k. grind (s a)
+cut-val xs T (nd ∷ ns) i p e e' s o = cut-one xs T nd ns i p e e' s o (kept T i) refl (cut-val xs T ns)
+
+-- ---- clauses, put after it
+
+-- node b + i of the circuit is node i of the clause; signal k is node t k
+unfoldable pub pl : (ℕ → ℕ) → ℕ → Node → Node
+pl t b (input w k) = slice (t k) (w - 1) 0
+pl t b (const w v) = const w v
+pl t b (bnot w a) = bnot w (b + a)
+pl t b (band w a c) = band w (b + a) (b + c)
+pl t b (bor w a c) = bor w (b + a) (b + c)
+pl t b (bxor w a c) = bxor w (b + a) (b + c)
+pl t b (ite w d a c) = ite w (b + d) (b + a) (b + c)
+pl t b (slice a u l) = slice (b + a) u l
+pl t b (concat wb a c) = concat wb (b + a) (b + c)
+pl t b (eq w a c) = eq w (b + a) (b + c)
+pl t b (ult w a c) = ult w (b + a) (b + c)
+pl t b (add w a c) = add w (b + a) (b + c)
+pl t b (sub w a c) = sub w (b + a) (b + c)
+
+unfoldable pub plok : (ℕ → Bool) → ℕ → Node → Bool
+plok R j (input w k) = ltb 0 w && R k
+plok R j (const w v) = true
+plok R j (bnot w a) = ltb a j
+plok R j (band w a c) = ltb a j && ltb c j
+plok R j (bor w a c) = ltb a j && ltb c j
+plok R j (bxor w a c) = ltb a j && ltb c j
+plok R j (ite w d a c) = ltb d j && ltb a j && ltb c j
+plok R j (slice a u l) = ltb a j
+plok R j (concat wb a c) = ltb a j && ltb c j
+plok R j (eq w a c) = ltb a j && ltb c j
+plok R j (ult w a c) = ltb a j && ltb c j
+plok R j (add w a c) = ltb a j && ltb c j
+plok R j (sub w a c) = ltb a j && ltb c j
+
+low : (x w : ℕ) → ltb 0 w ≡ true → x / 2 ^ 0 % 2 ^ (w - 1 + 1 - 0) ≡ x % 2 ^ w
+low x w h = let q : w - 1 + 1 - 0 ≡ w = grind in ap (λ v. x / 2 ^ 0 % 2 ^ v) q ∙ grind
+
+pub pl-val : (xs s e d : ℕ → ℕ) (t : ℕ → ℕ) (R : ℕ → Bool) (b j : ℕ) (nd : Node) → ((k : ℕ) → R k ≡ true → e (t k) ≡ s k)
+    → ((a : ℕ) → ltb a j ≡ true → e (b + a) ≡ d a) → plok R j nd ≡ true → nval xs e (pl t b nd) ≡ nval s d nd
+unfolding pl plok nval
+pl-val xs s e d t R b j (input w k) l h o = low (e (t k)) w (grind) ∙ ap (λ v. v % 2 ^ w) (l k (grind))
+pl-val xs s e d t R b j (const w v) l h o = refl
+pl-val xs s e d t R b j (bnot w a) l h o = grind (h a)
+pl-val xs s e d t R b j (band w a c) l h o = grind (h a, h c)
+pl-val xs s e d t R b j (bor w a c) l h o = grind (h a, h c)
+pl-val xs s e d t R b j (bxor w a c) l h o = grind (h a, h c)
+pl-val xs s e d t R b j (ite w f a c) l h o = grind (h f, h a, h c)
+pl-val xs s e d t R b j (slice a u m) l h o = grind (h a)
+pl-val xs s e d t R b j (concat w a c) l h o = grind (h a, h c)
+pl-val xs s e d t R b j (eq w a c) l h o = grind (h a, h c)
+pl-val xs s e d t R b j (ult w a c) l h o = grind (h a, h c)
+pl-val xs s e d t R b j (add w a c) l h o = grind (h a, h c)
+pl-val xs s e d t R b j (sub w a c) l h o = grind (h a, h c)
+
+unfoldable pub place : (ℕ → ℕ) → ℕ → List Node → List Node
+place t b [] = []
+place t b (nd ∷ ns) = pl t b nd ∷ place t b ns
+unfoldable pub placeok : (ℕ → Bool) → ℕ → List Node → Bool
+placeok R j [] = true
+placeok R j (nd ∷ ns) = plok R j nd && placeok R (suc j) ns
+
+pub place-len : (t : ℕ → ℕ) (b : ℕ) (ns : List Node) → nlen (place t b ns) ≡ nlen ns
+unfolding place nlen
+place-len t b [] = refl
+place-len t b (nd ∷ ns) = ap (λ n. suc n) (place-len t b ns)
+
+pub place-val : (xs s : ℕ → ℕ) (t : ℕ → ℕ) (R : ℕ → Bool) (b : ℕ) (ns : List Node) (j : ℕ) (e d : ℕ → ℕ)
+    → ((k : ℕ) → R k ≡ true → (e (t k) ≡ s k) × (ltb (t k) b ≡ true)) → ((a : ℕ) → ltb a j ≡ true → e (b + a) ≡ d a)
+    → placeok R j ns ≡ true → (a : ℕ) → ltb a (j + nlen ns) ≡ true → evals xs (b + j) e (place t b ns) (b + a) ≡ evals s j d ns a
+unfolding place placeok evals nlen
+place-val xs s t R b [] j e d l h o a m = grind (h a)
+place-val xs s t R b (nd ∷ ns) j e d l h o a m =
+    let v : ℕ = nval xs e (pl t b nd) in
+    let v' : ℕ = nval s d nd in
+    let vv : v ≡ v' = pl-val xs s e d t R b j nd (λ k r. (l k r).0) h (grind) in
+    let e1 : ℕ → ℕ = set e (b + j) v in
+    let l1 : (k : ℕ) → R k ≡ true → (e1 (t k) ≡ s k) × (ltb (t k) b ≡ true) = λ k r. grind (l k r) in
+    let h1 : (c : ℕ) → ltb c (suc j) ≡ true → e1 (b + c) ≡ set d j v' c = λ c r. grind (h c) in
+    ap (λ i. evals xs i e1 (place t b ns) (b + a)) (sym (add-suc b j))
+      ∙ place-val xs s t R b ns (suc j) e1 (set d j v') l1 h1 (grind) a (grind (add-suc j (nlen ns), suc-add j (nlen ns)))
+
+-- ---- a clause, and lists of them
+
+pub record Cl : Type 0 where
+  pub at : ℕ → ℕ          -- which netlist node signal k is
+  pub ns : List Node      -- its last node is what the clause says
+
+-- what it says, over the values E of the netlist's nodes
+abbrev pub val : (ℕ → ℕ) → Cl → ℕ
+val E c = eval c.ns (λ k. E (c.at k)) (nlen c.ns - 1)
+unfoldable pub allv : (ℕ → ℕ) → List Cl → Bool
+allv E [] = true
+allv E (c ∷ cs) = eqb (val E c) 1 && allv E cs
+
+pub allv-cons : (E : ℕ → ℕ) (c : Cl) (cs : List Cl) → val E c ≡ 1 → allv E cs ≡ true → allv E (c ∷ cs) ≡ true
+unfolding allv
+allv-cons E c cs h r = grind
+pub allv-nil : (E : ℕ → ℕ) → allv E [] ≡ true
+unfolding allv
+allv-nil E = refl
+
+unfoldable pub places : (ℕ → ℕ) → ℕ → List Cl → List Node
+places T b [] = []
+places T b (c ∷ cs) = place (λ k. pos T (c.at k)) b c.ns ++ places T (b + nlen c.ns) cs
+unfoldable pub tops : ℕ → List Cl → List ℕ
+tops b [] = []
+tops b (c ∷ cs) = (b + (nlen c.ns - 1)) ∷ tops (b + nlen c.ns) cs
+
+-- the signals are kept nodes of a netlist of n nodes
+abbrev pub clok : (ℕ → ℕ) → ℕ → Cl → Bool
+clok T n c = ltb 0 (nlen c.ns) && placeok (λ k. kept T (c.at k) && ltb (c.at k) n) 0 c.ns
+unfoldable pub clsok : (ℕ → ℕ) → ℕ → List Cl → Bool
+clsok T n [] = true
+clsok T n (c ∷ cs) = clok T n c && clsok T n cs
+
+-- the values of the nodes `is` are all 1
+unfoldable pub all1 : (ℕ → ℕ) → List ℕ → Bool
+all1 v [] = true
+all1 v (i ∷ is) = eqb (v i) 1 && all1 v is
+pub all1-allone : (ns : List Node) (xs : ℕ → ℕ) (is : List ℕ) → allone ns xs is ≡ all1 (eval ns xs) is
+unfolding allone all1
+all1-allone ns xs [] = refl
+all1-allone ns xs (i ∷ is) = ap (λ b. eqb (eval ns xs i) 1 && b) (all1-allone ns xs is)
+
+all1-ext : (v w : ℕ → ℕ) → ((a : ℕ) → v a ≡ w a) → (is : List ℕ) → all1 v is ≡ all1 w is
+unfolding all1
+all1-ext v w h [] = refl
+all1-ext v w h (i ∷ is) = grind (h i, all1-ext v w h is)
+
+-- one clause at b: its last node says what the clause says
+pub one-val : (xs : ℕ → ℕ) (T : ℕ → ℕ) (n p b : ℕ) (E e : ℕ → ℕ) (c : Cl) → Same T n p E e → ltb b p ≡ false → clok T n c ≡ true
+    → evals xs b e (place (λ k. pos T (c.at k)) b c.ns) (b + (nlen c.ns - 1)) ≡ val E c
+unfolding Same eval
+one-val xs T n p b E e c s o k =
+    let z : b + 0 ≡ b = grind in
+    ap (λ i. evals xs i e (place (λ k. pos T (c.at k)) b c.ns) (b + (nlen c.ns - 1))) (sym z)
+      ∙ place-val xs (λ k. E (c.at k)) (λ k. pos T (c.at k)) (λ k. kept T (c.at k) && ltb (c.at k) n) b c.ns 0 e (λ j. 0)
+          (λ i r. grind (s (c.at i))) (λ a r. grind) (grind) (nlen c.ns - 1) (grind)
+
+pub same-more : (xs : ℕ → ℕ) (T : ℕ → ℕ) (n p b : ℕ) (E e : ℕ → ℕ) (ns : List Node) → Same T n p E e → ltb b p ≡ false
+    → Same T n p E (evals xs b e ns)
+unfolding Same
+same-more xs T n p b E e ns s o = λ a l k. grind (s a l k, evals-below xs b e ns (pos T a))
+
+pub places-val : (xs : ℕ → ℕ) (T : ℕ → ℕ) (n p : ℕ) (E : ℕ → ℕ) (cs : List Cl) (b : ℕ) (e : ℕ → ℕ) → Same T n p E e → ltb b p ≡ false
+    → clsok T n cs ≡ true → allv E cs ≡ true → all1 (evals xs b e (places T b cs)) (tops b cs) ≡ true
+unfolding places tops clsok allv all1
+places-val xs T n p E [] b e s o k h = refl
+places-val xs T n p E (c ∷ cs) b e s o k h =
+    let t : ℕ → ℕ = λ k. pos T (c.at k) in
+    let P : List Node = place t b c.ns in
+    let e1 : ℕ → ℕ = evals xs b e P in
+    let b1 : ℕ = b + nlen c.ns in
+    let i : ℕ = b + (nlen c.ns - 1) in
+    let app : (a : ℕ) → evals xs b e (P ++ places T b1 cs) a ≡ evals xs b1 e1 (places T b1 cs) a =
+        λ a. evals-app xs b e P (places T b1 cs) a ∙ ap (λ m. evals xs (b + m) e1 (places T b1 cs) a) (place-len t b c.ns) in
+    let first : evals xs b1 e1 (places T b1 cs) i ≡ val E c =
+        evals-below xs b1 e1 (places T b1 cs) i (grind) ∙ one-val xs T n p b E e c s o (grind) in
+    let rest = places-val xs T n p E cs b1 e1 (same-more xs T n p b E e P s o) (grind) (grind) (grind) in
+    let move : (is : List ℕ) → all1 (evals xs b e (P ++ places T b1 cs)) is ≡ all1 (evals xs b1 e1 (places T b1 cs)) is =
+        all1-ext (evals xs b e (P ++ places T b1 cs)) (evals xs b1 e1 (places T b1 cs)) app in
+    grind (app i, first, rest, move (tops b1 cs))
+
+-- ---- the theorem
+
+-- the small circuit: the cut netlist, the clause to prove, the clauses to use
+unfoldable pub small : List Node → (ℕ → ℕ) → Cl → List Cl → List Node
+small net T g hs = let N : List Node = cut T 0 net in N ++ places T (nlen N) (g ∷ hs)
+unfoldable pub used : List Node → (ℕ → ℕ) → Cl → List Cl → List ℕ
+used net T g hs = tops (nlen (cut T 0 net) + nlen g.ns) hs
+unfoldable pub wanted : List Node → (ℕ → ℕ) → Cl → ℕ
+wanted net T g = nlen (cut T 0 net) + (nlen g.ns - 1)
+unfoldable pub fits : List Node → (ℕ → ℕ) → Cl → List Cl → Bool
+fits net T g hs = cutok T 0 0 net && clsok T (nlen net) (g ∷ hs)
+
+zadd : (n : ℕ) → 0 + n ≡ n
+zadd n = grind
+
+same0 : (net : List Node) (xs : ℕ → ℕ) (T : ℕ → ℕ) → cutok T 0 0 net ≡ true
+    → Same T (nlen net) (nlen (cut T 0 net)) (eval net xs) (evals xs 0 (λ j. 0) (cut T 0 net))
+unfolding Same eval
+same0 net xs T o = λ a l k. grind (cut-val xs T net 0 0 (λ j. 0) (λ j. 0) (λ a l k. grind) o a, zadd (nlen net), zadd (nlen (cut T 0 net)))
+
+pub cut-goal : (net : List Node) (T : ℕ → ℕ) (g : Cl) (hs : List Cl) (s : List Step) → fits net T g hs ≡ true
+    → ready_imp (small net T g hs) (used net T g hs) (wanted net T g) ≡ true
+    → check (goal_imp (small net T g hs) (used net T g hs) (wanted net T g)) s ≡ true
+    → (xs : ℕ → ℕ) → allv (eval net xs) hs ≡ true → val (eval net xs) g ≡ 1
+unfolding small used wanted fits eval places clsok
+cut-goal net T g hs s f r c xs h =
+    let N : List Node = cut T 0 net in
+    let p : ℕ = nlen N in
+    let E : ℕ → ℕ = eval net xs in
+    let e : ℕ → ℕ = evals xs 0 (λ j. 0) N in
+    let sm : Same T (nlen net) p E e = same0 net xs T (grind) in
+    let P : List Node = place (λ k. pos T (g.at k)) p g.ns in
+    let e1 : ℕ → ℕ = evals xs p e P in
+    let b1 : ℕ = p + nlen g.ns in
+    let R : List Node = places T b1 hs in
+    let app : (a : ℕ) → eval (N ++ (P ++ R)) xs a ≡ evals xs b1 e1 R a = λ a.
+        evals-app xs 0 (λ j. 0) N (P ++ R) a ∙ ap (λ m. evals xs m e (P ++ R) a) (zadd p) ∙ evals-app xs p e P R a
+          ∙ ap (λ m. evals xs (p + m) e1 R a) (place-len (λ k. pos T (g.at k)) p g.ns) in
+    let hs1 = places-val xs T (nlen net) p E hs b1 e1 (same-more xs T (nlen net) p p E e P sm (grind)) (grind) (grind) h in
+    let al : allone (N ++ (P ++ R)) xs (tops b1 hs) ≡ true =
+        all1-allone (N ++ (P ++ R)) xs (tops b1 hs) ∙ all1-ext (eval (N ++ (P ++ R)) xs) (evals xs b1 e1 R) app (tops b1 hs) ∙ hs1 in
+    let g1 = node-imp (N ++ (P ++ R)) (tops b1 hs) (p + (nlen g.ns - 1)) s r c xs al in
+    sym (evals-below xs b1 e1 R (p + (nlen g.ns - 1)) (grind) ∙ one-val xs T (nlen net) p p E e g sm (grind) (grind))
+      ∙ sym (app (p + (nlen g.ns - 1))) ∙ g1
+
+-- what a proof by cut-goal has to unfold, beyond the blaster and the checker
+pub unfolding cutter = (small, used, wanted, fits, cut, cutok, args, ren, pl, plok, place, placeok, places, tops, clsok, nlen, goal_imp, ready_imp,
+    sat.Sat.Seq.units, sat.Sat.Seq.ones)

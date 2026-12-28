@@ -1,0 +1,192 @@
+-- SPDX-License-Identifier: MIT
+-- Reading a checked netlist fact back into arithmetic. Generic: nothing here knows the block.
+--   eval-fix   every node of a circuit is its operator applied to the nodes it names, so a proof can take the circuit
+--              one node at a time and never expands it
+--   aval       that operator as plain arithmetic (concat is a sum, not a bitwise or)
+--   run-ext    nodes added after a netlist (an observer) change nothing: the registers run as before
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌^◌
+from native.Bits use mul-two-pow-bit_or, two-pow-pos
+from native.Nat use mod-lt
+from native.Bool use eqb, ltb
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Path use fun_ext, refl, ◌≡◌, ◌∙◌, ap
+from sat.Sat.Circuit use Node, add, band, bnot, bor, bxor, concat, const, eq, eval, evals, input, ite, nval, set, slice, sub, ult
+from core.Base use b2n
+from sat.Sat.Seq use Reg, Sys, evals-app, evals-below, isreg, mix, next, nlen, regsok, rnx, rnx-lt, run
+
+unfoldable pub nth : List Node → ℕ → Node
+nth [] i = const 0 0
+nth (nd ∷ ns) zero = nd
+nth (nd ∷ ns) (suc i) = nth ns i
+
+-- a node names only nodes below i
+unfoldable pub below : ℕ → Node → Bool
+below i (input w k) = true
+below i (const w v) = true
+below i (bnot w a) = ltb a i
+below i (band w a b) = ltb a i && ltb b i
+below i (bor w a b) = ltb a i && ltb b i
+below i (bxor w a b) = ltb a i && ltb b i
+below i (ite w c a b) = ltb c i && ltb a i && ltb b i
+below i (slice a u l) = ltb a i
+below i (concat wb a b) = ltb a i && ltb b i
+below i (eq w a b) = ltb a i && ltb b i
+below i (ult w a b) = ltb a i && ltb b i
+below i (add w a b) = ltb a i && ltb b i
+below i (sub w a b) = ltb a i && ltb b i
+
+unfoldable pub wf : ℕ → List Node → Bool
+wf i [] = true
+wf i (nd ∷ ns) = below i nd && wf (suc i) ns
+
+pub nval-ext : (xs e e' : ℕ → ℕ) (i : ℕ) (nd : Node) → ((a : ℕ) → ltb a i ≡ true → e a ≡ e' a) → below i nd ≡ true
+    → nval xs e nd ≡ nval xs e' nd
+unfolding below nval
+nval-ext xs e e' i (input w k) h b = refl
+nval-ext xs e e' i (const w v) h b = refl
+nval-ext xs e e' i (bnot w a) h b = grind (h a)
+nval-ext xs e e' i (band w a c) h b = grind (h a, h c)
+nval-ext xs e e' i (bor w a c) h b = grind (h a, h c)
+nval-ext xs e e' i (bxor w a c) h b = grind (h a, h c)
+nval-ext xs e e' i (ite w d a c) h b = grind (h d, h a, h c)
+nval-ext xs e e' i (slice a u l) h b = grind (h a)
+nval-ext xs e e' i (concat w a c) h b = grind (h a, h c)
+nval-ext xs e e' i (eq w a c) h b = grind (h a, h c)
+nval-ext xs e e' i (ult w a c) h b = grind (h a, h c)
+nval-ext xs e e' i (add w a c) h b = grind (h a, h c)
+nval-ext xs e e' i (sub w a c) h b = grind (h a, h c)
+
+pub evals-fix : (xs : ℕ → ℕ) (i : ℕ) (e : ℕ → ℕ) (ns : List Node) (j : ℕ) → wf i ns ≡ true → ltb j (nlen ns) ≡ true
+    → evals xs i e ns (i + j) ≡ nval xs (evals xs i e ns) (nth ns j)
+unfolding evals wf nth nlen
+evals-fix xs i e [] j w h = grind
+evals-fix xs i e (nd ∷ ns) zero w h =
+    let e1 : ℕ → ℕ = set e i (nval xs e nd) in
+    let hb : (a : ℕ) → ltb a i ≡ true → e a ≡ evals xs (suc i) e1 ns a =
+        λ a ha. grind (evals-below xs (suc i) e1 ns a (grind)) in
+    grind (evals-below xs (suc i) e1 ns i (grind), nval-ext xs e (evals xs (suc i) e1 ns) i nd hb (grind))
+evals-fix xs i e (nd ∷ ns) (suc j) w h =
+    grind (evals-fix xs (suc i) (set e i (nval xs e nd)) ns j (grind) (grind))
+
+-- the operators as arithmetic
+unfoldable pub aval : (ℕ → ℕ) → (ℕ → ℕ) → Node → ℕ
+aval xs e (concat wb a b) = e a * 2 ^ wb + e b % 2 ^ wb
+aval xs e (input w k) = nval xs e (input w k)
+aval xs e (const w v) = nval xs e (const w v)
+aval xs e (bnot w a) = nval xs e (bnot w a)
+aval xs e (band w a b) = nval xs e (band w a b)
+aval xs e (bor w a b) = nval xs e (bor w a b)
+aval xs e (bxor w a b) = nval xs e (bxor w a b)
+aval xs e (ite w c a b) = nval xs e (ite w c a b)
+aval xs e (slice a u l) = nval xs e (slice a u l)
+aval xs e (eq w a b) = nval xs e (eq w a b)
+aval xs e (ult w a b) = nval xs e (ult w a b)
+aval xs e (add w a b) = nval xs e (add w a b)
+aval xs e (sub w a b) = nval xs e (sub w a b)
+
+pub aval-ok : (xs e : ℕ → ℕ) (nd : Node) → nval xs e nd ≡ aval xs e nd
+unfolding nval aval
+aval-ok xs e (concat w a b) = mul-two-pow-bit_or w (e a) (e b % 2 ^ w) (mod-lt (e b) (two-pow-pos w))
+aval-ok xs e (input w k) = refl
+aval-ok xs e (const w v) = refl
+aval-ok xs e (bnot w a) = refl
+aval-ok xs e (band w a b) = refl
+aval-ok xs e (bor w a b) = refl
+aval-ok xs e (bxor w a b) = refl
+aval-ok xs e (ite w c a b) = refl
+aval-ok xs e (slice a u l) = refl
+aval-ok xs e (eq w a b) = refl
+aval-ok xs e (ult w a b) = refl
+aval-ok xs e (add w a b) = refl
+aval-ok xs e (sub w a b) = refl
+
+-- node j of a well-formed circuit is its operator on the values of the nodes it names
+pub eval-fix : (ns : List Node) → wf 0 ns ≡ true → (xs : ℕ → ℕ) (j : ℕ) → ltb j (nlen ns) ≡ true
+    → eval ns xs j ≡ aval xs (eval ns xs) (nth ns j)
+unfolding eval
+eval-fix ns w xs j h = grind (evals-fix xs 0 (λ k. 0) ns j w h, aval-ok xs (evals xs 0 (λ k. 0) ns) (nth ns j))
+
+-- nodes added at the end leave the ones before them alone
+pub eval-ext : (ns os : List Node) (xs : ℕ → ℕ) (j : ℕ) → ltb j (nlen ns) ≡ true → eval (ns ++ os) xs j ≡ eval ns xs j
+unfolding eval
+eval-ext ns os xs j h =
+    grind (evals-app xs 0 (λ k. 0) ns os j, evals-below xs (0 + nlen ns) (evals xs 0 (λ k. 0) ns) os j (grind))
+
+abbrev pub sys : List Node → List Reg → ℕ → ℕ → Sys
+sys ns rs c p = record { ns = ns; rs = rs; c = c; p = p }
+
+pub run-ext : (ns os : List Node) (rs : List Reg) (c p c' p' : ℕ) → regsok (nlen ns) rs ≡ true → ltb 0 (nlen ns) ≡ true
+    → (σ : ℕ → ℕ) (xs : ℕ → ℕ → ℕ) (n : ℕ) → run (sys (ns ++ os) rs c p) σ xs n ≡ run (sys ns rs c' p') σ xs n
+unfolding run next
+run-ext ns os rs c p c' p' ok h0 σ xs zero = refl
+run-ext ns os rs c p c' p' ok h0 σ xs (suc n) =
+    fun_ext (λ k. eval-ext ns os (mix rs (run (sys (ns ++ os) rs c p) σ xs n) (xs n)) (rnx rs k) (rnx-lt (nlen ns) rs k ok h0)
+      ∙ ap (λ τ. eval ns (mix rs τ (xs n)) (rnx rs k)) (run-ext ns os rs c p c' p' ok h0 σ xs n))
+
+-- the observer's nodes as arithmetic over the netlist's nodes, which stay names: at a numeral j this computes
+unfoldable pub aevals : (ℕ → ℕ) → ℕ → (ℕ → ℕ) → List Node → ℕ → ℕ
+aevals xs i e [] = e
+aevals xs i e (nd ∷ ns) = aevals xs (suc i) (set e i (aval xs e nd)) ns
+
+pub aevals-ok : (xs : ℕ → ℕ) (i : ℕ) (e : ℕ → ℕ) (ns : List Node) → evals xs i e ns ≡ aevals xs i e ns
+unfolding evals aevals
+aevals-ok xs i e [] = refl
+aevals-ok xs i e (nd ∷ ns) =
+    aevals-ok xs (suc i) (set e i (nval xs e nd)) ns
+    ∙ ap (λ v. aevals xs (suc i) (set e i v) ns) (aval-ok xs e nd)
+
+pub obs-val : (ns os : List Node) (xs : ℕ → ℕ) (j : ℕ) → eval (ns ++ os) xs j ≡ aevals xs (nlen ns) (eval ns xs) os j
+unfolding eval
+obs-val ns os xs j =
+    let z : 0 + nlen ns ≡ nlen ns = grind in
+    evals-app xs 0 (λ k. 0) ns os j
+    ∙ ap (λ i. evals xs i (evals xs 0 (λ k. 0) ns) os j) z
+    ∙ ap (λ f. f j) (aevals-ok xs (nlen ns) (evals xs 0 (λ k. 0) ns) os)
+
+-- An observer in two parts: what the first k nodes compute is the environment of the rest. A proof about a late node can then take
+-- an early one as a number with a known meaning instead of computing through it. `aevals` of the whole and of the rest over
+-- `prefix` are the same by computation at a numeral k.
+unfoldable pub take : ℕ → List Node → List Node
+take zero ns = []
+take (suc k) [] = []
+take (suc k) (nd ∷ ns) = nd ∷ take k ns
+
+unfoldable pub drop : ℕ → List Node → List Node
+drop zero ns = ns
+drop (suc k) [] = []
+drop (suc k) (nd ∷ ns) = drop k ns
+
+abbrev pub upto : (ℕ → ℕ) → ℕ → (ℕ → ℕ) → List Node → ℕ → ℕ → ℕ
+upto xs i e ns k = aevals xs i e (take k ns)
+abbrev pub from : (ℕ → ℕ) → ℕ → (ℕ → ℕ) → List Node → ℕ → ℕ → ℕ
+from xs i e ns k = aevals xs (i + k) e (drop k ns)
+
+-- what a proof by eval-fix at a numeral has to unfold
+pub unfolding simulator = (nth, below, wf, aval, aevals, take, drop, nval, nlen, mix, isreg, rnx, regsok)
+
+-- a choice of a generated statement, one arm at a time: c, a, b are the values of the three nodes, C, A, B what they mean
+pub pick : (m c a b : ℕ) (C : Bool) (A B : ℕ) → c ≡ b2n C → a % m ≡ A → b % m ≡ B → cond (eqb c 0) b a % m ≡ cond C A B
+pick m c a b true A B h p q = grind only (h, p)
+pick m c a b false A B h p q = grind only (h, q)
+pub pick-bool : (m c a b : ℕ) (C A B : Bool) → c ≡ b2n C → a % m ≡ b2n A → b % m ≡ b2n B → cond (eqb c 0) b a % m ≡ b2n (cond C A B)
+pick-bool m c a b true A B h p q = grind only (h, p)
+pick-bool m c a b false A B h p q = grind only (h, q)
+pub pick-cond : (c a b : ℕ) (C A B : Bool) → c ≡ b2n C → a ≡ b2n A → b ≡ b2n B → cond (eqb c 0) b a ≡ b2n (cond C A B)
+pick-cond c a b true A B h p q = grind only (h, p)
+pick-cond c a b false A B h p q = grind only (h, q)
+-- the same for `&&` and `||`, whose nodes are choices too
+pub pick-bool-and : (m c a b : ℕ) (C A : Bool) → c ≡ b2n C → a % m ≡ b2n A → b % m ≡ b2n false → cond (eqb c 0) b a % m ≡ b2n (C && A)
+pick-bool-and m c a b true A h p q = grind only (h, p)
+pick-bool-and m c a b false A h p q = grind only (h, q)
+pub pick-bool-or : (m c a b : ℕ) (C B : Bool) → c ≡ b2n C → a % m ≡ b2n true → b % m ≡ b2n B → cond (eqb c 0) b a % m ≡ b2n (C || B)
+pick-bool-or m c a b true B h p q = grind only (h, p)
+pick-bool-or m c a b false B h p q = grind only (h, q)
+pub pick-cond-and : (c a b : ℕ) (C A : Bool) → c ≡ b2n C → a ≡ b2n A → b ≡ b2n false → cond (eqb c 0) b a ≡ b2n (C && A)
+pick-cond-and c a b true A h p q = grind only (h, p)
+pick-cond-and c a b false A h p q = grind only (h, q)
+pub pick-cond-or : (c a b : ℕ) (C B : Bool) → c ≡ b2n C → a ≡ b2n true → b ≡ b2n B → cond (eqb c 0) b a ≡ b2n (C || B)
+pick-cond-or c a b true B h p q = grind only (h, p)
+pick-cond-or c a b false B h p q = grind only (h, q)
+pub equal : (a b : ℕ) → eqb (cond (eqb a b) 1 0) 0 ≡ false → a ≡ b
+equal a b h = grind

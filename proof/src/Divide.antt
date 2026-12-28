@@ -1,0 +1,134 @@
+-- SPDX-License-Identifier: MIT
+-- Long division, one place at a time: the arithmetic of the iterative divider, with no reference to the core.
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌, ◌<◌, ◌≤◌
+from native.Bool use eqb, ltb
+from std.Bool use Bool, cond, false, not, true
+from std.Path use ap, refl, sym, ◌≡◌, ◌∙◌
+use native.Nat
+
+-- k places are still to go: r is the remainder of the digits taken so far, x holds the digits to come above the quotient's digits so far
+pub record Dividing (n d k x r : ℕ) : Type 0 where
+  pub top : r ≡ n / 2 ^ k % d
+  pub low : x ≡ n % 2 ^ k * 2 ^ (32 - k) + n / 2 ^ k / d
+
+pub two : (k : ℕ) → 2 ^ k * 2 ≡ 2 ^ suc k
+two k = grind
+pub digit : (n k : ℕ) → n / 2 ^ k ≡ 2 * (n / 2 ^ suc k) + n / 2 ^ k % 2
+digit n k = sym (native.Nat.div-add-mod (n / 2 ^ k) 2) ∙ ap (λ h. 2 * h + n / 2 ^ k % 2) (native.Nat.div-div-eq-div-mul n (2 ^ k) 2 ∙ ap (λ v. n / v) (two k))
+-- one place: s is twice the remainder and the next digit
+from-parts : (a d q r : ℕ) → a ≡ q * d + r → r < d → (a % d ≡ r) × (a / d ≡ q)
+from-parts a d q r e l = let g : a / d ≡ q = native.Nat.div-eq_of_lt-le {k = q} d (at-least (q * d) e) (widen (at-most (q * d) e l) (grind)) in
+    (left (q * d) e (ap (λ q. q * d) g) (native.Nat.div-add-mod' a d), g)
+  where
+    at-least : (p : ℕ) → a ≡ p + r → p ≤ a
+    at-least p e = omega
+    at-most : (p : ℕ) → a ≡ p + r → r < d → a < p + d
+    at-most p e l = omega
+    widen : {x y : ℕ} → a < x → x ≡ y → a < y
+    widen u v = omega
+    left : (p : ℕ) {p' m : ℕ} → a ≡ p + r → p' ≡ p → p' + m ≡ a → m ≡ r
+    left p e f h = omega
+pub place : (q b d : ℕ) → 0 < d → b < 2 → let s : ℕ = 2 * (q % d) + b in
+    ((2 * q + b) % d ≡ cond (ltb s d) s (s - d)) × ((2 * q + b) / d ≡ 2 * (q / d) + cond (ltb s d) 0 1)
+place q b d p l = by (ltb (2 * (q % d) + b) d) refl
+  where
+    sum : (m h r : ℕ) → m + r ≡ q → h ≡ 2 * m → 2 * q + b ≡ h + (2 * r + b)
+    sum m h r e f = omega
+    by : (c : Bool) → ltb (2 * (q % d) + b) d ≡ c → ((2 * q + b) % d ≡ cond c (2 * (q % d) + b) (2 * (q % d) + b - d)) × ((2 * q + b) / d ≡ 2 * (q / d) + cond c 0 1)
+    by true e = from-parts (2 * q + b) d (2 * (q / d) + 0) (2 * (q % d) + b) (sum (q / d * d) ((2 * (q / d) + 0) * d) (q % d) (native.Nat.div-add-mod' q d) (grind)) (grind)
+    by false e = from-parts (2 * q + b) d (2 * (q / d) + 1) (2 * (q % d) + b - d) (one-more (q / d * d) (q % d) (native.Nat.div-add-mod' q d) (native.Nat.mod-lt q p) (grind) (grind)) (under (native.Nat.mod-lt q p) l)
+      where
+        one-more : (m r : ℕ) {h : ℕ} → m + r ≡ q → r < d → h ≡ 2 * m + d → d ≤ 2 * r + b → 2 * q + b ≡ h + (2 * r + b - d)
+        one-more m r e u f g = omega
+        under : {r : ℕ} → r < d → b < 2 → 2 * r + b - d < d
+        under u l = omega
+
+-- the registers of one place: the top digit of x moves into the remainder, the quotient's digit comes in below
+pub powers : (k : ℕ) → k < 32 → 2 ^ k * 2 ^ (31 - k) ≡ 2 ^ 31
+powers k l = sym (native.Nat.pow-add 2 k (31 - k)) ∙ ap (λ j. 2 ^ j) (rest k l)
+  where
+    rest : (k : ℕ) → k < 32 → k + (31 - k) ≡ 31
+    rest k l = omega
+pub two-pos : (k : ℕ) → 0 < 2 ^ k
+two-pos zero = omega
+two-pos (suc k) = grind (two-pos k)
+pub split-low : (n k : ℕ) → n % 2 ^ suc k ≡ n / 2 ^ k % 2 * 2 ^ k + n % 2 ^ k
+split-low n k = let P : ℕ = 2 ^ k in let b : ℕ = n / P % 2 in
+    (from-parts n (2 ^ suc k) (n / 2 ^ suc k) (b * P + n % P) (comb (n / 2 ^ suc k) b P (n % P) (n / P) (2 ^ suc k) (native.Nat.div-add-mod' n P) (digit n k) (sym (two k)))
+      (room b P (n % P) (2 ^ suc k) (native.Nat.mod-lt n (two-pos k)) (native.Nat.mod-lt (n / P) (omega)) (sym (two k)))).0
+  where
+    comb : (h b P a m Q : ℕ) → m * P + a ≡ n → m ≡ 2 * h + b → Q ≡ P * 2 → n ≡ h * Q + (b * P + a)
+    comb h b P a m Q e f g = grind
+    room : (b P a Q : ℕ) → a < P → b < 2 → Q ≡ P * 2 → b * P + a < Q
+    room b P a Q l u g = grind
+-- x = (b P + a) R + q with P R = 2^31 and a R + q < 2^31
+pub parts : (P R a b q x : ℕ) → P * R ≡ 2 ^ 31 → a < P → q < R → b < 2 → x ≡ (b * P + a) * R + q → (x / 2 ^ 31 % 2 ≡ b) × (x % 2 ^ 31 ≡ a * R + q)
+parts P R a b q x e la lq lb h = halves (a * R + q) (less (a * R) (P * R) (step-up la) e) (spread (b * P * R) e)
+  where
+    suc-mul : (a R : ℕ) → suc a * R ≡ a * R + R
+    suc-mul a R = grind
+    le : {a b : ℕ} → a < b → suc a ≤ b
+    le l = omega
+    step-up : a < P → a * R + R ≤ P * R
+    step-up l = std.Path.subst (λ v. v ≤ P * R) (suc-mul a R) (native.Nat.mul-le-mul_right R (le l))
+    less : (y z : ℕ) → y + R ≤ z → z ≡ 2 ^ 31 → y + q < 2 ^ 31
+    less y z u v = omega
+    ring : (z : ℕ) → z ≡ b * (P * R) → (b * P + a) * R + q ≡ z + (a * R + q)
+    ring z u = grind
+    spread : (w : ℕ) → P * R ≡ 2 ^ 31 → x ≡ b * 2 ^ 31 + (a * R + q)
+    spread w e = h ∙ ring (b * (P * R)) refl ∙ ap (λ z. b * z + (a * R + q)) e
+    halves : (y : ℕ) → y < 2 ^ 31 → x ≡ b * 2 ^ 31 + y → (x / 2 ^ 31 % 2 ≡ b) × (x % 2 ^ 31 ≡ y)
+    halves y l e = (omega, omega)
+
+-- one place of the division, on the registers
+pub next : (n d k x r : ℕ) → n < 2 ^ 32 → 0 < d → k < 32 → Dividing n d (suc k) x r → let s : ℕ = 2 * r + x / 2 ^ 31 % 2 in
+    Dividing n d k (x % 2 ^ 31 * 2 + cond (ltb s d) 0 1) (cond (ltb s d) s (s - d))
+next n d k x r ln pd lk h =
+    let P : ℕ = 2 ^ k in let R : ℕ = 2 ^ (31 - k) in let q : ℕ = n / 2 ^ suc k in let b : ℕ = n / P % 2 in let a : ℕ = n % P in
+    let c = parts P R a b (q / d) x (powers k lk) (native.Nat.mod-lt n (two-pos k)) (small q (q / d) R (native.Nat.div-le_self q d) (high n (2 ^ suc k) R (two-pos (suc k)) (whole k lk) ln)) (native.Nat.mod-lt (n / P) (omega))
+        (h.low ∙ ap (λ v. v * 2 ^ (32 - suc k) + q / d) (split-low n k) ∙ ap (λ j. (b * P + a) * 2 ^ j + q / d) (places k lk)) in
+    let s-is : 2 * r + x / 2 ^ 31 % 2 ≡ 2 * (q % d) + b = ap (λ r. 2 * r + x / 2 ^ 31 % 2) h.top ∙ ap (λ b. 2 * (q % d) + b) c.0 in
+    let p = place q b d pd (native.Nat.mod-lt (n / P) (omega)) in record
+    { top = ap (λ s. cond (ltb s d) s (s - d)) s-is ∙ sym p.0 ∙ ap (λ v. v % d) (sym (digit n k))
+    ; low = ap (λ s. x % 2 ^ 31 * 2 + cond (ltb s d) 0 1) s-is ∙ ap (λ v. v * 2 + cond (ltb (2 * (q % d) + b) d) 0 1) c.1
+        ∙ join a R (q / d) (cond (ltb (2 * (q % d) + b) d) 0 1) (2 ^ (32 - k)) (last k lk) ∙ ap (λ v. a * 2 ^ (32 - k) + v) (sym p.1 ∙ ap (λ v. v / d) (sym (digit n k))) }
+  where
+    small : (q u R : ℕ) → u ≤ q → q < R → u < R
+    small q u R l m = omega
+    high : (n Q R : ℕ) → 0 < Q → Q * R ≡ 2 ^ 32 → n < 2 ^ 32 → n / Q < R
+    high n Q R pq e l = (native.Nat.div-lt_iff_lt-mul pq).1 (std.Path.subst (λ v. n < v) (sym e ∙ swap Q R) l)
+      where
+        swap : (a b : ℕ) → a * b ≡ b * a
+        swap a b = grind
+    whole : (k : ℕ) → k < 32 → 2 ^ suc k * 2 ^ (31 - k) ≡ 2 ^ 32
+    whole k l = twice (2 ^ k) (2 ^ (31 - k)) (2 ^ suc k) (sym (two k)) (powers k l)
+      where
+        twice : (P R Q : ℕ) → Q ≡ P * 2 → P * R ≡ 2 ^ 31 → Q * R ≡ 2 ^ 32
+        twice P R Q e f = ap (λ Q. Q * R) e ∙ ring ∙ ap (λ v. 2 * v) f
+          where
+            ring : P * 2 * R ≡ 2 * (P * R)
+            ring = grind
+    places : (k : ℕ) → k < 32 → 32 - suc k ≡ 31 - k
+    places k l = omega
+    last : (k : ℕ) → k < 32 → 2 ^ (32 - k) ≡ 2 ^ (31 - k) * 2
+    last k l = ap (λ j. 2 ^ j) (up k l) ∙ sym (two (31 - k))
+      where
+        up : (k : ℕ) → k < 32 → 32 - k ≡ suc (31 - k)
+        up k l = omega
+    join : (a R u g S : ℕ) → S ≡ R * 2 → (a * R + u) * 2 + g ≡ a * S + (2 * u + g)
+    join a R u g S e = grind
+-- before the first place, and after the last
+pub first : (n d : ℕ) → n < 2 ^ 32 → 0 < d → Dividing n d 32 n 0
+first n d l p = record
+    { top = sym (ap (λ v. v % d) (none n l) ∙ native.Nat.mod-eq_of_lt p)
+    ; low = whole n l ∙ ap (λ v. n % 2 ^ 32 * 2 ^ (32 - 32) + v) (sym (ap (λ v. v / d) (none n l) ∙ native.Nat.div-eq_of_lt p)) }
+  where
+    none : (n : ℕ) → n < 2 ^ 32 → n / 2 ^ 32 ≡ 0
+    none n l = omega
+    whole : (n : ℕ) → n < 2 ^ 32 → n ≡ n % 2 ^ 32 * 2 ^ (32 - 32) + 0
+    whole n l = omega
+pub last : (n d x r : ℕ) → Dividing n d 0 x r → (r ≡ n % d) × (x ≡ n / d)
+last n d x r h = (h.top ∙ ap (λ v. v % d) (native.Nat.div-one n), h.low ∙ ones (n / 1 / d) ∙ ap (λ v. v / d) (native.Nat.div-one n))
+  where
+    ones : (q : ℕ) → n % 2 ^ 0 * 2 ^ (32 - 0) + q ≡ q
+    ones q = omega

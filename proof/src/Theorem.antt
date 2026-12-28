@@ -1,0 +1,516 @@
+-- SPDX-License-Identifier: MIT
+-- The core, as Yosys reads its Verilog, runs instructions of RV32IMC as the model says: for every program, on every clock.
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌, ◌<◌, ◌≤◌
+from native.Bool use eqb, leb, ltb
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], append_assoc, ◌∷◌, ◌++◌
+from std.Path use ap, fun_ext, refl, sym, ◌≡◌, ◌∙◌
+from core.Base use b2n, bit, elem
+from sat.Sat.Circuit use Node, eq, eval, evals, nval, set
+from sat.Sat.Seq use Reg, isreg, mix, nlen, next as step', rnx, run
+from core.Alu use acked, asking, ev, exc, fire, inst, intr
+from core.Cond use absurd
+from core.Classes use counts-is, cover-is, csrs-is, lawful-is, rest-is
+from core.Sys use csr-class, idle-class, mret-class, no-op, pending
+from core.Bus use Req, answered, asks, begun, done, ended, held, owed, per-clock, seen
+from core.Mem use load-class, store-class
+from core.Long use Works, idle-works, mul-class, works-next
+from core.Clauses use c_exp_l, c_exp_u, f_bus, f_rst_high, f_rst_low, f_start, now, wire
+from core.Core use Clock, Halves, Here, Sound, base-class, here, cause-of, excepted, ghost, interrupted, look, look', look-later, looking, nothing, sound-next
+from core.Cut use val
+use core.Expand
+from core.Implements use Ev, Implements, does, one, still, taken
+from core.Mean use reader, said-of, says, says-it
+use core.Net
+use core.Alu
+use core.Cond
+use core.Read
+use core.Say
+from core.Regs use Later, before, later-of, on, table
+from core.Rv32 use Cpu, chosen, counter, defined, unspecified, expand, fetch, interrupt, is_csr, is_load, is_mul, is_store, legal, opc, f3, reserved, step
+from core.Shift use inputs, put, put-eval, put-run, reads-it, regsin, state, under
+from core.Sim use aval, below, eval-fix, nth, sys, wf
+from core.Steps use At, Facts, G0, Given, Inv, N, facts, inv, net-wf, start
+
+-- the core's wires on clock n: any contents of its registers at the start (σ), any inputs (xs)
+pub wires : (ℕ → ℕ) → (ℕ → ℕ → ℕ) → ℕ → ℕ → ℕ
+wires σ xs n = eval Net.chip (mix Net.regs (run (sys Net.chip Net.regs 0 0) σ xs n) (xs n))
+
+-- what is assumed of the surroundings. Everything not named here is free on every clock: both error lines, the interrupt lines, the data
+-- bus's answers, when either bus answers, and the values that the Verilog leaves undefined
+pub record Around (E : ℕ → ℕ → ℕ) (m : ℕ → ℕ) : Type 0 where
+  pub reset-first : on (E 0) Net.i_reset ≡ true
+  pub reset-over : (n : ℕ) → on (E (suc n)) Net.i_reset ≡ false
+  pub reset-even : E 0 Net.i_resetvec % 2 ≡ 0                 -- the reset address is one an instruction can have (U 1.5: IALIGN is 16 bits)
+  -- a read of word a of the code memory is answered with that word
+  pub code-bus : (n : ℕ) → on (E n) Net.w_icyc ≡ true → on (E n) Net.i_iack ≡ true
+      → E n Net.i_idat % 2 ^ 32 ≡ m (2 * (E n Net.w_iadr % 2 ^ 30)) + 2 ^ 16 * m (2 * (E n Net.w_iadr % 2 ^ 30) + 1)
+  pub halfwords : Halves m
+
+-- what the surroundings answer the instruction in execute: a CSR instruction sees the pending interrupts, the core's mip, which is the three
+-- interrupt inputs one clock before; any other the data bus's word
+pub answer : (ℕ → ℕ) → ℕ
+answer E = cond (is_csr (inst E)) (pending E) (E Net.i_ddat % 2 ^ 32)
+-- what a clock does for the program, by the core's own signals
+pub event : (ℕ → ℕ) → Ev
+event E = cond (intr E) (taken (cause-of E)) (cond (cond (fire E) true (exc E)) (one (answer E)) still)
+
+-- ---- the constants: word a of the code memory, chosen after the run
+
+const-of : (ℕ → ℕ) → ℕ → ℕ → ℕ
+const-of m a k = cond (eqb k Net.k_memA) a (cond (eqb k Net.k_memL) (m (2 * a)) (cond (eqb k Net.k_memU) (m (2 * a + 1))
+    (cond (eqb k Net.k_memXL) (expand (m (2 * a))) (cond (eqb k Net.k_memXU) (expand (m (2 * a + 1))) 0))))
+with-a : (ℕ → ℕ) → ℕ → (ℕ → ℕ → ℕ) → ℕ → ℕ → ℕ
+with-a m a xs n = put G0 (const-of m a) (xs n)
+
+evals-above : (xs : ℕ → ℕ) (i : ℕ) (e : ℕ → ℕ) (ns : List Node) (a : ℕ) → leb (i + nlen ns) a ≡ true → evals xs i e ns a ≡ e a
+unfolding evals nlen
+evals-above xs i e [] a h = refl
+evals-above xs i e (nd ∷ ns) a h = evals-above xs (suc i) (set e i (nval xs e nd)) ns a (grind) ∙ (grind)
+
+size : nlen Net.chip ≡ Net.G0
+unfolding Net.chip nlen
+size = refl
+size-all : nlen Net.net ≡ Net.G5
+unfolding Net.net Net.chip Net.consts nlen
+size-all = refl
+closed : inputs (under G0) Net.chip ≡ true
+unfolding Net.chip inputs
+closed = refl
+regs-in : regsin (nlen Net.chip) Net.regs ≡ true
+unfolding Net.regs Net.chip nlen regsin
+regs-in = refl
+
+same-run : (m : ℕ → ℕ) (a : ℕ) (σ : ℕ → ℕ) (xs : ℕ → ℕ → ℕ) (n : ℕ) → run N σ (with-a m a xs) n ≡ run (sys Net.chip Net.regs 0 0) σ xs n
+unfolding Net.net with-a
+same-run m a σ xs n = put-run Net.chip Net.consts G0 closed Net.regs regs-in (const-of m a) σ xs 0 0 0 0 n
+
+ghost-node : (m : ℕ → ℕ) → Halves m → (a : ℕ) → a < 2 ^ 30 → (Y : ℕ → ℕ)
+    → ((k : ℕ) → leb G0 k ≡ true → Y k ≡ const-of m a k) → (j : ℕ) → ltb j Net.G0 ≡ false → eval Net.net Y j ≡ ghost m a j
+unfolding Net.net Net.chip Net.consts Net.regs Net.V Net.NX core.Shift.state core.Shift.isinput nth nlen isreg rnx ghost const-of eval evals
+ghost-node m h a l Y y j o =
+    let R : (w k : ℕ) → state Net.net Net.regs Net.V Net.NX G0 w k ≡ true → eval Net.net Y (Net.V k) ≡ Y k % 2 ^ w = reads-it Net.net Net.regs Net.V Net.NX G0 net-wf Y in
+    let A : eval Net.net Y Net.G0 ≡ a = R 30 Net.k_memA refl ∙ ap (λ v. v % 2 ^ 30) (y Net.k_memA refl) ∙ native.Nat.mod-eq_of_lt l in
+    let L : eval Net.net Y Net.G1 ≡ m (2 * a) = R 16 Net.k_memL refl ∙ ap (λ v. v % 2 ^ 16) (y Net.k_memL refl) ∙ native.Nat.mod-eq_of_lt (h (2 * a)) in
+    let U : eval Net.net Y Net.G2 ≡ m (2 * a + 1) = R 16 Net.k_memU refl ∙ ap (λ v. v % 2 ^ 16) (y Net.k_memU refl) ∙ native.Nat.mod-eq_of_lt (h (2 * a + 1)) in
+    let XL : eval Net.net Y Net.G3 ≡ expand (m (2 * a)) = R 32 Net.k_memXL refl ∙ ap (λ v. v % 2 ^ 32) (y Net.k_memXL refl) ∙ native.Nat.mod-eq_of_lt (core.Expand.lt (m (2 * a))) in
+    let XU : eval Net.net Y Net.G4 ≡ expand (m (2 * a + 1)) = R 32 Net.k_memXU refl ∙ ap (λ v. v % 2 ^ 32) (y Net.k_memXU refl) ∙ native.Nat.mod-eq_of_lt (core.Expand.lt (m (2 * a + 1))) in
+    pick (eval Net.net Y) a (m (2 * a)) (m (2 * a + 1)) (expand (m (2 * a))) (expand (m (2 * a + 1))) j o A L U XL XU
+      (λ p. evals-above Y 0 (λ i. 0) Net.net j p)
+  where
+    pick : (F : ℕ → ℕ) (a b c d e j : ℕ) → ltb j Net.G0 ≡ false → F Net.G0 ≡ a → F Net.G1 ≡ b → F Net.G2 ≡ c → F Net.G3 ≡ d → F Net.G4 ≡ e → (leb Net.G5 j ≡ true → F j ≡ 0)
+        → F j ≡ cond (eqb j Net.G0) a (cond (eqb j Net.G1) b (cond (eqb j Net.G2) c (cond (eqb j Net.G3) d (cond (eqb j Net.G4) e 0))))
+    pick F a b c d e j o A B C D E z = grind
+
+unfoldable numbers : ℕ → List Reg → Bool                    -- the registers' numbers are below g
+numbers g [] = true
+numbers g (r ∷ rs) = cond (ltb r.k g) (numbers g rs) false
+no-reg : (g : ℕ) (rs : List Reg) (k : ℕ) → numbers g rs ≡ true → leb g k ≡ true → isreg rs k ≡ false
+unfolding numbers isreg
+no-reg g [] k n l = refl
+no-reg g (r ∷ rs) k n l = grind (no-reg g rs k)
+numbered : numbers G0 Net.regs ≡ true
+unfolding numbers Net.regs
+numbered = refl
+
+-- the whole circuit's values are the core's, and the constants
+same-wires : (m : ℕ → ℕ) → Halves m → (a : ℕ) → a < 2 ^ 30 → (σ : ℕ → ℕ) (xs : ℕ → ℕ → ℕ) (n : ℕ) → At σ (with-a m a xs) n ≡ looking m a (wires σ xs n)
+unfolding with-a const-of put mix
+same-wires m h a l σ xs n = fun_ext (λ k. by k (ltb k Net.G0) refl)
+  where
+    τ : ℕ → ℕ
+    τ = run (sys Net.chip Net.regs 0 0) σ xs n
+    free : (i : ℕ) → leb G0 i ≡ true → (b : Bool) → isreg Net.regs i ≡ b → mix Net.regs (run N σ (with-a m a xs) n) (with-a m a xs n) i ≡ const-of m a i
+    free i g b q = grind (no-reg G0 Net.regs i numbered g)
+    by : (k : ℕ) (b : Bool) → ltb k Net.G0 ≡ b → At σ (with-a m a xs) n k ≡ cond b (wires σ xs n k) (ghost m a k)
+    by k true e = ap (λ τ. eval Net.net (mix Net.regs τ (with-a m a xs n)) k) (same-run m a σ xs n)
+        ∙ (unfold Net.net wires in put-eval Net.chip Net.consts G0 closed Net.regs (const-of m a) τ (xs n) k (ap (ltb k) size ∙ e))
+    by k false e = ghost-node m h a l (mix Net.regs (run N σ (with-a m a xs) n) (with-a m a xs n)) (λ i g. free i g (isreg Net.regs i) refl) k e
+
+-- ---- what a clock is given, from what is assumed
+
+cast : {A : Type 0} (P : A → Type 0) {x y : A} → x ≡ y → P y → P x
+cast P p q = std.Path.transport⁻¹ (ap P p) q
+bus-fact : (m : ℕ → ℕ) → Halves m → (a : ℕ) → (E : ℕ → ℕ)
+    → (on E Net.w_icyc ≡ true → on E Net.i_iack ≡ true → E Net.i_idat % 2 ^ 32 ≡ m (2 * (E Net.w_iadr % 2 ^ 30)) + 2 ^ 16 * m (2 * (E Net.w_iadr % 2 ^ 30) + 1))
+    → a < 2 ^ 30 → says f_bus (looking m a E) ≡ true
+unfolding reader f_bus ghost
+bus-fact m h a E b l = by (on E Net.w_icyc) (on E Net.i_iack) (E Net.i_idat % 2 ^ 32) (E Net.w_iadr % 2 ^ 30) b
+  where
+    by : (c k : Bool) (d q : ℕ) → (c ≡ true → k ≡ true → d ≡ m (2 * q) + 2 ^ 16 * m (2 * q + 1))
+        → cond (cond c (cond k (eqb q (a % 2 ^ 30)) false) false) (eqb d (m (2 * a + 1) % 65536 * 65536 + m (2 * a) % 65536 % 65536)) true ≡ true
+    by true true d q b = one-word (eqb q (a % 2 ^ 30)) refl
+      where
+        one-word : (z : Bool) → eqb q (a % 2 ^ 30) ≡ z → cond z (eqb d (m (2 * a + 1) % 65536 * 65536 + m (2 * a) % 65536 % 65536)) true ≡ true
+        one-word false e = refl
+        one-word true e = let p : q ≡ a = Cond.same e ∙ native.Nat.mod-eq_of_lt l in
+            ap (λ v. eqb v (m (2 * a + 1) % 65536 * 65536 + m (2 * a) % 65536 % 65536)) (b refl refl ∙ ap (λ q. m (2 * q) + 2 ^ 16 * m (2 * q + 1)) p)
+              ∙ tail (m (2 * a)) (m (2 * a + 1)) (h (2 * a)) (h (2 * a + 1))
+          where
+            tail : (x y : ℕ) → x < 2 ^ 16 → y < 2 ^ 16 → eqb (x + 2 ^ 16 * y) (y % 65536 * 65536 + x % 65536 % 65536) ≡ true
+            tail x y p q = grind
+    by true false d q b = refl
+    by false k d q b = refl
+top-eq : (ns : List Node) (s : ℕ → ℕ) (w a b : ℕ) → wf 0 ns ≡ true → ltb (nlen ns - 1) (nlen ns) ≡ true → nth ns (nlen ns - 1) ≡ eq w a b
+    → ltb (eval ns s (nlen ns - 1)) 2 ≡ true
+unfolding aval nval eval
+top-eq ns s w a b f l n = let q = eval-fix ns f s (nlen ns - 1) l ∙ ap (aval s (eval ns s)) n in ap (λ v. ltb v 2) q ∙ bit-lt (eqb (eval ns s a) (eval ns s b))
+  where
+    bit-lt : (c : Bool) → ltb (cond c 1 0) 2 ≡ true
+    bit-lt true = refl
+    bit-lt false = refl
+expands-l : (s : ℕ → ℕ) → says c_exp_l s ≡ true → eval c_exp_l s (nlen c_exp_l - 1) ≡ 1
+unfolding c_exp_l wf below nth nlen
+expands-l s h = says-it c_exp_l s h (top-eq c_exp_l s _ _ _ refl refl refl)
+expands-u : (s : ℕ → ℕ) → says c_exp_u s ≡ true → eval c_exp_u s (nlen c_exp_u - 1) ≡ 1
+unfolding c_exp_u wf below nth nlen
+expands-u s h = says-it c_exp_u s h (top-eq c_exp_u s _ _ _ refl refl refl)
+said-l : (m : ℕ → ℕ) → Halves m → (a : ℕ) (E : ℕ → ℕ) → says c_exp_l (λ k. looking m a E (Net.V k)) ≡ true
+unfolding ghost Net.V reader c_exp_l
+said-l m h a E = core.Expand.it (m (2 * a)) (h (2 * a))
+said-u : (m : ℕ → ℕ) → Halves m → (a : ℕ) (E : ℕ → ℕ) → says c_exp_u (λ k. looking m a E (Net.V k)) ≡ true
+unfolding ghost Net.V reader c_exp_l c_exp_u
+said-u m h a E = core.Expand.it (m (2 * a + 1)) (h (2 * a + 1))
+bus-one : (s : ℕ → ℕ) → says f_bus s ≡ true → eval f_bus s (nlen f_bus - 1) ≡ 1
+unfolding f_bus reader eval evals
+bus-one s h = says-it f_bus s h (grind)
+low-one : (E : ℕ → ℕ) → on E Net.i_reset ≡ false → eval f_rst_low E (nlen f_rst_low - 1) ≡ 1
+unfolding f_rst_low reader eval evals
+low-one E r = grind
+high-one : (E : ℕ → ℕ) → on E Net.i_reset ≡ true → eval f_rst_high E (nlen f_rst_high - 1) ≡ 1
+unfolding f_rst_high reader eval evals
+high-one E r = grind
+given : (m : ℕ → ℕ) → Halves m → (a : ℕ) → a < 2 ^ 30 → (E : ℕ → ℕ) → on E Net.i_reset ≡ false → says f_bus (looking m a E) ≡ true → Given (looking m a E)
+given m h a l E r b = record
+    { g_exp_l = expands-l (λ k. looking m a E (Net.V k)) (said-l m h a E)
+    ; g_exp_u = expands-u (λ k. looking m a E (Net.V k)) (said-u m h a E)
+    ; g_rst_low = low-one (looking m a E) r
+    ; g_bus = bus-one (looking m a E) b }
+
+-- ---- every clock of a run
+
+abbrev Clocked : (ℕ → ℕ) → (ℕ → ℕ → ℕ) → (ℕ → ℕ) → ℕ → ℕ → ℕ       -- the wires, with word 0 for the constants
+Clocked σ xs m n = looking m 0 (wires σ xs n)
+again : (m : ℕ → ℕ) (a : ℕ) (W : ℕ → ℕ) → looking m a (looking m 0 W) ≡ looking m a W
+again m a W = fun_ext (λ k. by (ltb k Net.G0) k)
+  where
+    by : (b : Bool) (k : ℕ) → cond b (cond b (W k) (ghost m 0 k)) (ghost m a k) ≡ cond b (W k) (ghost m a k)
+    by true k = refl
+    by false k = refl
+
+steady : (m : ℕ → ℕ) (a : ℕ) (xs : ℕ → ℕ → ℕ) (n k : ℕ) → leb G0 k ≡ true → with-a m a xs (suc n) k ≡ with-a m a xs n k
+unfolding with-a put
+steady m a xs n k h = grind
+
+whole-inv : (σ : ℕ → ℕ) (xs : ℕ → ℕ → ℕ) (m : ℕ → ℕ) → Around (wires σ xs) m → (a : ℕ) → a < 2 ^ 30 → (n : ℕ)
+    → Inv (At σ (with-a m a xs) (suc n)) × Given (At σ (with-a m a xs) (suc n))
+whole-inv σ xs m r a l n = (inv σ (with-a m a xs) (steady m a xs) first gives n, gives n)
+  where
+    first : val (At σ (with-a m a xs) 0) (wire f_rst_high) ≡ 1
+    first = cast (λ E. val E (wire f_rst_high) ≡ 1) (same-wires m r.halfwords a l σ xs 0) (high-one (looking m a (wires σ xs 0)) r.reset-first)
+    gives : (n : ℕ) → Given (At σ (with-a m a xs) (suc n))
+    gives n = cast Given (same-wires m r.halfwords a l σ xs (suc n))
+      (given m r.halfwords a l (wires σ xs (suc n)) (r.reset-over n) (bus-fact m r.halfwords a (wires σ xs (suc n)) (r.code-bus (suc n)) l))
+
+inv-at : (σ : ℕ → ℕ) (xs : ℕ → ℕ → ℕ) (m : ℕ → ℕ) → Around (wires σ xs) m → (a : ℕ) → a < 2 ^ 30 → (n : ℕ) → Inv (looking m a (wires σ xs (suc n)))
+inv-at σ xs m r a l n = cast Inv (sym (same-wires m r.halfwords a l σ xs (suc n))) (whole-inv σ xs m r a l n).0
+clock-at : (σ : ℕ → ℕ) (xs : ℕ → ℕ → ℕ) (m : ℕ → ℕ) → Around (wires σ xs) m → (n : ℕ) → Clock m (Clocked σ xs m (suc n))
+clock-at σ xs m r n = record
+    { inv = λ a l. cast Inv (again m a (wires σ xs (suc n))) (inv-at σ xs m r a l n)
+    ; i0 = inv-at σ xs m r 0 (omega) n
+    ; now = cast Facts (sym (same-wires m r.halfwords 0 (omega) σ xs (suc n)))
+        (let p = whole-inv σ xs m r 0 (omega) n in facts (mix Net.regs (run N σ (with-a m 0 xs) (suc n)) (with-a m 0 xs (suc n))) p.0 p.1) }
+later-at : (σ : ℕ → ℕ) (xs : ℕ → ℕ → ℕ) (m : ℕ → ℕ) → Halves m → (n : ℕ) → Later (Clocked σ xs m n) (Clocked σ xs m (suc n))
+unfolding run
+later-at σ xs m h n =
+    cast (λ E. Later E (Clocked σ xs m (suc n))) (sym (same-wires m h 0 (omega) σ xs n))
+      (cast (λ E. Later (At σ (with-a m 0 xs) n) E) (sym (same-wires m h 0 (omega) σ xs (suc n)))
+        (later-of (run N σ (with-a m 0 xs) n) (with-a m 0 xs n) (with-a m 0 xs (suc n)) (steady m 0 xs n)))
+
+started : (σ : ℕ → ℕ) (xs : ℕ → ℕ → ℕ) (m : ℕ → ℕ) → Around (wires σ xs) m → says f_start (Clocked σ xs m 0) ≡ true
+started σ xs m r = said-of (Clocked σ xs m 0) (wire f_start) (cast (λ E. val E (wire f_start) ≡ 1) (sym (same-wires m r.halfwords 0 (omega) σ xs 0))
+    (start (mix Net.regs (run N σ (with-a m 0 xs) 0) (with-a m 0 xs 0))
+      (cast (λ E. val E (wire f_rst_high) ≡ 1) (same-wires m r.halfwords 0 (omega) σ xs 0) (high-one (Clocked σ xs m 0) r.reset-first))))
+
+-- after the clock with reset up: nothing under way, interrupts off, the program at the reset address
+record Fresh (E : ℕ → ℕ) : Type 0 where
+  ev0 : on E Net.n_execute_arbitration_isValid ≡ false
+  trap0 : on E Net.n_CsrPlugin_hadException ≡ false
+  exd0 : on E Net.n_CsrPlugin_exceptionPendings_0 ≡ false
+  exe0 : on E Net.n_CsrPlugin_exceptionPendings_1 ≡ false
+  busy0 : Alu.busy' E ≡ false
+  sent0 : on E Net.n_zz_dBus_cmd_valid ≡ false
+  ask0 : on E Net.n_dcyc ≡ false
+  mie0 : on E Net.n_CsrPlugin_mstatus_MIE ≡ false
+  off0 : on E Net.n_execute_MulDivIterativePlugin_frontendOk ≡ false
+  at0 : E Net.n_IBusSimplePlugin_decodePc_pcReg % 2 ^ 32 ≡ E Net.i_resetvec % 2 ^ 32
+fresh : (E : ℕ → ℕ) → says f_start E ≡ true → Fresh E
+unfolding reader f_start
+fresh E h =
+    let r1 = Cond.snd h in let r2 = Cond.snd r1 in let r3 = Cond.snd r2 in let r4 = Cond.snd r3 in let r5 = Cond.snd r4 in let r6 = Cond.snd r5 in let r7 = Cond.snd r6 in let r8 = Cond.snd r7 in
+    record { ev0 = Cond.no (Cond.fst h); trap0 = Cond.no (Cond.fst r2); exd0 = Cond.no (Cond.fst r3); exe0 = Cond.no (Cond.fst r4); busy0 = Cond.no (Cond.fst r5)
+           ; sent0 = Cond.no (Cond.fst r6); ask0 = Cond.no (Cond.fst r7); mie0 = Cond.no (Cond.fst r8); off0 = Cond.no (Cond.fst (Cond.snd {a = cond (on E Net.n_CsrPlugin_mie_MEIE) false true} (Cond.snd {a = cond (on E Net.n_CsrPlugin_mie_MTIE) false true} (Cond.snd {a = cond (on E Net.n_CsrPlugin_mie_MSIE) false true} (Cond.snd {a = cond (on E Net.n_CsrPlugin_mstatus_MIE) false true} r8))))); at0 = Cond.same (Cond.snd {a = cond (on E Net.n_execute_MulDivIterativePlugin_frontendOk) false true} (Cond.snd {a = cond (on E Net.n_CsrPlugin_mie_MEIE) false true} (Cond.snd {a = cond (on E Net.n_CsrPlugin_mie_MTIE) false true} (Cond.snd {a = cond (on E Net.n_CsrPlugin_mie_MSIE) false true} (Cond.snd {a = cond (on E Net.n_CsrPlugin_mstatus_MIE) false true} r8))))) }
+
+digit : {a b : ℕ} → a % 2 ^ 1 ≡ b % 2 ^ 1 → eqb (b % 2) 1 ≡ false → eqb (a % 2) 1 ≡ false
+digit p q = ap (λ v. eqb v 1) p ∙ q
+sound : (σ : ℕ → ℕ) (xs : ℕ → ℕ → ℕ) (m : ℕ → ℕ) → Around (wires σ xs) m → (n : ℕ) → Sound m (Clocked σ xs m (suc n))
+sound σ xs m r zero =
+    let E : ℕ → ℕ = Clocked σ xs m 0 in let E' : ℕ → ℕ = Clocked σ xs m 1 in
+    let f : Fresh E = fresh E (started σ xs m r) in let l : Later E E' = later-at σ xs m r.halfwords 0 in record
+      { clock = clock-at σ xs m r 0
+      ; shifting = λ h. no-way (digit l.l_execute_LightShifterPlugin_isActive f.busy0) h
+      ; waits-d = λ h. no-way (digit l.l_CsrPlugin_exceptionPendings_0 f.exd0) h
+      ; even = even-start f.ev0 f.trap0 l.l_execute_arbitration_isValid l.l_CsrPlugin_hadException (l.l_IBusSimplePlugin_decodePc_pcReg ∙ f.at0) (r.reset-even)
+      ; waits-e = λ h. neither (digit l.l_CsrPlugin_exceptionPendings_1 f.exe0) (digit l.l_CsrPlugin_hadException f.trap0) h }
+  where
+    even-start : {a b a' b' d e : ℕ} {q : ℕ} → eqb (a' % 2) 1 ≡ false → eqb (b' % 2) 1 ≡ false → a % 2 ^ 1 ≡ a' % 2 ^ 1 → b % 2 ^ 1 ≡ b' % 2 ^ 1 → d ≡ q % 2 ^ 32 → q % 2 ≡ 0
+        → Alu.evens (cond (eqb (a % 2) 1) true (eqb (b % 2) 1)) d e ≡ true
+    even-start p q r s t u = grind
+    no-way : {b : Bool} {P : Type 0} → b ≡ false → b ≡ true → P
+    no-way p q = absurd (sym p ∙ q)
+    neither : {b c : Bool} {P : Type 0} → b ≡ false → c ≡ false → cond b true c ≡ true → P
+    neither p q h = absurd (grind)
+sound σ xs m r (suc n) = sound-next m (Clocked σ xs m (suc n)) (Clocked σ xs m (suc (suc n))) r.halfwords (sound σ xs m r n) (clock-at σ xs m r (suc n)) (later-at σ xs m r.halfwords (suc n))
+
+working : (σ : ℕ → ℕ) (xs : ℕ → ℕ → ℕ) (m : ℕ → ℕ) → Around (wires σ xs) m → (n : ℕ) → Works (Clocked σ xs m (suc n))
+working σ xs m r zero = idle-works (Clocked σ xs m 1) (digit (later-at σ xs m r.halfwords 0).l_execute_MulDivIterativePlugin_frontendOk (fresh (Clocked σ xs m 0) (started σ xs m r)).off0)
+working σ xs m r (suc n) = works-next m (Clocked σ xs m (suc n)) (Clocked σ xs m (suc (suc n))) (sound σ xs m r n).clock (working σ xs m r n) (later-at σ xs m r.halfwords (suc n))
+
+-- ---- the theorem
+
+either : {a b : Bool} {P : Type 0} → cond a true b ≡ true → (a ≡ true → P) → (b ≡ true → P) → P
+either {a = true} h f g = f refl
+either {a = false} h f g = g h
+
+retires : (m E : ℕ → ℕ) → Halves m → Sound m E → Works E → fire E ≡ true → reserved (m ((look E).pc / 2)) ≡ false → counter (fetch m (look E).pc).0 ≡ false → look' E ≡ step m (look E) (answer E)
+unfolding look answer
+retires m E h s v q n nc =
+    let f : Facts E = s.clock.now in let e : Here m E = here m E h s q n in let i : ℕ = inst E in
+    let l : legal i ≡ true = sym (lawful-is i) ∙ Say.fire-legal E f q in
+    three (is_load i) (is_store i) refl refl
+      (λ k. load-class m E s q e k ∙ quiet-is-csr i 3 (kind (eqb (opc i) 3) k) refl (E Net.i_ddat % 2 ^ 32))
+      (λ k. store-class m E s q e (answer E) k)
+      (λ k. mul-class m E s v q e (answer E) k)
+      (λ k. either {a = Alu.base i} (cover-is i ∙ rest-is i l k) (λ k. base-class m E s q e (answer E) (sym (core.Alu.base-is i) ∙ k))
+        (λ k. either {a = Alu.mret i} k (λ k. mret-class m E s q e (answer E) k)
+          (λ k. either {a = Alu.idle i} k (λ k. idle-class m E s q e (answer E) k)
+            (λ k. csr-class m E s q e k (counts-is i ∙ ap counter e.it ∙ nc) ∙ ap (λ b. step m (look E) (cond b (pending E) (E Net.i_ddat % 2 ^ 32))) (sym (sym (csrs-is i) ∙ k))))))
+  where
+    kind : (a : Bool) {b : Bool} → (a && b) ≡ true → a ≡ true
+    kind true h = refl
+    kind false h = h
+    quiet-is-csr : (w k : ℕ) → eqb (opc w) k ≡ true → eqb k 115 ≡ false → (d : ℕ) → step m (look E) d ≡ step m (look E) (cond (is_csr w) (pending E) d)
+    quiet-is-csr w k o n d = ap (λ b. step m (look E) (cond b (pending E) d)) (sym (ap (λ b. b && not (eqb (f3 w % 4) 0) && (elem (core.Rv32.csr w) (768 ∷ 769 ∷ 772 ∷ 773 ∷ 832 ∷ 833 ∷ 834 ∷ 836 ∷ []) || core.Rv32.reads_0 w)) (no-op w k o 115 n)))
+    three : (a b : Bool) → is_load (inst E) ≡ a → is_store (inst E) ≡ b → (is_load (inst E) ≡ true → look' E ≡ step m (look E) (answer E)) → (is_store (inst E) ≡ true → look' E ≡ step m (look E) (answer E))
+        → (is_mul (inst E) ≡ true → look' E ≡ step m (look E) (answer E)) → (is_load (inst E) || is_store (inst E) || is_mul (inst E) ≡ false → look' E ≡ step m (look E) (answer E)) → look' E ≡ step m (look E) (answer E)
+    three true b p q f g u h = f p
+    three false true p q f g u h = g q
+    three false false p q f g u h = last (is_mul (inst E)) refl
+      where
+        last : (c : Bool) → is_mul (inst E) ≡ c → look' E ≡ step m (look E) (answer E)
+        last true o = u o
+        last false o = h (grind only (p, q, o))
+one-clock : (m E : ℕ → ℕ) → Halves m → Sound m E → Works E → reserved (m ((look E).pc / 2)) ≡ false → counter (fetch m (look E).pc).0 ≡ false → look' E ≡ does m (event E) (look E)
+unfolding does event look
+one-clock m E h s v n nc = by (intr E) (fire E) (exc E) refl refl refl
+  where
+    f : Facts E
+    f = s.clock.now
+    by : (i r x : Bool) → intr E ≡ i → fire E ≡ r → exc E ≡ x → look' E ≡ does m (cond i (taken (cause-of E)) (cond (cond r true x) (one (answer E)) still)) (look E)
+    by true r x p q z = interrupted E f p
+    by false true x p q z = retires m E h s v q n nc
+    by false false true p q z = excepted m E s z p n (answer E)
+    by false false false p q z = nothing E f q (ap (λ b. cond b true (intr E)) z ∙ p)
+no-in : (m E : ℕ → ℕ) → Halves m → Sound m E → fire E ≡ false → exc E ≡ false → look' E ≡ does m (event E) (look E)
+unfolding does event
+no-in m E h s q z = by (intr E) refl
+  where
+    f : Facts E
+    f = s.clock.now
+    by : (i : Bool) → intr E ≡ i → look' E ≡ does m (cond i (taken (cause-of E)) (cond (cond (fire E) true (exc E)) (one (answer E)) still)) (look E)
+    by true p = interrupted E f p
+    by false p = nothing E f q (ap (λ b. cond b true (intr E)) z ∙ p) ∙ ap (λ b. does m (cond b (one (answer E)) still) (look E)) (sym (ap (λ b. cond b true (exc E)) q ∙ z))
+
+same-look : (m W : ℕ → ℕ) → look (looking m 0 W) ≡ look W
+unfolding look core.Core.X table before ghost
+same-look m W = refl
+
+-- E: the wires of the core on every clock of some run, in surroundings that keep to `Around`, with code memory m
+pub record Runs (E : ℕ → ℕ → ℕ) (m : ℕ → ℕ) : Type 0 where
+  pub before : ℕ → ℕ                        -- what the registers held before the first clock: anything
+  pub inputs : ℕ → ℕ → ℕ                    -- the inputs on every clock
+  pub are-wires : E ≡ wires before inputs
+  pub around : Around E m
+
+-- the restriction: the next instruction is no reserved encoding, and no CSR instruction on mcycle, minstret or their upper halves
+pub Stated : (ℕ → ℕ) → Cpu → Type 0
+Stated m c = (reserved (m (c.pc / 2)) ≡ false) × (counter (fetch m c.pc).0 ≡ false)
+
+sounds : (E : ℕ → ℕ → ℕ) (m : ℕ → ℕ) → Runs E m → (n : ℕ) → Sound m (looking m 0 (E (suc n)))
+sounds E m r n = cast (λ F. Sound m (looking m 0 (F (suc n)))) r.are-wires (sound r.before r.inputs m (cast (λ F. Around F m) (sym r.are-wires) r.around) n)
+worked : (E : ℕ → ℕ → ℕ) (m : ℕ → ℕ) → Runs E m → (n : ℕ) → Works (looking m 0 (E (suc n)))
+worked E m r n = cast (λ F. Works (looking m 0 (F (suc n)))) r.are-wires (working r.before r.inputs m (cast (λ F. Around F m) (sym r.are-wires) r.around) n)
+next-regs : (E : ℕ → ℕ → ℕ) (m : ℕ → ℕ) → Runs E m → (n : ℕ) → Later (looking m 0 (E n)) (looking m 0 (E (suc n)))
+next-regs E m r n = cast (λ F. Later (looking m 0 (F n)) (looking m 0 (F (suc n)))) r.are-wires (later-at r.before r.inputs m r.around.halfwords n)
+after-reset : (E : ℕ → ℕ → ℕ) (m : ℕ → ℕ) → Runs E m → Fresh (looking m 0 (E 0))
+after-reset E m r = fresh (looking m 0 (E 0)) (cast (λ F. says f_start (looking m 0 (F 0)) ≡ true) r.are-wires (started r.before r.inputs m (cast (λ F. Around F m) (sym r.are-wires) r.around)))
+next-look : (E : ℕ → ℕ → ℕ) (m : ℕ → ℕ) → Runs E m → (n : ℕ) → look (E (suc n)) ≡ look' (looking m 0 (E n))
+next-look E m r n = sym (same-look m (E (suc n))) ∙ look-later (looking m 0 (E n)) (looking m 0 (E (suc n)))
+    (next-regs E m r n)
+
+pub runs : Implements (ℕ → ℕ) ℕ look (λ E _. event E) (λ E _ m. Runs E m) Stated
+unfolding Stated ghost event answer does pending core.Base.elem core.Rv32.reads_0
+runs E _ m r n a = let q = same-look m (E (suc n)) in
+    next-look E m r (suc n) ∙ one-clock m (looking m 0 (E (suc n))) r.around.halfwords (sounds E m r n) (worked E m r n) (ap (λ c. reserved (m (c.pc / 2))) q ∙ a.0) (ap (λ c. counter (fetch m c.pc).0) q ∙ a.1)
+      ∙ ap (does m (event (E (suc n)))) q
+
+-- **The theorem**, in the model's own terms: whatever the program, on every clock on which the model defines the instruction at the pc, the clock does nothing to the
+-- program, or that instruction (or its trap), or takes an interrupt in front of it. `runs` says more: it leaves out fewer encodings
+known : (h : ℕ) → unspecified h ≡ false → reserved h ≡ false
+unfolding unspecified reserved expand
+known h u = by (reserved h) refl
+  where
+    by : (b : Bool) → reserved h ≡ b → reserved h ≡ false
+    by false e = e
+    by true e = absurd (sym u ∙ gap h e)
+      where
+        gap : (h : ℕ) → reserved h ≡ true → unspecified h ≡ true
+        gap h e = grind
+pub implements : Implements (ℕ → ℕ) ℕ look (λ E _. event E) (λ E _ m. Runs E m) (λ m c. defined m c ≡ true)
+unfolding defined Stated
+implements E i m r n d = runs E i m r n (known (m ((look (E (suc n))).pc / 2)) (off (unspecified (m ((look (E (suc n))).pc / 2))) d), last (unspecified (m ((look (E (suc n))).pc / 2))) (counter (fetch m (look (E (suc n))).pc).0) d)
+  where
+    off : (a : Bool) {b : Bool} → (not a && b) ≡ true → a ≡ false
+    off true h = absurd h
+    off false h = refl
+    last : (a b : Bool) → (not a && not b) ≡ true → b ≡ false
+    last true b h = absurd h
+    last false true h = absurd h
+    last false false h = refl
+
+-- with no restriction on the program: a clock on which no instruction retires or traps changes nothing, or takes an interrupt
+pub other-clocks : (E : ℕ → ℕ → ℕ) (m : ℕ → ℕ) → Runs E m → (n : ℕ) → fire (E (suc n)) ≡ false → exc (E (suc n)) ≡ false
+    → look (E (suc (suc n))) ≡ does m (event (E (suc n))) (look (E (suc n)))
+unfolding ghost event answer does pending core.Base.elem core.Rv32.reads_0
+other-clocks E m r n q z =
+    next-look E m r (suc n) ∙ no-in m (looking m 0 (E (suc n))) r.around.halfwords (sounds E m r n) q z ∙ ap (does m (event (E (suc n)))) (same-look m (E (suc n)))
+
+-- ---- the data bus
+
+-- the requests that went out up to clock n + 1, in order; and those that the program's instructions ask for, retired up to clock n
+pub sent-out : (ℕ → ℕ → ℕ) → ℕ → List Req
+sent-out E zero = []
+sent-out E (suc n) = sent-out E n ++ begun (E (suc n)) (E (suc (suc n)))
+pub asked-for : (ℕ → ℕ) → (ℕ → ℕ → ℕ) → ℕ → List Req
+asked-for m E zero = []
+asked-for m E (suc n) = asked-for m E n ++ done m (event (E (suc n))) (look (E (suc n)))
+abbrev pub Known : (ℕ → ℕ) → Cpu → Type 0      -- the next instruction is no reserved encoding
+Known m c = reserved (m (c.pc / 2)) ≡ false
+-- they are the same requests, once each and in the same order; besides them only that of a load that waits for its answer (`owed`)
+pub requests : (E : ℕ → ℕ → ℕ) (m : ℕ → ℕ) → Runs E m → (n : ℕ) → ((k : ℕ) → k < n → Known m (look (E (suc k)))) → sent-out E n ≡ asked-for m E n ++ owed (E (suc n))
+unfolding ghost event owed begun seen look core.Core.X table before done sent-out asked-for pending answer
+requests E m r zero a = ap (λ b. cond b (seen (E 1) ∷ []) []) (sym (digit (next-regs E m r 0).l_zz_dBus_cmd_valid (after-reset E m r).sent0))
+requests E m r (suc n) a = let W : ℕ → ℕ → ℕ = λ n. looking m 0 (E n) in let s = sounds E m r n in
+    ap (λ q. q ++ begun (E (suc n)) (E (suc (suc n)))) (requests E m r n (λ k l. a k (omega))) ∙ append_assoc (asked-for m E n) (owed (E (suc n))) (begun (E (suc n)) (E (suc (suc n))))
+      ∙ ap (λ q. asked-for m E n ++ q) (per-clock m (W (suc n)) (W (suc (suc n))) r.around.halfwords s (sounds E m r (suc n)).clock.now (next-regs E m r (suc n)) (a n (omega)) (cause-of (E (suc n))) (answer (E (suc n))))
+      ∙ sym (append_assoc (asked-for m E n) (done m (event (E (suc n))) (look (E (suc n)))) (owed (E (suc (suc n)))))
+pub idle-at-first : (E : ℕ → ℕ → ℕ) (m : ℕ → ℕ) → Runs E m → asking (E 1) ≡ false
+idle-at-first E m r = unfold ghost in digit (next-regs E m r 0).l_dcyc (after-reset E m r).ask0
+-- a load retires on a clock on which the memory answers, and what it answers is that load's own request; the answer is the `ld` of `event`
+pub own-answer : (E : ℕ → ℕ → ℕ) (m : ℕ → ℕ) → Runs E m → (n : ℕ) → Known m (look (E (suc n))) → fire (E (suc n)) ≡ true → is_load (fetch m (look (E (suc n))).pc).0 ≡ true
+    → (asking (E (suc n)) ≡ true) × ((acked (E (suc n)) ≡ true) × (seen (E (suc n)) ∷ [] ≡ asks m (look (E (suc n)))))
+unfolding ghost seen look core.Core.X table before
+own-answer E m r n = answered m (looking m 0 (E (suc n))) r.around.halfwords (sounds E m r n)
+-- a request stands on the pins until it is answered, and ends with that
+pub stands : (E : ℕ → ℕ → ℕ) (m : ℕ → ℕ) → Runs E m → (n : ℕ) → asking (E (suc n)) ≡ true → acked (E (suc n)) ≡ false → (asking (E (suc (suc n))) ≡ true) × (seen (E (suc (suc n))) ≡ seen (E (suc n)))
+unfolding ghost seen look core.Core.X table before
+stands E m r n = held (looking m 0 (E (suc n))) (looking m 0 (E (suc (suc n)))) (sounds E m r n).clock.now (sounds E m r (suc n)).clock.now (next-regs E m r (suc n))
+pub ends : (E : ℕ → ℕ → ℕ) (m : ℕ → ℕ) → Runs E m → (n : ℕ) → asking (E (suc n)) ≡ true → acked (E (suc n)) ≡ true → asking (E (suc (suc n))) ≡ false
+unfolding ghost seen look core.Core.X table before
+ends E m r n = ended (looking m 0 (E (suc n))) (looking m 0 (E (suc (suc n)))) (sounds E m r n).clock.now (next-regs E m r (suc n))
+
+-- the program starts at the reset address, with interrupts off
+pub starts : (E : ℕ → ℕ → ℕ) (m : ℕ → ℕ) → Runs E m → ((look (E 1)).pc ≡ E 0 Net.i_resetvec % 2 ^ 32) × ((look (E 1)).mie ≡ false)
+unfolding ghost
+starts E m r =
+    let f : Fresh (looking m 0 (E 0)) = after-reset E m r in
+    let q = next-look E m r 0 in
+    (ap (λ c. c.pc) q ∙ (unfold look' in ap (λ b. cond b (E 0 Net.n_decode_to_execute_PC % 2 ^ 32) (E 0 Net.n_IBusSimplePlugin_decodePc_pcReg % 2 ^ 32)) (ap (λ b. cond b true (on (E 0) Net.n_CsrPlugin_hadException)) f.ev0 ∙ f.trap0) ∙ f.at0)
+    , ap (λ c. c.mie) q ∙ (unfold look' in f.mie0))
+
+-- ---- interrupts. `pending` is the core's mip: the three interrupt inputs one clock before
+
+abbrev in-front : Bool → Bool → Bool → Bool → ℕ
+in-front m e s t = cond m (cond e 11 (cond s 3 (cond t 7 0))) 0
+chosen-is : (E : ℕ → ℕ) → chosen (look E) (pending E) ≡ in-front (on E Net.v_CsrPlugin_mstatus_MIE) (cond (on E Net.v_CsrPlugin_mie_MEIE) (on E Net.v_CsrPlugin_mip_MEIP) false)
+    (cond (on E Net.v_CsrPlugin_mie_MSIE) (on E Net.v_CsrPlugin_mip_MSIP) false) (cond (on E Net.v_CsrPlugin_mie_MTIE) (on E Net.v_CsrPlugin_mip_MTIP) false)
+unfolding chosen look pending
+chosen-is E = by (on E Net.v_CsrPlugin_mstatus_MIE) (on E Net.v_CsrPlugin_mie_MEIE) (on E Net.v_CsrPlugin_mie_MSIE) (on E Net.v_CsrPlugin_mie_MTIE) (on E Net.v_CsrPlugin_mip_MSIP) (on E Net.v_CsrPlugin_mip_MTIP) (on E Net.v_CsrPlugin_mip_MEIP)
+  where
+    by : (m a b c s t e : Bool) → let up : ℕ = 8 * b2n s + 128 * b2n t + 2048 * b2n e in
+        cond m (cond (a && bit up 11) 11 (cond (b && bit up 3) 3 (cond (c && bit up 7) 7 0))) 0 ≡ in-front m (cond a e false) (cond b s false) (cond c t false)
+    by m a b c false false false = both a b c false false false
+      where
+        both : (a b c e s t : Bool) → cond m (cond (a && e) 11 (cond (b && s) 3 (cond (c && t) 7 0))) 0 ≡ in-front m (cond a e false) (cond b s false) (cond c t false)
+        both a b c e s t = grind
+    by m a b c false false true = grind
+    by m a b c false true false = grind
+    by m a b c false true true = grind
+    by m a b c true false false = grind
+    by m a b c true false true = grind
+    by m a b c true true false = grind
+    by m a b c true true true = grind
+-- an interrupt that is taken is the one to take: let through on that very clock, and the first in the manual's order
+pub interrupts-first : (E : ℕ → ℕ → ℕ) (m : ℕ → ℕ) → Runs E m → (n : ℕ) → intr (E (suc n)) ≡ true
+    → (chosen (look (E (suc n))) (pending (E (suc n))) ≡ cause-of (E (suc n))) × (eqb (cause-of (E (suc n))) 0 ≡ false)
+unfolding ghost
+interrupts-first E m r n t =
+    let F : ℕ → ℕ = E (suc n) in let p = Say.int-first (looking m 0 F) (sounds E m r n).clock.now t in
+    let q = by (cond (on F Net.v_CsrPlugin_mie_MEIE) (on F Net.v_CsrPlugin_mip_MEIP) false) (cond (on F Net.v_CsrPlugin_mie_MSIE) (on F Net.v_CsrPlugin_mip_MSIP) false) (cond (on F Net.v_CsrPlugin_mie_MTIE) (on F Net.v_CsrPlugin_mip_MTIP) false) (cause-of F) p.1 in
+    (chosen-is F ∙ ap (λ m. in-front m (cond (on F Net.v_CsrPlugin_mie_MEIE) (on F Net.v_CsrPlugin_mip_MEIP) false) (cond (on F Net.v_CsrPlugin_mie_MSIE) (on F Net.v_CsrPlugin_mip_MSIP) false) (cond (on F Net.v_CsrPlugin_mie_MTIE) (on F Net.v_CsrPlugin_mip_MTIP) false)) p.0 ∙ q.0, q.1)
+  where
+    by : (e s t : Bool) (k : ℕ) → cond e (eqb k 11) (cond s (eqb k 3) (cond t (eqb k 7) false)) ≡ true → (in-front true e s t ≡ k) × (eqb k 0 ≡ false)
+    by true s t k h = let q : k ≡ 11 = Cond.same h in (sym q, ap (λ k. eqb k 0) q)
+    by false true t k h = let q : k ≡ 3 = Cond.same h in (sym q, ap (λ k. eqb k 0) q)
+    by false false true k h = let q : k ≡ 7 = Cond.same h in (sym q, ap (λ k. eqb k 0) q)
+    by false false false k h = absurd h
+-- on clock n there is an interrupt to take
+abbrev pub Waiting : (ℕ → ℕ → ℕ) → ℕ → Type 0
+Waiting E n = eqb (chosen (look (E n)) (pending (E n))) 0 ≡ false
+empties : (E : ℕ → ℕ → ℕ) (m : ℕ → ℕ) → Runs E m → (n : ℕ) → Waiting E (suc n) → cond (ev (E (suc n))) (cond (fire (E (suc n))) false true) false ≡ false → ev (E (suc (suc n))) ≡ false
+unfolding ghost
+empties E m r n w h = by (on (E (suc n)) Net.n_execute_arbitration_isValid) refl
+  where
+    F : ℕ → ℕ
+    F = E (suc n)
+    ready : (m e s t : Bool) → eqb (in-front m e s t) 0 ≡ false → (m ≡ true) × (cond e true (cond s true t) ≡ true)
+    ready true true s t h = (refl, refl)
+    ready true false true t h = (refl, refl)
+    ready true false false true h = (refl, refl)
+    ready true false false false h = absurd (sym h)
+    ready false e s t h = absurd (sym h)
+    by : (b : Bool) → on F Net.n_execute_arbitration_isValid ≡ b → ev (E (suc (suc n))) ≡ false
+    by false e = digit (next-regs E m r (suc n)).l_execute_arbitration_isValid e
+    by true e = let q = ready (on F Net.v_CsrPlugin_mstatus_MIE) (cond (on F Net.v_CsrPlugin_mie_MEIE) (on F Net.v_CsrPlugin_mip_MEIP) false) (cond (on F Net.v_CsrPlugin_mie_MSIE) (on F Net.v_CsrPlugin_mip_MSIP) false)
+                      (cond (on F Net.v_CsrPlugin_mie_MTIE) (on F Net.v_CsrPlugin_mip_MTIP) false) (ap (λ k. eqb k 0) (sym (chosen-is F)) ∙ w) in
+        let p = Say.int-waits (looking m 0 F) (sounds E m r n).clock.now q.0 q.1 e in absurd (sym h ∙ Cond.both p.0 (Cond.isnt p.1))
+-- while there is one to take, at most one instruction still retires: after one has (clock n), none does (clock k) until the interrupt, or an exception, is taken
+pub one-more-at-most : (E : ℕ → ℕ → ℕ) (m : ℕ → ℕ) → Runs E m → (n k : ℕ) → n < k → ((i : ℕ) → n ≤ i → i < k → Waiting E (suc i)) → fire (E (suc n)) ≡ true → fire (E (suc k)) ≡ false
+unfolding ghost
+one-more-at-most E m r n k l w f = by (fire (E (suc k))) refl
+  where
+    empty : (k : ℕ) → n < k → ((i : ℕ) → n ≤ i → i < k → Waiting E (suc i)) → ev (E (suc k)) ≡ false
+    empty zero l w = absurd (grind only (l))
+    empty (suc k) l w = first (eqb n k) refl (λ e. empty k (less e l) (λ i a b. w i a (omega)))
+      where
+        off : (a : Bool) {b : Bool} → b ≡ true → cond a (cond b false true) false ≡ false
+        off true h = ap (λ b. cond b false true) h
+        off false h = refl
+        less : eqb n k ≡ false → n < suc k → n < k
+        less e l = grind
+        first : (c : Bool) → eqb n k ≡ c → (eqb n k ≡ false → ev (E (suc k)) ≡ false) → ev (E (suc (suc k))) ≡ false
+        first true e before = empties E m r k (w k (omega) (omega)) (off (ev (E (suc k))) (ap (λ n. fire (E (suc n))) (sym (Cond.same e)) ∙ f))
+        first false e before = empties E m r k (w k (omega) (omega)) (ap (λ a. cond a (cond (fire (E (suc k))) false true) false) (before e))
+    by : (b : Bool) → fire (E (suc k)) ≡ b → fire (E (suc k)) ≡ false
+    by false e = e
+    by true e = absurd (sym (empty k l w) ∙ Say.fire-valid (looking m 0 (E (suc k))) (sounds E m r k).clock.now e)

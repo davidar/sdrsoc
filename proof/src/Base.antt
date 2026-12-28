@@ -1,0 +1,21 @@
+-- SPDX-License-Identifier: MIT
+-- Bit fields of numbers. A w-bit register or word is a number below 2 ^ w.
+from Prim.Native.Nat use ℕ, ◌%◌, ◌/◌, ◌^◌
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, ◌||◌
+from std.List use List, [], ◌∷◌
+
+-- digits lo .. lo + w - 1 of x
+abbrev pub field : ℕ → ℕ → ℕ → ℕ
+field x lo w = x / 2 ^ lo % 2 ^ w
+
+abbrev pub bit : ℕ → ℕ → Bool
+bit x i = eqb (x / 2 ^ i % 2) 1
+
+abbrev pub b2n : Bool → ℕ
+b2n b = cond b 1 0
+
+-- is a one of the listed numbers
+unfoldable pub elem : ℕ → List ℕ → Bool
+elem a [] = false
+elem a (b ∷ bs) = eqb a b || elem a bs

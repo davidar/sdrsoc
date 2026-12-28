@@ -1,0 +1,78 @@
+name: proof
+
+on:
+  push:
+    branches: [main]
+    paths: [proof/**, cores/**, Makefile, .github/workflows/proof.yml, .github/actions/**]
+  pull_request:
+    paths: [proof/**, cores/**, Makefile, .github/workflows/proof.yml, .github/actions/**]
+  schedule:
+    - cron: "17 3 * * 1"         # every Monday
+    - cron: "17 5 1 * *"         # the first of the month, with the negative controls
+  workflow_dispatch:
+    inputs:
+      controls:
+        description: the negative controls too
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ github.event_name }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  JOBS: 2                        # certificates checked at a time, up to 3 GB each: the runner has 4 threads and 16 GB
+
+jobs:
+  # min_strict generated, and proved to implement the instruction set. No proved.txt, no green
+  proof:
+    runs-on: ubuntu-latest
+    # On 4 threads of a PC, within 15 GB: the proof 6 minutes, the core 2, and AnTT 18 if it is not cached. Room for a runner several times slower
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/core
+      - run: python3 cores/cores.py build min_strict
+      - uses: ./.github/actions/proof-tools
+      - run: make proof
+      - run: test -s proof/build/proof/proved.txt && cat proof/build/proof/proved.txt >> "$GITHUB_STEP_SUMMARY"
+      - if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: proof
+          path: |
+            proof/build/proof/proved.txt
+            proof/build/proof/times.txt
+            proof/build/proof/kernel.txt
+            proof/build/proof/goals.txt
+      # the finished run is what the controls start from; an archive keeps modes and times
+      - if: github.event.schedule == '17 5 1 * *' || inputs.controls
+        run: tar cf good.tar -C proof/build proof
+      - if: github.event.schedule == '17 5 1 * *' || inputs.controls
+        uses: actions/upload-artifact@v7
+        with:
+          name: good
+          path: good.tar
+          retention-days: 3
+
+  # 84 things broken on purpose, 14 in each job
+  controls:
+    needs: proof
+    if: github.event.schedule == '17 5 1 * *' || inputs.controls
+    runs-on: ubuntu-latest
+    timeout-minutes: 120         # about 40 s a control on a PC, so 10 minutes; more for a slow runner
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/proof-tools
+      - uses: actions/download-artifact@v7
+        with:
+          name: good
+      - run: mkdir -p proof/build && tar xf good.tar -C proof/build && rm good.tar
+      - run: make proof-controls SHARD=${{ matrix.shard }}/6

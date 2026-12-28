@@ -1,0 +1,68 @@
+name: What prove.sh needs
+description: Yosys, CaDiCaL and AnTT, each at a fixed version; sets YOSYS, CADICAL and RATTLE
+inputs:
+  cadical: {description: commit of github.com/arminbiere/cadical (release 2.1.3), default: f13d74439a5b5c963ac5b02d05ce93a8098018b8}
+  oss-cad-suite: {description: release date of OSS CAD Suite (Yosys 0.72), default: "2026-12-21"}
+  oss-cad-suite-sha256: {description: of the release's archive for linux-x64, default: 1b4061d7cb9ee4ead1d36df36a153a7f4dbbd34a7ae9bc460a7009bb51c0bdb2}
+runs:
+  using: composite
+  steps:
+    # AnTT with the library sat: the commit of github.com/davidar/rattle that proof/rattle.commit names
+    - id: pin
+      shell: bash
+      run: echo "rattle=$(cat proof/rattle.commit)" >> "$GITHUB_OUTPUT"
+
+    - name: Yosys
+      shell: bash
+      env:
+        DATE: ${{ inputs.oss-cad-suite }}
+        SHA256: ${{ inputs.oss-cad-suite-sha256 }}
+      run: |
+        mkdir -p ~/tools
+        # not on PATH: the suite has a python3 of its own
+        curl -fsSL --retry 5 -o "$RUNNER_TEMP/oss.tgz" "https://github.com/YosysHQ/oss-cad-suite-build/releases/download/$DATE/oss-cad-suite-linux-x64-${DATE//-/}.tgz"
+        echo "$SHA256  $RUNNER_TEMP/oss.tgz" | sha256sum -c -
+        tar xzf "$RUNNER_TEMP/oss.tgz" -C ~/tools; rm "$RUNNER_TEMP/oss.tgz"
+        echo "YOSYS=$HOME/tools/oss-cad-suite/bin/yosys" >> "$GITHUB_ENV"
+
+    - uses: actions/cache@v6
+      id: cadical
+      with:
+        path: ~/tools/cadical
+        key: cadical-${{ runner.os }}-${{ inputs.cadical }}
+    - name: CaDiCaL
+      if: steps.cadical.outputs.cache-hit != 'true'
+      shell: bash
+      env:
+        COMMIT: ${{ inputs.cadical }}
+      run: |
+        git init -q "$RUNNER_TEMP/cadical"; cd "$RUNNER_TEMP/cadical"
+        git fetch -q --depth 1 https://github.com/arminbiere/cadical "$COMMIT"; git checkout -q FETCH_HEAD
+        ./configure; make -s -j4             # (its -q makes a cadical that has no option -q)
+        mkdir -p ~/tools/cadical; cp build/cadical ~/tools/cadical/
+
+    # only what prove.sh reads is kept (70 MB): the two programs and the libraries, in the places they have in a checkout
+    - uses: actions/cache@v6
+      id: antt
+      with:
+        path: ~/tools/rattle
+        key: antt-${{ runner.os }}-${{ steps.pin.outputs.rattle }}
+    - name: AnTT
+      if: steps.antt.outputs.cache-hit != 'true'
+      shell: bash
+      env:
+        COMMIT: ${{ steps.pin.outputs.rattle }}
+      run: |
+        git init -q "$RUNNER_TEMP/rattle"; cd "$RUNNER_TEMP/rattle"
+        git fetch -q --depth 1 https://github.com/davidar/rattle "$COMMIT"; git checkout -q FETCH_HEAD
+        cd antt; rustup show active-toolchain || rustup toolchain install      # the one rust-toolchain.toml names
+        cargo build --release --locked -p antt -p antt-core
+        to=~/tools/rattle/antt; mkdir -p $to/target/release
+        cp target/release/antt target/release/antt-core $to/target/release/; cp -rL lib $to/lib
+        cd; rm -rf "$RUNNER_TEMP/rattle"
+
+    - shell: bash
+      run: |
+        echo "CADICAL=$HOME/tools/cadical/cadical" >> "$GITHUB_ENV"
+        echo "RATTLE=$HOME/tools/rattle" >> "$GITHUB_ENV"
+        "$HOME/tools/oss-cad-suite/bin/yosys" -V; ~/tools/cadical/cadical --version; df -h ~ | tail -1; free -g | head -2

@@ -1,0 +1,460 @@
+-- SPDX-License-Identifier: MIT
+-- Multiply and divide, from the operands to the result: what the iterative unit takes in, what its registers hold after c places, and that the end is the
+-- model's `muldiv`. No reference to the core. One place is in `Multiply` and `Divide`.
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌, ◌<◌, ◌≤◌
+from native.Bool use eqb, ltb
+from std.Bool use Bool, cond, false, not, true, ◌&&◌
+from std.Path use ap, refl, sym, ◌≡◌, ◌∙◌
+from core.Base use b2n, bit
+from core.Rv32 use W, mag, muldiv, neg
+from core.Cond use absurd, which
+from core.Divide use Dividing, two-pos
+from core.Multiply use Multiplying, bias, shifted, up
+use core.Divide
+use core.Multiply
+use native.Nat
+
+-- k: funct3. Which operand is signed, and is it below 0
+abbrev pub signed1 : ℕ → Bool
+signed1 k = cond (eqb k 1) true (cond (eqb k 2) true (cond (eqb k 4) true (eqb k 6)))
+abbrev pub signed2 : ℕ → Bool
+signed2 k = cond (eqb k 1) true (cond (eqb k 4) true (eqb k 6))
+abbrev pub minus1 : ℕ → ℕ → Bool
+minus1 k a = cond (signed1 k) (bit a 31) false
+abbrev pub minus2 : ℕ → ℕ → Bool
+minus2 k b = cond (signed2 k) (bit b 31) false
+-- is the quotient, or the remainder, turned to its negative at the end
+abbrev pub turn : ℕ → ℕ → ℕ → Bool
+turn k a b = cond (bit k 1) (minus1 k a) (cond (cond (eqb b 0) (signed2 k) false) false (cond (minus1 k a) (cond (minus2 k b) false true) (minus2 k b)))
+-- what the unit takes in
+abbrev pub off : Bool → ℕ → ℕ
+off s a = cond s ((0 + 2 ^ 32 - a) % 2 ^ 32) a
+abbrev pub wide : Bool → ℕ → ℕ
+wide s a = cond s 1 0 * 2 ^ 32 + a % 2 ^ 32
+abbrev pub factor : Bool → Bool → ℕ → ℕ
+factor s t a = cond t ((0 + 2 ^ 33 - wide s a) % 2 ^ 33) (wide s a)
+
+-- ---- multiplication
+
+pub record Muls (k a b A B c S : ℕ) : Type 0 where
+  pub one : A ≡ factor (minus1 k a) (minus2 k b) a
+  pub other : B ≡ off (minus2 k b) b / 2 ^ c
+  pub places : c ≤ 32
+  pub so-far : Multiplying A (off (minus2 k b) b % 2 ^ c) (2 ^ (32 - c)) S
+
+pub mul-first : (k a b : ℕ) → Muls k a b (factor (minus1 k a) (minus2 k b) a) (off (minus2 k b) b) 0 0
+mul-first k a b = let n : ℕ = off (minus2 k b) b in let A : ℕ = factor (minus1 k a) (minus2 k b) a in record
+    { one = refl; other = sym (native.Nat.div-one n); places = omega
+    ; so-far = unfold Multiplying in ap (λ m. bias 0 + m * 2 ^ 32 * 2 ^ 32) (none n) ∙ sym (ap (λ m. up A * m * 2 ^ 32 + 2 ^ 64) (none n) ∙ zero-of (up A)) }
+  where
+    none : (n : ℕ) → n % 2 ^ 0 ≡ 0
+    none n = omega
+    zero-of : (u : ℕ) → u * 0 * 2 ^ 32 + 2 ^ 64 ≡ bias 0 + 0 * 2 ^ 32 * 2 ^ 32
+    zero-of u = grind
+
+below-b : (s : Bool) (b : ℕ) → b < 2 ^ 32 → off s b < 2 ^ 32
+below-b true b l = omega
+below-b false b l = l
+sign-of : (s : ℕ → Bool) (k a : ℕ) → cond (s k) (bit a 31) false ≡ true → 0 < a
+sign-of s k a h = by (s k) h
+  where
+    top : (a : ℕ) → bit a 31 ≡ true → 0 < a
+    top a h = grind
+    by : (b : Bool) → cond b (bit a 31) false ≡ true → 0 < a
+    by true h = top a h
+    by false h = absurd h
+factor-fits : (s t : Bool) (a : ℕ) → a < 2 ^ 32 → (s ≡ true → 0 < a) → (factor s t a < 2 ^ 33) × (0 < up (factor s t a))
+factor-fits true true a l p = let q = p refl in (omega, omega)
+factor-fits true false a l p = let q = p refl in (omega, omega)
+factor-fits false true a l p = (omega, omega)
+factor-fits false false a l p = (omega, omega)
+
+pub mul-next : (k a b A B c S : ℕ) → a < 2 ^ 32 → S < 2 ^ 65 → c < 32 → Muls k a b A B c S → Muls k a b A (B / 2) (suc c) (shifted A B S)
+mul-next k a b A B c S la ls lc h =
+    let n : ℕ = off (minus2 k b) b in let J : ℕ = 2 ^ c in let K : ℕ = 2 ^ (31 - c) in
+    let f = factor-fits (minus1 k a) (minus2 k b) a la (sign-of signed1 k a) in record
+    { one = h.one
+    ; other = ap (λ B. B / 2) h.other ∙ native.Nat.div-div-eq-div-mul n J 2 ∙ ap (λ v. n / v) (core.Divide.two c)
+    ; places = more lc
+    ; so-far = std.Path.subst (λ m. Multiplying A m (2 ^ (32 - suc c)) (shifted A B S)) (digits n c B h.other)
+        (std.Path.subst (λ K. Multiplying A (n % J + B % 2 * J) K (shifted A B S)) (ap (λ j. 2 ^ j) (less c lc))
+          (core.Multiply.place A B (n % J) J K S (std.Path.subst (λ A. A < 2 ^ 33) (sym h.one) f.0) ls (std.Path.subst (λ A. 0 < up A) (sym h.one) f.1) (core.Divide.powers c lc)
+            (std.Path.subst (λ K. Multiplying A (n % J) K S) (twice c lc) h.so-far))) }
+  where
+    more : c < 32 → suc c ≤ 32
+    more l = omega
+    less : (c : ℕ) → c < 32 → 31 - c ≡ 32 - suc c
+    less c l = omega
+    twice : (c : ℕ) → c < 32 → 2 ^ (32 - c) ≡ 2 * 2 ^ (31 - c)
+    twice c l = ap (λ j. 2 ^ j) (up1 c l) ∙ sym (core.Divide.two (31 - c)) ∙ comm (2 ^ (31 - c))
+      where
+        up1 : (c : ℕ) → c < 32 → 32 - c ≡ suc (31 - c)
+        up1 c l = omega
+        comm : (x : ℕ) → x * 2 ≡ 2 * x
+        comm x = grind
+    digits : (n c B : ℕ) → B ≡ n / 2 ^ c → n % 2 ^ c + B % 2 * 2 ^ c ≡ n % 2 ^ suc c
+    digits n c B e = ap (λ B. n % 2 ^ c + B % 2 * 2 ^ c) e ∙ swap (n % 2 ^ c) (n / 2 ^ c % 2 * 2 ^ c) ∙ sym (core.Divide.split-low n c)
+      where
+        swap : (x y : ℕ) → x + y ≡ y + x
+        swap x y = omega
+
+-- the end. p = a b; the signed product, modulo 2^64, is that of the operands made 64 digits long
+abbrev long : Bool → ℕ → ℕ
+long s a = cond s (a + (2 ^ 64 - W)) a
+right : (u a b : ℕ) → (u + a) * b ≡ u * b + a * b
+right u a b = grind
+left : (u v b : ℕ) → u * (v + b) ≡ u * v + u * b
+left u v b = grind
+Ends : Bool → Bool → ℕ → ℕ → ℕ → Type 0
+Ends s t a b S = bias S + off t b * 2 ^ 32 ≡ up (factor s t a) * off t b + 2 ^ 64
+product : (s t : Bool) (a b S : ℕ) → a < 2 ^ 32 → b < 2 ^ 32 → S < 2 ^ 65 → (s ≡ true → 0 < a) → (t ≡ true → 0 < b) → Ends s t a b S → S % 2 ^ 64 ≡ long s a * long t b % 2 ^ 64
+unfolding Ends
+product false false a b S la lb ls p q h = plus (a * b) (up (0 * 2 ^ 32 + a % 2 ^ 32) * b) (ring (up (0 * 2 ^ 32 + a % 2 ^ 32)) (big a la)) h
+  where
+    big : (a : ℕ) → a < 2 ^ 32 → up (0 * 2 ^ 32 + a % 2 ^ 32) ≡ a + 2 ^ 32
+    big a l = omega
+    ring : (u : ℕ) → u ≡ a + 2 ^ 32 → u * b ≡ a * b + 2 ^ 32 * b
+    ring u e = grind
+    plus : (p r : ℕ) → r ≡ p + 2 ^ 32 * b → bias S + b * 2 ^ 32 ≡ r + 2 ^ 64 → S % 2 ^ 64 ≡ p % 2 ^ 64
+    plus p r e h = omega
+product true false a b S la lb ls p q h = plus (a * b) (up (1 * 2 ^ 32 + a % 2 ^ 32) * b) ((a + (2 ^ 64 - W)) * b) (ap (λ u. u * b) (big a la)) (ring a b) h
+  where
+    big : (a : ℕ) → a < 2 ^ 32 → up (1 * 2 ^ 32 + a % 2 ^ 32) ≡ a
+    big a l = omega
+    ring : (a b : ℕ) → (a + (2 ^ 64 - W)) * b ≡ a * b + (2 ^ 64 - 2 ^ 32) * b
+    ring a b = grind
+    plus : (p r z : ℕ) → r ≡ p → z ≡ p + (2 ^ 64 - 2 ^ 32) * b → bias S + b * 2 ^ 32 ≡ r + 2 ^ 64 → S % 2 ^ 64 ≡ z % 2 ^ 64
+    plus p r z e g h = omega
+product false true a b S la lb ls p q h =
+    let u : ℕ = up (factor false true a) in let v : ℕ = off true b in
+    plus (a * b) (u * v) (u * b) (a * (b + (2 ^ 64 - W))) (off-is b lb (q refl)) (ring1 u (big a la)) (ring2 u v (off-is b lb (q refl))) (ring3 a b) (big a la) h
+  where
+    big : (a : ℕ) → a < 2 ^ 32 → up (factor false true a) + a ≡ 2 ^ 32
+    big a l = omega
+    off-is : (b : ℕ) → b < 2 ^ 32 → 0 < b → off true b + b ≡ 2 ^ 32
+    off-is b l p = omega
+    ring1 : (u : ℕ) → u + a ≡ 2 ^ 32 → u * b + a * b ≡ 2 ^ 32 * b
+    ring1 u e = sym (right u a b) ∙ ap (λ z. z * b) e
+    ring2 : (u v : ℕ) → v + b ≡ 2 ^ 32 → u * v + u * b ≡ u * 2 ^ 32
+    ring2 u v e = sym (left u v b) ∙ ap (λ z. u * z) e
+    ring3 : (a b : ℕ) → a * (b + (2 ^ 64 - W)) ≡ a * b + (2 ^ 64 - 2 ^ 32) * a
+    ring3 a b = grind
+    plus : (p r w z : ℕ) → off true b + b ≡ 2 ^ 32 → w + p ≡ 2 ^ 32 * b → r + w ≡ up (factor false true a) * 2 ^ 32 → z ≡ p + (2 ^ 64 - 2 ^ 32) * a → up (factor false true a) + a ≡ 2 ^ 32
+        → bias S + off true b * 2 ^ 32 ≡ r + 2 ^ 64 → S % 2 ^ 64 ≡ z % 2 ^ 64
+    plus p r w z e1 e2 e3 e4 e5 h = lin (off true b) (up (factor false true a)) p r w z e1 e2 e3 e4 e5 h
+      where
+        lin : (v u p r w z : ℕ) → v + b ≡ 2 ^ 32 → w + p ≡ 2 ^ 32 * b → r + w ≡ u * 2 ^ 32 → z ≡ p + (2 ^ 64 - 2 ^ 32) * a → u + a ≡ 2 ^ 32 → bias S + v * 2 ^ 32 ≡ r + 2 ^ 64 → S % 2 ^ 64 ≡ z % 2 ^ 64
+        lin v u p r w z e1 e2 e3 e4 e5 h = omega
+product true true a b S la lb ls p q h =
+    let u : ℕ = up (factor true true a) in let v : ℕ = off true b in
+    lin v u (a * b) (u * v) (u * b) ((a + (2 ^ 64 - W)) * (b + (2 ^ 64 - W))) (off-is b lb (q refl)) (ring1 u (big a la (p refl))) (ring2 u v (off-is b lb (q refl))) (ring3 a b) (big a la (p refl)) h
+  where
+    big : (a : ℕ) → a < 2 ^ 32 → 0 < a → up (factor true true a) + a ≡ 2 ^ 33
+    big a l p = omega
+    off-is : (b : ℕ) → b < 2 ^ 32 → 0 < b → off true b + b ≡ 2 ^ 32
+    off-is b l p = omega
+    ring1 : (u : ℕ) → u + a ≡ 2 ^ 33 → u * b + a * b ≡ 2 ^ 33 * b
+    ring1 u e = sym (right u a b) ∙ ap (λ z. z * b) e
+    ring2 : (u v : ℕ) → v + b ≡ 2 ^ 32 → u * v + u * b ≡ u * 2 ^ 32
+    ring2 u v e = sym (left u v b) ∙ ap (λ z. u * z) e
+    ring3 : (a b : ℕ) → (a + (2 ^ 64 - W)) * (b + (2 ^ 64 - W)) ≡ a * b + (2 ^ 64 - 2 ^ 32) * a + (2 ^ 64 - 2 ^ 32) * b + (2 ^ 64 - 2 ^ 32) * (2 ^ 64 - 2 ^ 32)
+    ring3 a b = grind
+    lin : (v u p r w z : ℕ) → v + b ≡ 2 ^ 32 → w + p ≡ 2 ^ 33 * b → r + w ≡ u * 2 ^ 32 → z ≡ p + (2 ^ 64 - 2 ^ 32) * a + (2 ^ 64 - 2 ^ 32) * b + (2 ^ 64 - 2 ^ 32) * (2 ^ 64 - 2 ^ 32) → u + a ≡ 2 ^ 33
+        → bias S + v * 2 ^ 32 ≡ r + 2 ^ 64 → S % 2 ^ 64 ≡ z % 2 ^ 64
+    lin v u p r w z e1 e2 e3 e4 e5 h = omega
+room : (a b : ℕ) → a < 2 ^ 32 → b < 2 ^ 32 → a * b < 2 ^ 64
+room a zero la lb = ap-lt (native.Nat.mul-zero a) (omega)
+  where
+    ap-lt : {x y : ℕ} → x ≡ y → y < 2 ^ 64 → x < 2 ^ 64
+    ap-lt e l = omega
+room a (suc b) la lb = over (a * suc b) (native.Nat.mul-lt-mul_of_pos_right la (omega)) lb
+  where
+    over : (x : ℕ) → x < 2 ^ 32 * suc b → suc b < 2 ^ 32 → x < 2 ^ 64
+    over x l m = omega
+ends : (k a b A B S : ℕ) → b < 2 ^ 32 → Muls k a b A B 32 S → Ends (minus1 k a) (minus2 k b) a b S
+unfolding Ends Multiplying
+ends k a b A B S lb h = std.Path.subst (λ A. bias S + off (minus2 k b) b * 2 ^ 32 ≡ up A * off (minus2 k b) b + 2 ^ 64) h.one (tidy (off (minus2 k b) b) (up A) (below-b (minus2 k b) b lb) h.so-far)
+  where
+    tidy : (n u : ℕ) → n < 2 ^ 32 → bias S + n % 2 ^ 32 * 2 ^ 32 * 2 ^ (32 - 32) ≡ u * (n % 2 ^ 32) * 2 ^ (32 - 32) + 2 ^ 64 → bias S + n * 2 ^ 32 ≡ u * n + 2 ^ 64
+    tidy n u l e = cut (n % 2 ^ 32) (small n l) e
+      where
+        small : (n : ℕ) → n < 2 ^ 32 → n % 2 ^ 32 ≡ n
+        small n l = omega
+        ones : (x y : ℕ) → bias S + x * 2 ^ (32 - 32) ≡ y * 2 ^ (32 - 32) + 2 ^ 64 → bias S + x ≡ y + 2 ^ 64
+        ones x y e = omega
+        cut : (m : ℕ) → m ≡ n → bias S + m * 2 ^ 32 * 2 ^ (32 - 32) ≡ u * m * 2 ^ (32 - 32) + 2 ^ 64 → bias S + n * 2 ^ 32 ≡ u * n + 2 ^ 64
+        cut m p e = std.Path.subst (λ m. bias S + m * 2 ^ 32 ≡ u * m + 2 ^ 64) p (ones (m * 2 ^ 32) (u * m) e)
+pub mul-last : (k a b A B S : ℕ) → k < 8 → bit k 2 ≡ false → a < 2 ^ 32 → b < 2 ^ 32 → S < 2 ^ 65 → Muls k a b A B 32 S
+    → cond (eqb (k / 2 ^ 0 % 2 ^ 2) 0) (S / 2 ^ 0 % 2 ^ 32) (S / 2 ^ 32 % 2 ^ 32) ≡ muldiv k a b
+unfolding muldiv
+mul-last k a b A B S lk k4 la lb ls h = which k lk (at 0 lowest) (at 1 (upper true true)) (at 2 (upper true false)) (at 3 plain) (over 4 refl) (over 5 refl) (over 6 refl) (over 7 refl)
+  where
+    p : S % 2 ^ 64 ≡ long (minus1 k a) a * long (minus2 k b) b % 2 ^ 64
+    p = product (minus1 k a) (minus2 k b) a b S la lb ls (sign-of signed1 k a) (sign-of signed2 k b) (ends k a b A B S lb h)
+    G : ℕ → Type 0
+    G k = S % 2 ^ 64 ≡ long (minus1 k a) a * long (minus2 k b) b % 2 ^ 64 → cond (eqb (k / 2 ^ 0 % 2 ^ 2) 0) (S / 2 ^ 0 % 2 ^ 32) (S / 2 ^ 32 % 2 ^ 32) ≡ muldiv k a b
+    at : (j : ℕ) → G j → k ≡ j → cond (eqb (k / 2 ^ 0 % 2 ^ 2) 0) (S / 2 ^ 0 % 2 ^ 32) (S / 2 ^ 32 % 2 ^ 32) ≡ muldiv k a b
+    at j g e = std.Path.subst G (sym e) g p
+    over : (j : ℕ) → bit j 2 ≡ true → k ≡ j → cond (eqb (k / 2 ^ 0 % 2 ^ 2) 0) (S / 2 ^ 0 % 2 ^ 32) (S / 2 ^ 32 % 2 ^ 32) ≡ muldiv k a b
+    over j t e = absurd (sym k4 ∙ ap (λ k. bit k 2) e ∙ t)
+    low : (S q : ℕ) → S % 2 ^ 64 ≡ q % 2 ^ 64 → S / 2 ^ 0 % 2 ^ 32 ≡ q % W
+    low S q e = omega
+    high : (S q : ℕ) → S % 2 ^ 64 ≡ q % 2 ^ 64 → S / 2 ^ 32 % 2 ^ 32 ≡ q % 2 ^ 64 / W
+    high S q e = omega
+    fits : (p : ℕ) → p < 2 ^ 64 → p % 2 ^ 64 / W ≡ p / W
+    fits p l = omega
+    lowest : G 0
+    lowest p = low S (a * b) p
+    upper : (s t : Bool) → S % 2 ^ 64 ≡ long (s && bit a 31) a * long (t && bit b 31) b % 2 ^ 64 → S / 2 ^ 32 % 2 ^ 32 ≡ long (s && bit a 31) a * long (t && bit b 31) b % 2 ^ 64 / W
+    upper s t p = high S (long (s && bit a 31) a * long (t && bit b 31) b) p
+    plain : G 3
+    plain p = high S (a * b) p ∙ fits (a * b) (room a b la lb)
+
+-- ---- division
+
+-- by 0: the digits of the dividend go through, and every digit of the quotient is 1
+pub record Zeroing (n k x r : ℕ) : Type 0 where
+  pub top : r ≡ n / 2 ^ k
+  pub low : x ≡ n % 2 ^ k * 2 ^ (32 - k) + (2 ^ (32 - k) - 1)
+pub record Early (k a b A B c R : ℕ) (t : Bool) : Type 0 where
+  pub den : B ≡ off (minus2 k b) b
+  pub sgn : t ≡ turn k a b
+  pub places : c ≤ 32
+  pub some : eqb (off (minus2 k b) b) 0 ≡ false → Dividing (off (minus1 k a) a) (off (minus2 k b) b) (32 - c) A R
+  pub none : eqb (off (minus2 k b) b) 0 ≡ true → Zeroing (off (minus1 k a) a) (32 - c) A R
+pub record Divs (k a b A B c R : ℕ) (t : Bool) (Q : ℕ) : Type 0 where
+  pub early : ltb c 33 ≡ true → Early k a b A B c R t
+  pub late : c ≡ 33 → Q ≡ muldiv k a b
+
+pub div-first : (k a b Q : ℕ) → a < 2 ^ 32 → b < 2 ^ 32 → Divs k a b (off (minus1 k a) a) (off (minus2 k b) b) 0 0 (turn k a b) Q
+div-first k a b Q la lb = let n : ℕ = off (minus1 k a) a in let ln : n < 2 ^ 32 = below-b (minus1 k a) a la in record
+    { early = λ _. record { den = refl; sgn = refl; places = omega; some = λ z. core.Divide.first n (off (minus2 k b) b) ln (pos (off (minus2 k b) b) z)
+        ; none = λ _. record { top = none n ln; low = all n ln } }
+    ; late = λ e. absurd (ap (λ v. eqb v 33) e) }
+  where
+    pos : (d : ℕ) → eqb d 0 ≡ false → 0 < d
+    pos d z = grind
+    none : (n : ℕ) → n < 2 ^ 32 → 0 ≡ n / 2 ^ (32 - 0)
+    none n l = omega
+    all : (n : ℕ) → n < 2 ^ 32 → n ≡ n % 2 ^ (32 - 0) * 2 ^ (32 - (32 - 0)) + (2 ^ (32 - (32 - 0)) - 1)
+    all n l = omega
+
+-- one place, as the circuit has it. x, r: the lower 32 digits of the registers; t31: the top digit of x, as the circuit reads it off the register
+abbrev pub rest : ℕ → ℕ → ℕ
+rest acc ra = acc / 2 ^ 0 % 2 ^ 32 * 2 ^ 1 + ra / 2 ^ 31 % 2 ^ 1 % 2 ^ 1
+abbrev pub den33 : ℕ → ℕ
+den33 B = 0 * 2 ^ 32 + B % 2 ^ 32
+fewer : (c : ℕ) → c < 32 → 32 - c ≡ suc (32 - suc c)
+fewer c l = omega
+place-r : (r q d R : ℕ) → r < d → d < 2 ^ 32 → q < 2 → R ≡ r → let s : ℕ = R * 2 + q % 2 in cond (ltb s (0 * 2 ^ 32 + d % 2 ^ 32)) s ((s + 2 ^ 33 - (0 * 2 ^ 32 + d % 2 ^ 32)) % 2 ^ 33) / 2 ^ 0 % 2 ^ 32 ≡ cond (ltb (2 * r + q) d) (2 * r + q) (2 * r + q - d)
+place-r r q d R l ld lq e = ap (λ R. let s : ℕ = R * 2 + q % 2 in cond (ltb s (0 * 2 ^ 32 + d % 2 ^ 32)) s ((s + 2 ^ 33 - (0 * 2 ^ 32 + d % 2 ^ 32)) % 2 ^ 33) / 2 ^ 0 % 2 ^ 32) e
+    ∙ ap (λ d'. cond (ltb (r * 2 + q % 2) d') (r * 2 + q % 2) ((r * 2 + q % 2 + 2 ^ 33 - d') % 2 ^ 33) / 2 ^ 0 % 2 ^ 32) (low d ld)
+    ∙ ap (λ s. cond (ltb s d) s ((s + 2 ^ 33 - d) % 2 ^ 33) / 2 ^ 0 % 2 ^ 32) (sum r q lq) ∙ by (ltb (2 * r + q) d) refl
+  where
+    low : (d : ℕ) → d < 2 ^ 32 → 0 * 2 ^ 32 + d % 2 ^ 32 ≡ d
+    low d l = omega
+    sum : (r q : ℕ) → q < 2 → r * 2 + q % 2 ≡ 2 * r + q
+    sum r q l = omega
+    is-lt : (s d : ℕ) → ltb s d ≡ true → s < d
+    is-lt s d h = grind
+    not-lt : (s d : ℕ) → ltb s d ≡ false → d ≤ s
+    not-lt s d h = grind
+    stay : (s d : ℕ) → s < d → d < 2 ^ 32 → s / 2 ^ 0 % 2 ^ 32 ≡ s
+    stay s d l m = omega
+    less : (r d q : ℕ) → r < d → d < 2 ^ 32 → q < 2 → d ≤ 2 * r + q → (2 * r + q + 2 ^ 33 - d) % 2 ^ 33 / 2 ^ 0 % 2 ^ 32 ≡ 2 * r + q - d
+    less r d q a b c e = omega
+    by : (b : Bool) → ltb (2 * r + q) d ≡ b → cond b (2 * r + q) ((2 * r + q + 2 ^ 33 - d) % 2 ^ 33) / 2 ^ 0 % 2 ^ 32 ≡ cond b (2 * r + q) (2 * r + q - d)
+    by true h = stay (2 * r + q) d (is-lt (2 * r + q) d h) ld
+    by false h = less r d q l ld lq (not-lt (2 * r + q) d h)
+place-x : (ra r q d : ℕ) → d < 2 ^ 32 → q ≡ ra / 2 ^ 31 % 2 → ra / 2 ^ 0 % 2 ^ 31 * 2 ^ 1 + cond (ltb (r * 2 + ra / 2 ^ 31 % 2 % 2) (0 * 2 ^ 32 + d % 2 ^ 32)) 0 1 % 2 ^ 1
+    ≡ ra / 2 ^ 0 % 2 ^ 32 % 2 ^ 31 * 2 + cond (ltb (2 * r + q) d) 0 1
+place-x ra r q d l e = ap (λ b. ra / 2 ^ 0 % 2 ^ 31 * 2 ^ 1 + cond b 0 1 % 2 ^ 1) same ∙ tidy (ltb (2 * r + q) d)
+  where
+    eq : (q v : ℕ) → q ≡ v % 2 → r * 2 + v % 2 % 2 ≡ 2 * r + q
+    eq q v e = omega
+    low : (d : ℕ) → d < 2 ^ 32 → 0 * 2 ^ 32 + d % 2 ^ 32 ≡ d
+    low d l = omega
+    same : ltb (r * 2 + ra / 2 ^ 31 % 2 % 2) (0 * 2 ^ 32 + d % 2 ^ 32) ≡ ltb (2 * r + q) d
+    same = ap (λ s. ltb s (0 * 2 ^ 32 + d % 2 ^ 32)) (eq q (ra / 2 ^ 31) e) ∙ ap (ltb (2 * r + q)) (low d l)
+    tidy : (b : Bool) → ra / 2 ^ 0 % 2 ^ 31 * 2 ^ 1 + cond b 0 1 % 2 ^ 1 ≡ ra / 2 ^ 0 % 2 ^ 32 % 2 ^ 31 * 2 + cond b 0 1
+    tidy true = omega
+    tidy false = omega
+
+pub div-next : (k a b ra B c acc : ℕ) (t : Bool) (Q : ℕ) → a < 2 ^ 32 → b < 2 ^ 32 → c < 32 → eqb B 0 ≡ false → Divs k a b (ra / 2 ^ 0 % 2 ^ 32) B c (acc / 2 ^ 0 % 2 ^ 32) t Q
+    → Divs k a b (ra / 2 ^ 0 % 2 ^ 31 * 2 ^ 1 + cond (ltb (rest acc ra) (den33 B)) 0 1 % 2 ^ 1) B (suc c)
+        (cond (ltb (rest acc ra) (den33 B)) (rest acc ra) ((rest acc ra + 2 ^ 33 - den33 B) % 2 ^ 33) / 2 ^ 0 % 2 ^ 32) t Q
+div-next k a b ra B c acc t Q la lb lc nz h =
+    let e = h.early (soon c lc) in let n : ℕ = off (minus1 k a) a in let d : ℕ = off (minus2 k b) b in let x : ℕ = ra / 2 ^ 0 % 2 ^ 32 in let r : ℕ = acc / 2 ^ 0 % 2 ^ 32 in
+    let z : eqb d 0 ≡ false = ap (λ v. eqb v 0) (sym e.den) ∙ nz in
+    let D : Dividing n d (suc (32 - suc c)) x r = std.Path.subst (λ j. Dividing n d j x r) (fewer c lc) (e.some z) in
+    let D' = core.Divide.next n d (32 - suc c) x r (below-b (minus1 k a) a la) (pos d z) (lower c) D in
+    let ld : d < 2 ^ 32 = below-b (minus2 k b) b lb in let lr : r < d = std.Path.subst (λ r. r < d) (sym D.top) (native.Nat.mod-lt (n / 2 ^ suc (32 - suc c)) (pos d z)) in
+    record
+    { early = λ _. record
+        { den = e.den; sgn = e.sgn; places = more c lc
+        ; some = λ _. std.Path.subst (λ B. Dividing n d (32 - suc c) (ra / 2 ^ 0 % 2 ^ 31 * 2 ^ 1 + cond (ltb (rest acc ra) (den33 B)) 0 1 % 2 ^ 1) (cond (ltb (rest acc ra) (den33 B)) (rest acc ra) ((rest acc ra + 2 ^ 33 - den33 B) % 2 ^ 33) / 2 ^ 0 % 2 ^ 32)) (sym e.den)
+            (std.Path.subst (λ y. Dividing n d (32 - suc c) y (cond (ltb (rest acc ra) (den33 d)) (rest acc ra) ((rest acc ra + 2 ^ 33 - den33 d) % 2 ^ 33) / 2 ^ 0 % 2 ^ 32)) (sym (place-x ra r (x / 2 ^ 31 % 2) d ld (top ra)))
+              (std.Path.subst (Dividing n d (32 - suc c) (x % 2 ^ 31 * 2 + cond (ltb (2 * r + x / 2 ^ 31 % 2) d) 0 1)) (sym (ap (λ q. cond (ltb (r * 2 + q % 2) (den33 d)) (r * 2 + q % 2) ((r * 2 + q % 2 + 2 ^ 33 - den33 d) % 2 ^ 33) / 2 ^ 0 % 2 ^ 32) (sym (top ra)) ∙ place-r r (x / 2 ^ 31 % 2) d r lr ld (native.Nat.mod-lt (x / 2 ^ 31) (omega)) refl)) D'))
+        ; none = λ y. absurd (sym z ∙ y) }
+    ; late = λ q. absurd (not-yet c lc q) }
+  where
+    soon : (c : ℕ) → c < 32 → ltb c 33 ≡ true
+    soon c l = grind
+    pos : (d : ℕ) → eqb d 0 ≡ false → 0 < d
+    pos d z = grind
+    lower : (c : ℕ) → 32 - suc c < 32
+    lower c = omega
+    more : (c : ℕ) → c < 32 → suc c ≤ 32
+    more c l = omega
+    top : (ra : ℕ) → ra / 2 ^ 0 % 2 ^ 32 / 2 ^ 31 % 2 ≡ ra / 2 ^ 31 % 2
+    top ra = omega
+    not-yet : (c : ℕ) → c < 32 → suc c ≡ 33 → false ≡ true
+    not-yet c l e = grind
+-- the same for a divisor 0: no subtraction, and the quotient's digit is 1
+zero-next : (n k ra acc : ℕ) → n < 2 ^ 32 → k < 32 → Zeroing n (suc k) (ra / 2 ^ 0 % 2 ^ 32) (acc / 2 ^ 0 % 2 ^ 32)
+    → Zeroing n k (ra / 2 ^ 0 % 2 ^ 31 * 2 ^ 1 + 1 % 2 ^ 1) (rest acc ra / 2 ^ 0 % 2 ^ 32)
+zero-next n k ra acc ln lk h =
+    let P : ℕ = 2 ^ k in let R : ℕ = 2 ^ (31 - k) in let b : ℕ = n / P % 2 in let a : ℕ = n % P in let x : ℕ = ra / 2 ^ 0 % 2 ^ 32 in
+    let c = core.Divide.parts P R a b (R - 1) x (core.Divide.powers k lk) (native.Nat.mod-lt n (two-pos k)) (under R (two-pos (31 - k))) (native.Nat.mod-lt (n / P) (omega))
+        (h.low ∙ ap (λ v. v * 2 ^ (32 - suc k) + (2 ^ (32 - suc k) - 1)) (core.Divide.split-low n k) ∙ ap (λ j. (b * P + a) * 2 ^ j + (2 ^ j - 1)) (places k lk)) in record
+    { top = digits (n / P) (n / 2 ^ suc k) acc ra b (h.top) (top ra ∙ c.0) (core.Divide.digit n k) (small n P ln (two-pos k)) (native.Nat.mod-lt (n / P) (omega))
+    ; low = same ra ∙ ap (λ v. v * 2 + 1) c.1 ∙ join a R (2 ^ (32 - k)) (two-pos (31 - k)) (last k lk) }
+  where
+    under : (R : ℕ) → 0 < R → R - 1 < R
+    under R l = omega
+    places : (k : ℕ) → k < 32 → 32 - suc k ≡ 31 - k
+    places k l = omega
+    top : (ra : ℕ) → ra / 2 ^ 31 % 2 ≡ ra / 2 ^ 0 % 2 ^ 32 / 2 ^ 31 % 2
+    top ra = omega
+    same : (ra : ℕ) → ra / 2 ^ 0 % 2 ^ 31 * 2 ^ 1 + 1 % 2 ^ 1 ≡ ra / 2 ^ 0 % 2 ^ 32 % 2 ^ 31 * 2 + 1
+    same ra = omega
+    small : (n P : ℕ) → n < 2 ^ 32 → 0 < P → n / P < 2 ^ 32
+    small n P l p = le-lt (native.Nat.div-le_self n P) l
+      where
+        le-lt : {a b : ℕ} → a ≤ b → b < 2 ^ 32 → a < 2 ^ 32
+        le-lt u v = omega
+    digits : (m m2 acc ra b : ℕ) → acc / 2 ^ 0 % 2 ^ 32 ≡ m2 → ra / 2 ^ 31 % 2 ≡ b → m ≡ 2 * m2 + b → m < 2 ^ 32 → b < 2 → rest acc ra / 2 ^ 0 % 2 ^ 32 ≡ m
+    digits m m2 acc ra b e f g l lb = omega
+    last : (k : ℕ) → k < 32 → 2 ^ (32 - k) ≡ 2 ^ (31 - k) * 2
+    last k l = ap (λ j. 2 ^ j) (up1 k l) ∙ sym (core.Divide.two (31 - k))
+      where
+        up1 : (k : ℕ) → k < 32 → 32 - k ≡ suc (31 - k)
+        up1 k l = omega
+    join : (a R S : ℕ) → 0 < R → S ≡ R * 2 → (a * R + (R - 1)) * 2 + 1 ≡ a * S + (S - 1)
+    join a R S p e = lin (a * R) (ap (λ S. a * S) e ∙ assoc a R) e
+      where
+        assoc : (a R : ℕ) → a * (R * 2) ≡ a * R * 2
+        assoc a R = grind
+        lin : (y : ℕ) {z : ℕ} → z ≡ y * 2 → S ≡ R * 2 → (y + (R - 1)) * 2 + 1 ≡ z + (S - 1)
+        lin y e f = omega
+pub acc-low : (k a b ra B c acc : ℕ) (t : Bool) (Q : ℕ) → a < 2 ^ 32 → c < 32 → eqb B 0 ≡ true → Divs k a b (ra / 2 ^ 0 % 2 ^ 32) B c (acc / 2 ^ 0 % 2 ^ 32) t Q → bit acc 31 ≡ false
+acc-low k a b ra B c acc t Q la lc z h = let e = h.early (soon c lc) in let n : ℕ = off (minus1 k a) a in
+    small acc (n / 2 ^ (32 - c)) (e.none (ap (λ v. eqb v 0) (sym e.den) ∙ z)).top (half n (32 - suc c) (n / 2 ^ (32 - c)) (below-b (minus1 k a) a la) (ap (λ j. n / 2 ^ j) (fewer c lc)))
+  where
+    soon : (c : ℕ) → c < 32 → ltb c 33 ≡ true
+    soon c l = grind
+    half : (n j m : ℕ) → n < 2 ^ 32 → m ≡ n / 2 ^ suc j → m < 2 ^ 31
+    half n j m l e = lin (n / 2 ^ j) (native.Nat.div-le_self n (2 ^ j)) (e ∙ ap (λ v. n / v) (sym (core.Divide.two j)) ∙ sym (native.Nat.div-div-eq-div-mul n (2 ^ j) 2))
+      where
+        lin : (y : ℕ) → y ≤ n → m ≡ y / 2 → m < 2 ^ 31
+        lin y u v = omega
+    small : (acc m : ℕ) → acc / 2 ^ 0 % 2 ^ 32 ≡ m → m < 2 ^ 31 → bit acc 31 ≡ false
+    small acc m e l = ap (λ v. eqb v 1) (is acc m e l)
+      where
+        is : (acc m : ℕ) → acc / 2 ^ 0 % 2 ^ 32 ≡ m → m < 2 ^ 31 → acc / 2 ^ 31 % 2 ≡ 0
+        is acc m e l = omega
+pub div-next-0 : (k a b ra B c acc : ℕ) (t : Bool) (Q : ℕ) → a < 2 ^ 32 → c < 32 → eqb B 0 ≡ true → Divs k a b (ra / 2 ^ 0 % 2 ^ 32) B c (acc / 2 ^ 0 % 2 ^ 32) t Q
+    → Divs k a b (ra / 2 ^ 0 % 2 ^ 31 * 2 ^ 1 + 1 % 2 ^ 1) B (suc c) (rest acc ra / 2 ^ 0 % 2 ^ 32) t Q
+div-next-0 k a b ra B c acc t Q la lc z h = let e = h.early (soon c lc) in let n : ℕ = off (minus1 k a) a in let d : ℕ = off (minus2 k b) b in
+    let y : eqb d 0 ≡ true = ap (λ v. eqb v 0) (sym e.den) ∙ z in record
+    { early = λ _. record { den = e.den; sgn = e.sgn; places = more c lc; some = λ s. absurd (sym s ∙ y)
+        ; none = λ _. zero-next n (32 - suc c) ra acc (below-b (minus1 k a) a la) (lower c) (std.Path.subst (λ j. Zeroing n j (ra / 2 ^ 0 % 2 ^ 32) (acc / 2 ^ 0 % 2 ^ 32)) (fewer c lc) (e.none y)) }
+    ; late = λ q. absurd (not-yet c lc q) }
+  where
+    soon : (c : ℕ) → c < 32 → ltb c 33 ≡ true
+    soon c l = grind
+    lower : (c : ℕ) → 32 - suc c < 32
+    lower c = omega
+    more : (c : ℕ) → c < 32 → suc c ≤ 32
+    more c l = omega
+    not-yet : (c : ℕ) → c < 32 → suc c ≡ 33 → false ≡ true
+    not-yet c l e = grind
+
+-- the last clock: the quotient or the remainder goes to the result register, turned if it must be
+unfoldable pub settled : ℕ → Bool → ℕ → ℕ → ℕ
+settled k t x r = cond t ((0 + 2 ^ 32 - cond (bit k 1) r x) % 2 ^ 32) (cond (bit k 1) r x)
+off-0 : (s : Bool) (b : ℕ) → b < 2 ^ 32 → eqb (off s b) 0 ≡ eqb b 0
+off-0 true b l = grind
+off-0 false b l = refl
+b-same : (p q : Bool) → eqb (b2n p) (b2n q) ≡ cond p q (cond q false true)
+b-same true true = refl
+b-same true false = refl
+b-same false true = refl
+b-same false false = refl
+quot : (p q z : Bool) (v : ℕ) → z ≡ false → cond (cond (cond z true false) false (cond p (cond q false true) q)) ((0 + 2 ^ 32 - v) % 2 ^ 32) v ≡ cond (eqb (b2n p) (b2n q)) v (neg v)
+quot true true false v e = refl
+quot true false false v e = refl
+quot false true false v e = refl
+quot false false false v e = refl
+quot p q true v e = absurd (sym e)
+settle : (k a b x r : ℕ) → k < 8 → bit k 2 ≡ true → a < 2 ^ 32 → b < 2 ^ 32
+    → (eqb b 0 ≡ false → (r ≡ off (minus1 k a) a % off (minus2 k b) b) × (x ≡ off (minus1 k a) a / off (minus2 k b) b))
+    → (eqb b 0 ≡ true → (r ≡ off (minus1 k a) a) × (x ≡ W - 1)) → settled k (turn k a b) x r ≡ muldiv k a b
+unfolding settled muldiv
+settle k a b x r lk k4 la lb s z = which k lk (under 0 refl) (under 1 refl) (under 2 refl) (under 3 refl) (at 4 q-s) (at 5 q-u) (at 6 r-s) (at 7 r-u) s z
+  where
+    G : ℕ → Type 0
+    G k = (eqb b 0 ≡ false → (r ≡ off (minus1 k a) a % off (minus2 k b) b) × (x ≡ off (minus1 k a) a / off (minus2 k b) b)) → (eqb b 0 ≡ true → (r ≡ off (minus1 k a) a) × (x ≡ W - 1))
+        → settled k (turn k a b) x r ≡ muldiv k a b
+    at : (j : ℕ) → G j → k ≡ j → G k
+    at j g e = std.Path.subst G (sym e) g
+    under : (j : ℕ) → bit j 2 ≡ false → k ≡ j → G k
+    under j t e = absurd (sym (ap (λ k. bit k 2) e ∙ t) ∙ k4)
+    T : ℕ → Bool → ℕ
+    T k c = cond (cond (cond c (signed2 k) false) false (cond (minus1 k a) (cond (minus2 k b) false true) (minus2 k b))) ((0 + 2 ^ 32 - x) % 2 ^ 32) x
+    q-s : G 4
+    q-s s z = by (eqb b 0) refl
+      where
+        by : (c : Bool) → eqb b 0 ≡ c → T 4 c ≡ cond c (W - 1) (let q = mag a / mag b in cond (eqb (b2n (bit a 31)) (b2n (bit b 31))) q (neg q))
+        by true e = (z e).1
+        by false e = quot (bit a 31) (bit b 31) false x refl ∙ ap (λ q. cond (eqb (b2n (bit a 31)) (b2n (bit b 31))) q (neg q)) (s e).1
+    q-u : G 5
+    q-u s z = by (eqb b 0) refl
+      where
+        by : (c : Bool) → eqb b 0 ≡ c → T 5 c ≡ cond c (W - 1) (a / b)
+        by true e = (z e).1
+        by false e = (s e).1
+    turned-back : (p : Bool) (a : ℕ) → a < 2 ^ 32 → cond p ((0 + 2 ^ 32 - off p a) % 2 ^ 32) (off p a) ≡ a
+    turned-back true a l = omega
+    turned-back false a l = refl
+    r-s : G 6
+    r-s s z = by (eqb b 0) refl
+      where
+        by : (c : Bool) → eqb b 0 ≡ c → cond (bit a 31) ((0 + 2 ^ 32 - r) % 2 ^ 32) r ≡ cond c a (let r = mag a % mag b in cond (bit a 31) (neg r) r)
+        by true e = ap (λ r. cond (bit a 31) ((0 + 2 ^ 32 - r) % 2 ^ 32) r) (z e).0 ∙ turned-back (bit a 31) a la
+        by false e = ap (λ r. cond (bit a 31) ((0 + 2 ^ 32 - r) % 2 ^ 32) r) (s e).0
+    r-u : G 7
+    r-u s z = by (eqb b 0) refl
+      where
+        by : (c : Bool) → eqb b 0 ≡ c → r ≡ cond c a (a % b)
+        by true e = (z e).0
+        by false e = (s e).0
+pub div-last : (k a b A B R : ℕ) (t : Bool) (Q : ℕ) → k < 8 → bit k 2 ≡ true → a < 2 ^ 32 → b < 2 ^ 32 → Divs k a b A B 32 R t Q → settled k t A R ≡ muldiv k a b
+div-last k a b A B R t Q lk k4 la lb h = let e = h.early refl in let n : ℕ = off (minus1 k a) a in let d : ℕ = off (minus2 k b) b in
+    ap (λ t. settled k t A R) e.sgn ∙ settle k a b A R lk k4 la lb (λ z. core.Divide.last n d A R (e.some (off-0 (minus2 k b) b lb ∙ z)))
+      (λ z. let o = e.none (off-0 (minus2 k b) b lb ∙ z) in (o.top ∙ native.Nat.div-one n, o.low ∙ all n))
+  where
+    all : (n : ℕ) → n % 2 ^ (32 - 32) * 2 ^ (32 - (32 - 32)) + (2 ^ (32 - (32 - 32)) - 1) ≡ W - 1
+    all n = omega
+pub div-over : (k a b A B R c : ℕ) (t : Bool) → c ≡ 33 → (Q : ℕ) → Q ≡ muldiv k a b → Divs k a b A B c R t Q
+div-over k a b A B R c t e Q q = record { early = λ l. absurd (sym (ap (λ c. ltb c 33) e) ∙ l); late = λ _. q }
+pub acc-less : (k a b ra B c acc : ℕ) (t : Bool) (Q : ℕ) → c < 32 → eqb B 0 ≡ false → Divs k a b (ra / 2 ^ 0 % 2 ^ 32) B c (acc / 2 ^ 0 % 2 ^ 32) t Q → ltb (acc / 2 ^ 0 % 2 ^ 32) B ≡ true
+acc-less k a b ra B c acc t Q lc nz h = let e = h.early (soon c lc) in let d : ℕ = off (minus2 k b) b in let z : eqb d 0 ≡ false = ap (λ v. eqb v 0) (sym e.den) ∙ nz in
+    says-lt (std.Path.subst (λ B. acc / 2 ^ 0 % 2 ^ 32 < B) (sym e.den) (std.Path.subst (λ r. r < d) (sym (e.some z).top) (native.Nat.mod-lt (off (minus1 k a) a / 2 ^ (32 - c)) (pos d z))))
+  where
+    soon : (c : ℕ) → c < 32 → ltb c 33 ≡ true
+    soon c l = grind
+    pos : (d : ℕ) → eqb d 0 ≡ false → 0 < d
+    pos d z = grind
+    says-lt : {r B : ℕ} → r < B → ltb r B ≡ true
+    says-lt l = grind

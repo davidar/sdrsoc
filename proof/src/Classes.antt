@@ -1,0 +1,81 @@
+-- SPDX-License-Identifier: MIT
+-- The classes of instructions the theorem speaks of so far, as the clauses' circuits write them and as the model does.
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌, ◌<◌
+from native.Bool use eqb, leb, ltb
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use [], ◌∷◌
+from std.Path use ap, refl, sym, ◌≡◌, ◌∙◌
+from core.Base use bit, elem, field
+from core.Alu use counts, base, base-is, branch-is, cls-is, cover, csrs, idle, lawful, loads, mret, quiet-csr, stores
+from core.Cond use and-is, not-is, or-is
+from core.Rv32 use MRET, WFI, counter, csr, f3, f7, is_base, is_csr, is_fence, is_load, is_mul, is_store, is_sys, legal, opc, reads_0, rs1
+
+unfoldable pub covered : ℕ → Bool
+covered w = is_base w || is_sys w || is_csr w
+
+pub f3-low : (w k : ℕ) → eqb (w / 2 ^ 12 % 2 ^ 2) k ≡ eqb (f3 w % 4) k
+f3-low w k = ap (λ v. eqb v k) (low w)
+  where
+    low : (w : ℕ) → w / 2 ^ 12 % 2 ^ 2 ≡ w / 2 ^ 12 % 2 ^ 3 % 4
+    low w = omega
+num : (x : ℕ) → x / 2 ^ 20 % 2 ^ 12 / 2 ^ 2 % 2 ^ 10 ≡ x / 2 ^ 20 % 2 ^ 12 / 4
+num x = omega
+num4 : (x : ℕ) → x / 2 ^ 20 % 2 ^ 12 / 2 ^ 4 % 2 ^ 8 ≡ x / 2 ^ 20 % 2 ^ 12 / 16
+num4 x = omega
+page-is : (x k : ℕ) → eqb (x / 2 ^ 20 % 2 ^ 12 / 2 ^ 5 % 2 ^ 7) k ≡ eqb (x / 2 ^ 20 % 2 ^ 12 / 32) k
+page-is x k = ap (λ v. eqb v k) (page x)
+  where
+    page : (x : ℕ) → x / 2 ^ 20 % 2 ^ 12 / 2 ^ 5 % 2 ^ 7 ≡ x / 2 ^ 20 % 2 ^ 12 / 32
+    page x = omega
+up-is : (x : ℕ) → ltb 2 (x / 2 ^ 0 % 2 ^ 5) ≡ leb 3 (x % 32)
+up-is x = grind
+
+or1 : (a : Bool) {b b' : Bool} → b ≡ b' → cond a true b ≡ (a || b')
+or1 a q = or-is {a = a} refl q
+nil : false ≡ false
+nil = refl
+self : (a : Bool) → a ≡ a
+self a = refl
+pub quiet-is : (w : ℕ) → quiet-csr w ≡ reads_0 w
+unfolding reads_0 elem
+quiet-is w = let k : ℕ = csr w in
+    or-is (or-is (or-is (or-is (ap (λ v. eqb v 232) (num w)) (ap (λ v. eqb v 59) (num4 w))) (or1 (eqb k 784) (or1 (eqb k 835) (or1 (eqb k 2816) (or1 (eqb k 2818) (or1 (eqb k 2944) (or1 (eqb k 2946) nil)))))))
+        (and-is (up-is k) (or-is (page-is w 25) (or-is (page-is w 88) (or-is (page-is w 92) nil)))))
+      (and-is (and-is (not-is (f3-low w 1)) (self (eqb (rs1 w) 0)))
+        (or-is (and-is (up-is k) (or-is (page-is w 96) (or-is (page-is w 100) nil))) (or1 (eqb k 3857) (or1 (eqb k 3858) (or1 (eqb k 3859) (or1 (eqb k 3860) (or1 (eqb k 3861) nil)))))))
+pub csrs-is : (w : ℕ) → csrs w ≡ is_csr w
+unfolding elem
+csrs-is w = and-is (and-is (self (eqb (opc w) 115)) (not-is (f3-low w 0)))
+    (or-is (or1 (eqb (csr w) 768) (or1 (eqb (csr w) 769) (or1 (eqb (csr w) 772) (or1 (eqb (csr w) 773) (or1 (eqb (csr w) 832) (or1 (eqb (csr w) 833) (or1 (eqb (csr w) 834) (or1 (eqb (csr w) 836) nil)))))))) (quiet-is w))
+pub counts-is : (w : ℕ) → counts w ≡ counter w
+unfolding counter elem
+counts-is w = and-is (and-is (self (eqb (opc w) 115)) (not-is (f3-low w 0))) (or1 (eqb (csr w) 2816) (or1 (eqb (csr w) 2818) (or1 (eqb (csr w) 2944) (or1 (eqb (csr w) 2946) nil))))
+
+pub cover-is : (w : ℕ) → cover w ≡ covered w
+unfolding covered
+cover-is w = or-is {b = cond (mret w) true (cond (idle w) true (csrs w))} (base-is w) (or1 (mret w) (or-is (or1 (eqb w WFI) (and-is (self (eqb (opc w) 15)) (self (ltb (f3 w) 2)))) (csrs-is w)))
+    ∙ nest (is_base w) (eqb w MRET) (eqb w WFI) (is_fence w) (is_csr w)
+  where
+    nest : (a b c d e : Bool) → (a || (b || ((c || d) || e))) ≡ (a || (b || c || d) || e)
+    nest true b c d e = refl
+    nest false true c d e = refl
+    nest false false true d e = refl
+    nest false false false d e = refl
+
+-- ---- what is an instruction at all
+
+pub loads-is : (w : ℕ) → loads w ≡ is_load w
+unfolding elem
+loads-is w = and-is (self (eqb (opc w) 3)) (or1 (eqb (f3 w) 0) (or1 (eqb (f3 w) 1) (or1 (eqb (f3 w) 2) (or1 (eqb (f3 w) 4) (or1 (eqb (f3 w) 5) nil)))))
+pub stores-is : (w : ℕ) → stores w ≡ is_store w
+stores-is w = and-is (self (eqb (opc w) 35)) (self (ltb (f3 w) 3))
+pub lawful-is : (w : ℕ) → lawful w ≡ legal w
+unfolding legal elem
+lawful-is w = or-is (or-is (or-is (or-is (or-is (or-is (or-is (or-is (or-is (or-is (cls-is w) (and-is (self (eqb (opc w) 51)) (self (eqb (f7 w) 1)))) (branch-is w)) (loads-is w)) (stores-is w))
+    (and-is (self (eqb (opc w) 103)) (self (eqb (f3 w) 0)))) (and-is (self (eqb (opc w) 15)) (self (ltb (f3 w) 2)))) (csrs-is w))
+    (or1 (eqb (opc w) 55) (or1 (eqb (opc w) 23) (or1 (eqb (opc w) 111) nil)))) (self (eqb w MRET))) (self (eqb w WFI))
+
+-- an instruction is of one of the classes done, or it multiplies, loads or stores
+pub rest-is : (w : ℕ) → legal w ≡ true → is_load w || is_store w || is_mul w ≡ false → covered w ≡ true
+unfolding legal elem covered is_base
+rest-is w l n = grind only (l, n)

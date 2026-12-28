@@ -1,0 +1,159 @@
+-- SPDX-License-Identifier: MIT
+-- The circuit that spec_nodes.py writes for a compressed instruction is the model's `expand`.
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌, ◌<◌, ◌≤◌
+from native.Bool use eqb, ltb
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.Path use ap, refl, ◌≡◌, ◌∙◌
+from core.Base use bit, field
+from core.Clauses use c_exp_l
+from core.Net use k_memL
+from core.Mean use reader, says
+from core.Rv32 use b_type, expand, i_type, j_type, r_type, signs, sw_type
+
+arm : {k k' n x y x' y' : ℕ} → k ≡ k' → x ≡ x' → y ≡ y' → cond (eqb k n) x y ≡ cond (eqb k' n) x' y'
+arm p q r = grind
+arm2 : {a b a' b' x y x' y' : ℕ} → a ≡ a' → b ≡ b' → x ≡ x' → y ≡ y' → cond (cond (eqb a 0) (eqb b 0) false) x y ≡ cond (eqb a' 0 && eqb b' 0) x' y'
+arm2 p q r s = grind
+both : (a t : ℕ) → a < 2 ^ 32 → t ≡ a → eqb (a % 2 ^ 32) t ≡ true
+both a t p q = grind
+la : {c : Bool} {x y n : ℕ} → x < n → y < n → cond c x y < n
+la {c = true} p q = p
+la {c = false} p q = q
+
+split1 : (m a b : ℕ) → a ≡ b → b < 2 → cond (eqb a 1) m 0 ≡ m * b
+split1 m a b p q = grind
+split0 : (m b : ℕ) → b < 2 → cond (eqb b 0) 0 m ≡ m * b
+split0 m b q = grind
+
+f : (h lo n : ℕ) → h < 2 ^ 16 → h % 2 ^ 16 / 2 ^ lo % 2 ^ n ≡ field h lo n
+f h lo n l = grind
+
+sc : (h m : ℕ) → h < 2 ^ 16 → cond (bit (h % 2 ^ 16) 12) m 0 ≡ m * (h / 2 ^ 12 % 2 ^ 1)
+sc h m l = split1 m (h % 2 ^ 16 / 2 ^ 12 % 2) (h / 2 ^ 12 % 2 ^ 1) (omega) (omega)
+sg : (h n : ℕ) → signs (field h 12 1) n ≡ (2 ^ n - 1) * (h / 2 ^ 12 % 2 ^ 1)
+sg h n = split0 (2 ^ n - 1) (h / 2 ^ 12 % 2 ^ 1) (omega)
+
+-- the offset of a jump and of a branch: the digits of the sum are its terms
+abbrev off : ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ
+off a b c d e f g s = 2 * a + 2 ^ 4 * b + 2 ^ 5 * c + 2 ^ 6 * d + 2 ^ 7 * e + 2 ^ 8 * f + 2 ^ 10 * g + 2 ^ 11 * (1023 * s)
+jump : (a b c d e f g s x o : ℕ) → a < 8 → b < 2 → c < 2 → d < 2 → e < 2 → f < 4 → g < 2 → s < 2 → o ≡ off a b c d e f g s
+    → ((((((((((s * 2 + g) * 4 + f) * 2 + e) * 2 + d) * 2 + c) * 2 + b) * 8 + a) * 2 + s) * 256 + 255 * s) * 32 + x) * 128 + 111 ≡ j_type o x
+unfolding j_type
+jump a b c d e f g s x o la lb lc ld le lf lg ls q =
+    let p1 : field o 20 1 ≡ s = omega only (la, lb, lc, ld, le, lf, lg, ls, q) in
+    let p2 : field o 1 10 ≡ a + 8 * b + 16 * c + 32 * d + 64 * e + 128 * f + 512 * g = omega only (la, lb, lc, ld, le, lf, lg, ls, q) in
+    let p3 : field o 11 1 ≡ s = omega only (la, lb, lc, ld, le, lf, lg, ls, q) in
+    let p4 : field o 12 8 ≡ 255 * s = omega only (la, lb, lc, ld, le, lf, lg, ls, q) in
+    grind only (p1, p2, p3, p4)
+branch : (a b c d s r f3 o : ℕ) → a < 4 → b < 4 → c < 2 → d < 4 → s < 2 → o ≡ 2 * a + 2 ^ 3 * b + 2 ^ 5 * c + 2 ^ 6 * d + 2 ^ 8 * (31 * s)
+    → (((((((((s * 8 + 7 * s) * 4 + d) * 2 + c) * 32 + 0) * 32 + r) * 8 + f3) * 4 + b) * 4 + a) * 2 + s) * 128 + 99 ≡ b_type o r f3
+unfolding b_type
+branch a b c d s r f3 o la lb lc ld ls q =
+    let p1 : field o 12 1 ≡ s = omega only (la, lb, lc, ld, ls, q) in
+    let p2 : field o 5 6 ≡ c + 2 * d + 8 * (7 * s) = omega only (la, lb, lc, ld, ls, q) in
+    let p3 : field o 1 4 ≡ a + 4 * b = omega only (la, lb, lc, ld, ls, q) in
+    let p4 : field o 11 1 ≡ s = omega only (la, lb, lc, ld, ls, q) in
+    grind only (p1, p2, p3, p4)
+
+via : {a b c : ℕ} → b ≡ c → a ≡ b → a ≡ c
+via p q = q ∙ p
+abbrev t : ℕ → ℕ → ℕ → ℕ
+t h lo n = h / 2 ^ lo % 2 ^ n
+b : (h lo n : ℕ) → t h lo n < 2 ^ n
+b h lo n = native.Nat.mod-lt (h / 2 ^ lo) (native.Bits.two-pow-pos n)
+
+reg : {a b c f d a' b' c' f' d' : ℕ} → a ≡ a' → b ≡ b' → c ≡ c' → f ≡ f' → d ≡ d' → (((((a * 32 + b) * 32 + c) * 8 + f) * 32 + d) * 128 + 51) ≡ r_type a' b' c' f' d'
+unfolding r_type
+reg p q r s u = omega
+reg0 : {b c d : ℕ} (b' c' d' : ℕ) → b ≡ b' → c ≡ c' → d ≡ d' → ((((0 + b) * 32 + c) * 8 + 0) * 32 + d) * 128 + 51 ≡ r_type 0 b' c' 0 d'
+unfolding r_type
+reg0 b' c' d' q r u = omega
+arm3 : {k k' : ℕ} → k ≡ k' → cond (eqb k 0) 0 (cond (eqb k 1) 4 (cond (eqb k 2) 6 7)) % 8 ≡ cond (eqb k' 0) 0 (cond (eqb k' 1) 4 (cond (eqb k' 2) 6 7))
+arm3 p = grind
+arm4 : {k k' x y : ℕ} → k ≡ k' → x ≡ y → y < 32 → cond (eqb k 0) 0 x % 32 ≡ cond (eqb k' 0) 0 y
+arm4 p q r = grind
+
+w : (h lo n : ℕ) → h < 2 ^ 16 → h % 2 ^ 16 / 2 ^ lo % 2 ^ n ≡ t h lo n
+w h lo n l = grind
+ww : (h lo n : ℕ) → h < 2 ^ 16 → h % 2 ^ 16 / 2 ^ lo % 2 ^ n % 2 ^ n ≡ t h lo n
+ww h lo n l = grind
+sc' : (h m n : ℕ) → m < n → h < 2 ^ 16 → cond (bit (h % 2 ^ 16) 12) m 0 % n ≡ m * t h 12 1
+sc' h m n q l = grind (sc h m l, b h 12 1)
+cj : {a b c d e f g s s' u x a' b' c' d' e' f' g' s1 u' : ℕ} → s ≡ s1 → g ≡ g' → f ≡ f' → e ≡ e' → d ≡ d' → c ≡ c' → b ≡ b' → a ≡ a' → s' ≡ s1 → u ≡ u'
+    → ((((((((((s * 2 + g) * 4 + f) * 2 + e) * 2 + d) * 2 + c) * 2 + b) * 8 + a) * 2 + s') * 256 + u) * 32 + x) * 128 + 111
+     ≡ ((((((((((s1 * 2 + g') * 4 + f') * 2 + e') * 2 + d') * 2 + c') * 2 + b') * 8 + a') * 2 + s1) * 256 + u') * 32 + x) * 128 + 111
+cj p1 p2 p3 p4 p5 p6 p7 p8 p9 p0 = omega
+cb : {a b c d s s' u r f3 a' b' c' d' s1 u' r' : ℕ} → s ≡ s1 → u ≡ u' → d ≡ d' → c ≡ c' → r ≡ r' → b ≡ b' → a ≡ a' → s' ≡ s1
+    → (((((((((s * 8 + u) * 4 + d) * 2 + c) * 32 + 0) * 32 + r) * 8 + f3) * 4 + b) * 4 + a) * 2 + s') * 128 + 99
+     ≡ (((((((((s1 * 8 + u') * 4 + d') * 2 + c') * 32 + 0) * 32 + r') * 8 + f3) * 4 + b') * 4 + a') * 2 + s1) * 128 + 99
+cb p1 p2 p3 p4 p5 p6 p7 p8 = omega
+
+abbrev jo : ℕ → ℕ
+jo h = 2 * field h 3 3 + 2 ^ 4 * field h 11 1 + 2 ^ 5 * field h 2 1 + 2 ^ 6 * field h 7 1 + 2 ^ 7 * field h 6 1 + 2 ^ 8 * field h 9 2 + 2 ^ 10 * field h 8 1
+    + 2 ^ 11 * signs (field h 12 1) 10
+abbrev bo : ℕ → ℕ
+bo h = 2 * field h 3 2 + 2 ^ 3 * field h 10 2 + 2 ^ 5 * field h 2 1 + 2 ^ 6 * field h 5 2 + 2 ^ 8 * signs (field h 12 1) 5
+
+key : (h : ℕ) → h < 2 ^ 16 → h % 2 ^ 16 / 1 % 4 * 8 + h % 2 ^ 16 / 2 ^ 13 % 8 % 8 ≡ 8 * (h % 4) + field h 13 3
+key h l = omega
+
+fb : (h lo n : ℕ) → field h lo n < 2 ^ n
+fb h lo n = b h lo n
+jl : (o x : ℕ) → x < 32 → j_type o x < 2 ^ 32
+unfolding j_type
+jl o x p = omega only (p, fb o 20 1, fb o 1 10, fb o 11 1, fb o 12 8)
+bl : (o r f3 : ℕ) → r < 32 → f3 < 8 → b_type o r f3 < 2 ^ 32
+unfolding b_type
+bl o r f3 p q = omega only (p, q, fb o 12 1, fb o 5 6, fb o 1 4, fb o 11 1)
+il : (i r f3 d o : ℕ) → i < 4096 → r < 32 → f3 < 8 → d < 32 → o < 128 → i_type i r f3 d o < 2 ^ 32
+unfolding i_type
+il i r f3 d o p q s u v = omega
+sl : (i r2 r1 : ℕ) → i < 4096 → r2 < 32 → r1 < 32 → sw_type i r2 r1 < 2 ^ 32
+unfolding sw_type
+sl i r2 r1 p q s = omega
+rl : (a r2 r1 f3 d : ℕ) → a < 128 → r2 < 32 → r1 < 32 → f3 < 8 → d < 32 → r_type a r2 r1 f3 d < 2 ^ 32
+unfolding r_type
+rl a r2 r1 f3 d p q s u v = omega
+sf : (h : ℕ) → signs (field h 12 1) 7 ≤ 127
+sf h = grind (sg h 7, fb h 12 1)
+sf3 : (h : ℕ) → signs (field h 12 1) 3 ≤ 7
+sf3 h = grind (sg h 3, fb h 12 1)
+sf15 : (h : ℕ) → signs (field h 12 1) 15 ≤ 32767
+sf15 h = grind (sg h 15, fb h 12 1)
+c2 : (k x y n : ℕ) → x < n → y < n → cond (eqb k 0) x y < n
+c2 k x y n p q = la p q
+c4 : (k : ℕ) → cond (eqb k 0) 0 (cond (eqb k 1) 4 (cond (eqb k 2) 6 7)) < 8
+c4 k = grind
+
+pub lt : (h : ℕ) → expand h < 2 ^ 32
+unfolding expand
+lt h =
+    let a5 = fb h 7 5 in let b5 = fb h 2 5 in let a3 : 8 + field h 7 3 < 32 = omega only (fb h 7 3) in
+    let b3 : 8 + field h 2 3 < 32 = omega only (fb h 2 3) in let s1 = fb h 12 1 in
+    let i6 : field h 2 5 + 2 ^ 5 * signs (field h 12 1) 7 < 4096 = omega only (b5, sf h) in
+    let i0 : 4 * field h 6 1 + 8 * field h 5 1 + 16 * field h 11 2 + 64 * field h 7 4 < 4096 = omega only (fb h 6 1, fb h 5 1, fb h 11 2, fb h 7 4) in
+    let i2 : 4 * field h 6 1 + 8 * field h 10 3 + 64 * field h 5 1 < 4096 = omega only (fb h 6 1, fb h 10 3, fb h 5 1) in
+    grind only (a5, b5, a3, b3, s1, i6, i0, i2, il, sl, jl, bl, rl)
+
+pub it : (h : ℕ) → h < 2 ^ 16 → says c_exp_l (λ k. cond (eqb k k_memL) h (expand h)) ≡ true
+unfolding reader c_exp_l r_type i_type sw_type j_type b_type
+it h l = both (expand h) _ (lt h) (unfold expand in
+    arm (key h l) (arm (f h 5 8 l) refl (omega only (l)))
+    (arm (key h l) (omega only (l))
+    (arm (key h l) (omega only (l))
+    (arm (key h l) (omega only (l, sc h 127 l, sg h 7))
+    (arm (key h l) (via (jump (t h 3 3) (t h 11 1) (t h 2 1) (t h 7 1) (t h 6 1) (t h 9 2) (t h 8 1) (t h 12 1) 1 (jo h) (b h 3 3) (b h 11 1) (b h 2 1) (b h 7 1) (b h 6 1) (b h 9 2) (b h 8 1) (b h 12 1) (omega only (sg h 10))) (cj (w h 12 1 l) (ww h 8 1 l) (ww h 9 2 l) (ww h 6 1 l) (ww h 7 1 l) (ww h 2 1 l) (ww h 11 1 l) (ww h 3 3 l) (ww h 12 1 l) (sc' h 255 256 (omega) l)))
+    (arm (key h l) (omega only (l, sc h 127 l, sg h 7))
+    (arm (key h l) (arm2 (f h 12 1 l) (f h 2 5 l) refl (arm (f h 7 5 l) (omega only (l, sc h 7 l, sg h 3)) (omega only (l, sc h 32767 l, sg h 15))))
+    (arm (key h l)
+        (arm (f h 10 2 l) (arm (f h 12 1 l) (omega only (l)) refl)
+        (arm (f h 10 2 l) (arm (f h 12 1 l) (omega only (l)) refl)
+        (arm (f h 10 2 l) (omega only (l, sc h 127 l, sg h 7)) (arm (f h 12 1 l) (reg (arm (f h 5 2 l) refl refl) (omega only (l)) (omega only (l)) (arm3 (f h 5 2 l)) (omega only (l))) refl))))
+    (arm (key h l) (via (jump (t h 3 3) (t h 11 1) (t h 2 1) (t h 7 1) (t h 6 1) (t h 9 2) (t h 8 1) (t h 12 1) 0 (jo h) (b h 3 3) (b h 11 1) (b h 2 1) (b h 7 1) (b h 6 1) (b h 9 2) (b h 8 1) (b h 12 1) (omega only (sg h 10))) (cj (w h 12 1 l) (ww h 8 1 l) (ww h 9 2 l) (ww h 6 1 l) (ww h 7 1 l) (ww h 2 1 l) (ww h 11 1 l) (ww h 3 3 l) (ww h 12 1 l) (sc' h 255 256 (omega) l)))
+    (arm (key h l) (via (branch (t h 3 2) (t h 10 2) (t h 2 1) (t h 5 2) (t h 12 1) (8 + t h 7 3) 0 (bo h) (b h 3 2) (b h 10 2) (b h 2 1) (b h 5 2) (b h 12 1) (omega only (sg h 5))) (cb (w h 12 1 l) (sc' h 7 8 (omega) l) (ww h 5 2 l) (ww h 2 1 l) (omega only (l)) (ww h 10 2 l) (ww h 3 2 l) (ww h 12 1 l)))
+    (arm (key h l) (via (branch (t h 3 2) (t h 10 2) (t h 2 1) (t h 5 2) (t h 12 1) (8 + t h 7 3) 1 (bo h) (b h 3 2) (b h 10 2) (b h 2 1) (b h 5 2) (b h 12 1) (omega only (sg h 5))) (cb (w h 12 1 l) (sc' h 7 8 (omega) l) (ww h 5 2 l) (ww h 2 1 l) (omega only (l)) (ww h 10 2 l) (ww h 3 2 l) (ww h 12 1 l)))
+    (arm (key h l) (arm (f h 12 1 l) (omega only (l)) refl)
+    (arm (key h l) (arm (f h 7 5 l) refl (omega only (l)))
+    (arm (key h l)
+        (arm (f h 2 5 l) (arm (f h 7 5 l) (arm (f h 12 1 l) refl refl) (omega only (l))) (reg0 (field h 2 5) _ (field h 7 5) (omega only (l)) (arm4 (f h 12 1 l) (f h 7 5 l) (b h 7 5)) (omega only (l))))
+    (arm (key h l) (omega only (l)) refl)))))))))))))))

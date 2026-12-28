@@ -1,0 +1,60 @@
+-- SPDX-License-Identifier: MIT
+-- Conditions as the clauses write them: `cond a b false` is "a and b", `cond a true b` "or", `cond a b true` "if", `cond a false true` "not".
+from Prim.Native.Nat use suc, zero, ℕ, ◌<◌
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.Path use refl, ◌≡◌
+
+pub mp : {a b : Bool} → cond a b true ≡ true → a ≡ true → b ≡ true
+mp {a = true} h p = h
+mp {a = false} h p = grind
+pub both : {a b : Bool} → a ≡ true → b ≡ true → cond a b false ≡ true
+both {a = true} p q = q
+both {a = false} p q = p
+pub fst : {a b : Bool} → cond a b false ≡ true → a ≡ true
+fst {a = true} h = refl
+fst {a = false} h = h
+pub snd : {a b : Bool} → cond a b false ≡ true → b ≡ true
+snd {a = true} h = h
+snd {a = false} h = grind
+pub no : {a : Bool} → cond a false true ≡ true → a ≡ false
+no {a = true} h = grind
+no {a = false} h = refl
+pub isnt : {a : Bool} → a ≡ false → cond a false true ≡ true
+isnt {a = true} h = grind
+isnt {a = false} h = refl
+pub same : {a b : ℕ} → eqb a b ≡ true → a ≡ b
+same h = grind
+pub inl : {a b : Bool} → a ≡ true → cond a true b ≡ true
+inl {a = true} h = refl
+inl {a = false} h = grind
+pub inr : {a b : Bool} → b ≡ true → cond a true b ≡ true
+inr {a = true} h = refl
+inr {a = false} h = h
+
+-- the same in the model's operators
+pub and-is : {a a' b b' : Bool} → a ≡ a' → b ≡ b' → cond a b false ≡ (a' && b')
+and-is {a = true} {b = true} p q = grind only (p, q)
+and-is {a = true} {b = false} p q = grind only (p, q)
+and-is {a = false} p q = grind only (p, q)
+pub or-is : {a a' b b' : Bool} → a ≡ a' → b ≡ b' → cond a true b ≡ (a' || b')
+or-is {a = true} p q = grind only (p, q)
+or-is {a = false} {b = true} p q = grind only (p, q)
+or-is {a = false} {b = false} p q = grind only (p, q)
+pub not-is : {a a' : Bool} → a ≡ a' → cond a false true ≡ not a'
+not-is {a = true} p = grind only (p)
+not-is {a = false} p = grind only (p)
+
+pub absurd : {P : Type 0} → false ≡ true → P
+absurd h = grind
+-- a number below 8, one at a time
+pub which : {P : Type 0} (k : ℕ) → k < 8 → (k ≡ 0 → P) → (k ≡ 1 → P) → (k ≡ 2 → P) → (k ≡ 3 → P) → (k ≡ 4 → P) → (k ≡ 5 → P) → (k ≡ 6 → P) → (k ≡ 7 → P) → P
+which zero l a b c d e f g h = a refl
+which (suc zero) l a b c d e f g h = b refl
+which (suc (suc zero)) l a b c d e f g h = c refl
+which (suc (suc (suc zero))) l a b c d e f g h = d refl
+which (suc (suc (suc (suc zero)))) l a b c d e f g h = e refl
+which (suc (suc (suc (suc (suc zero))))) l a b c d e f g h = f refl
+which (suc (suc (suc (suc (suc (suc zero)))))) l a b c d e f g h = g refl
+which (suc (suc (suc (suc (suc (suc (suc zero))))))) l a b c d e f g h = h refl
+which (suc (suc (suc (suc (suc (suc (suc (suc k)))))))) l a b c d e f g h = absurd (grind)

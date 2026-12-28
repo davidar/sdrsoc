@@ -1,0 +1,134 @@
+-- SPDX-License-Identifier: MIT
+-- From one clock to the next, and to every clock. Generic: a netlist `net`, its registers `regs`, the node V k that reads register k and the
+-- node NX k of its next value. Inputs from g on are constants: the same number on every clock, whatever it is.
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌^◌
+from native.Bool use eqb, leb, ltb
+from native.Nat use suc-add, add-suc
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Path use ap, fun_ext, refl, sym, ◌≡◌, ◌∙◌
+from sat.Sat.Circuit use Node, add, band, bnot, bor, bxor, concat, const, eq, eval, evals, input, ite, nval, set, slice, sub, ult
+from sat.Sat.Seq use Reg, Sys, evals-app, evals-below, isreg, mix, next, nlen, rnx, run
+from core.Cut use Cl, val
+from core.Sim use eval-fix, nth, sys, wf
+
+-- P holds of the width and number of every input of the circuit
+unfoldable pub inputs : (ℕ → ℕ → Bool) → List Node → Bool
+inputs P [] = true
+inputs P (input w k ∷ ns) = P w k && inputs P ns
+inputs P (nd ∷ ns) = inputs P ns
+
+-- a circuit sees its inputs only through their digits
+pub inputs-val : (P : ℕ → ℕ → Bool) (s s' : ℕ → ℕ) → ((w k : ℕ) → P w k ≡ true → s k % 2 ^ w ≡ s' k % 2 ^ w) → (ns : List Node) (i : ℕ) (e : ℕ → ℕ)
+    → inputs P ns ≡ true → evals s i e ns ≡ evals s' i e ns
+unfolding inputs evals nval
+inputs-val P s s' h [] i e o = refl
+inputs-val P s s' h (input w k ∷ ns) i e o =
+    ap (λ v. evals s (suc i) (set e i v) ns) (h w k (grind)) ∙ inputs-val P s s' h ns (suc i) (set e i (s' k % 2 ^ w)) (grind)
+inputs-val P s s' h (const w v ∷ ns) i e o = inputs-val P s s' h ns (suc i) (set e i (nval s e (const w v))) o
+inputs-val P s s' h (bnot w a ∷ ns) i e o = inputs-val P s s' h ns (suc i) (set e i (nval s e (bnot w a))) o
+inputs-val P s s' h (band w a b ∷ ns) i e o = inputs-val P s s' h ns (suc i) (set e i (nval s e (band w a b))) o
+inputs-val P s s' h (bor w a b ∷ ns) i e o = inputs-val P s s' h ns (suc i) (set e i (nval s e (bor w a b))) o
+inputs-val P s s' h (bxor w a b ∷ ns) i e o = inputs-val P s s' h ns (suc i) (set e i (nval s e (bxor w a b))) o
+inputs-val P s s' h (ite w c a b ∷ ns) i e o = inputs-val P s s' h ns (suc i) (set e i (nval s e (ite w c a b))) o
+inputs-val P s s' h (slice a u l ∷ ns) i e o = inputs-val P s s' h ns (suc i) (set e i (nval s e (slice a u l))) o
+inputs-val P s s' h (concat w a b ∷ ns) i e o = inputs-val P s s' h ns (suc i) (set e i (nval s e (concat w a b))) o
+inputs-val P s s' h (eq w a b ∷ ns) i e o = inputs-val P s s' h ns (suc i) (set e i (nval s e (eq w a b))) o
+inputs-val P s s' h (ult w a b ∷ ns) i e o = inputs-val P s s' h ns (suc i) (set e i (nval s e (ult w a b))) o
+inputs-val P s s' h (add w a b ∷ ns) i e o = inputs-val P s s' h ns (suc i) (set e i (nval s e (add w a b))) o
+inputs-val P s s' h (sub w a b ∷ ns) i e o = inputs-val P s s' h ns (suc i) (set e i (nval s e (sub w a b))) o
+
+unfoldable pub isinput : Node → ℕ → ℕ → Bool
+isinput (input v j) w k = eqb v w && eqb j k
+isinput nd w k = false
+pub isinput-val : (xs e : ℕ → ℕ) (nd : Node) (w k : ℕ) → isinput nd w k ≡ true → nval xs e nd ≡ xs k % 2 ^ w
+unfolding isinput nval
+isinput-val xs e (input v j) w k h = grind
+isinput-val xs e (const _ _) w k h = grind
+isinput-val xs e (bnot _ _) w k h = grind
+isinput-val xs e (band _ _ _) w k h = grind
+isinput-val xs e (bor _ _ _) w k h = grind
+isinput-val xs e (bxor _ _ _) w k h = grind
+isinput-val xs e (ite _ _ _ _) w k h = grind
+isinput-val xs e (slice _ _ _) w k h = grind
+isinput-val xs e (concat _ _ _) w k h = grind
+isinput-val xs e (eq _ _ _) w k h = grind
+isinput-val xs e (ult _ _ _) w k h = grind
+isinput-val xs e (add _ _ _) w k h = grind
+isinput-val xs e (sub _ _ _) w k h = grind
+
+-- register k, of w digits, or a constant: V k reads it and NX k is what it becomes
+unfoldable pub state : List Node → List Reg → (ℕ → ℕ) → (ℕ → ℕ) → ℕ → ℕ → ℕ → Bool
+state net regs V NX g w k =
+    isinput (nth net (V k)) w k && ltb (V k) (nlen net) && cond (isreg regs k) (eqb (NX k) (rnx regs k)) (leb g k && eqb (NX k) (V k))
+
+pub reads-it : (net : List Node) (regs : List Reg) (V NX : ℕ → ℕ) (g : ℕ) → wf 0 net ≡ true → (xs : ℕ → ℕ) (w k : ℕ)
+    → state net regs V NX g w k ≡ true → eval net xs (V k) ≡ xs k % 2 ^ w
+unfolding state core.Sim.aval nval isinput
+reads-it net regs V NX g ok xs w k h =
+    eval-fix net ok xs (V k) (grind) ∙ sym (core.Sim.aval-ok xs (eval net xs) (nth net (V k))) ∙ isinput-val xs (eval net xs) (nth net (V k)) w k (grind)
+
+mod2 : (a w : ℕ) → a % 2 ^ w % 2 ^ w ≡ a % 2 ^ w
+mod2 a w = grind
+
+was : (net : List Node) (regs : List Reg) (V NX : ℕ → ℕ) (g : ℕ) (c p : ℕ) → wf 0 net ≡ true → (τ x x' : ℕ → ℕ)
+    → ((k : ℕ) → leb g k ≡ true → x' k ≡ x k) → (w k : ℕ) (r : Bool) → isreg regs k ≡ r → state net regs V NX g w k ≡ true
+    → mix regs (next (sys net regs c p) τ x) x' k % 2 ^ w ≡ eval net (mix regs τ x) (NX k) % 2 ^ w
+unfolding mix next state
+was net regs V NX g c p ok τ x x' same w k true q h = grind
+was net regs V NX g c p ok τ x x' same w k false q h =
+    let a : eval net (mix regs τ x) (V k) ≡ mix regs τ x k % 2 ^ w = reads-it net regs V NX g ok (mix regs τ x) w k h in
+    grind (same k, mod2 (x k) w)
+
+-- a clause about the registers after a clock is the same clause about the registers on the next
+pub shift-val : (net : List Node) (regs : List Reg) (V NX : ℕ → ℕ) (g : ℕ) (c p : ℕ) → wf 0 net ≡ true → (ns : List Node)
+    → inputs (state net regs V NX g) ns ≡ true → (τ x x' : ℕ → ℕ) → ((k : ℕ) → leb g k ≡ true → x' k ≡ x k)
+    → val (eval net (mix regs (next (sys net regs c p) τ x) x')) (record { at = V; ns = ns }) ≡ val (eval net (mix regs τ x)) (record { at = NX; ns = ns })
+unfolding eval
+shift-val net regs V NX g c p ok ns o τ x x' same =
+    let Y : ℕ → ℕ = mix regs τ x in
+    let Y' : ℕ → ℕ = mix regs (next (sys net regs c p) τ x) x' in
+    ap (λ f. f (nlen ns - 1)) (inputs-val (state net regs V NX g) (λ k. eval net Y' (V k)) (λ k. eval net Y (NX k))
+      (λ w k h. ap (λ v. v % 2 ^ w) (reads-it net regs V NX g ok Y' w k h) ∙ mod2 (Y' k) w ∙ was net regs V NX g c p ok τ x x' same w k (isreg regs k) refl h) ns 0 (λ j. 0) o)
+
+-- the node that reads register k on the next clock has the value of the register's next-value node, on their digits
+pub later : (net : List Node) (regs : List Reg) (V NX : ℕ → ℕ) (g : ℕ) (c p : ℕ) → wf 0 net ≡ true → (τ x x' : ℕ → ℕ)
+    → ((k : ℕ) → leb g k ≡ true → x' k ≡ x k) → (w k : ℕ) → state net regs V NX g w k ≡ true
+    → eval net (mix regs (next (sys net regs c p) τ x) x') (V k) % 2 ^ w ≡ eval net (mix regs τ x) (NX k) % 2 ^ w
+later net regs V NX g c p ok τ x x' same w k h =
+    let Y' : ℕ → ℕ = mix regs (next (sys net regs c p) τ x) x' in
+    ap (λ v. v % 2 ^ w) (reads-it net regs V NX g ok Y' w k h) ∙ mod2 (Y' k) w ∙ was net regs V NX g c p ok τ x x' same w k (isreg regs k) refl h
+
+-- ---- the constants are free: inputs from g on, which the netlist proper does not have, change nothing
+
+unfoldable pub put : ℕ → (ℕ → ℕ) → (ℕ → ℕ) → ℕ → ℕ         -- the inputs x, with the constants K
+put g K x k = cond (leb g k) (K k) (x k)
+
+abbrev pub under : ℕ → ℕ → ℕ → Bool
+under g w k = ltb k g
+
+-- the netlist proper `core`; `gs` are the nodes that read the constants
+pub put-eval : (core gs : List Node) (g : ℕ) → inputs (under g) core ≡ true → (regs : List Reg) (K τ x : ℕ → ℕ) (j : ℕ) → ltb j (nlen core) ≡ true
+    → eval (core ++ gs) (mix regs τ (put g K x)) j ≡ eval core (mix regs τ x) j
+unfolding eval mix put
+put-eval core gs g o regs K τ x j l =
+    let Y : ℕ → ℕ = mix regs τ (put g K x) in
+    let z : 0 + nlen core ≡ nlen core = grind in
+    evals-app Y 0 (λ k. 0) core gs j ∙ evals-below Y (0 + nlen core) (evals Y 0 (λ k. 0) core) gs j (grind)
+      ∙ ap (λ f. f j) (inputs-val (under g) Y (mix regs τ x) (λ w k h. grind) core 0 (λ k. 0) o)
+
+unfoldable pub regsin : ℕ → List Reg → Bool
+regsin n [] = ltb 0 n
+regsin n (r ∷ rs) = ltb r.nx n && regsin n rs
+regsin-lt : (n : ℕ) (rs : List Reg) (k : ℕ) → regsin n rs ≡ true → ltb (rnx rs k) n ≡ true
+unfolding regsin rnx
+regsin-lt n [] k o = o
+regsin-lt n (r ∷ rs) k o = grind (regsin-lt n rs k)
+
+pub put-run : (core gs : List Node) (g : ℕ) → inputs (under g) core ≡ true → (regs : List Reg) → regsin (nlen core) regs ≡ true → (K σ : ℕ → ℕ)
+    (xs : ℕ → ℕ → ℕ) (c p c' p' : ℕ) (n : ℕ) → run (sys (core ++ gs) regs c p) σ (λ i. put g K (xs i)) n ≡ run (sys core regs c' p') σ xs n
+unfolding run next
+put-run core gs g o regs r K σ xs c p c' p' zero = refl
+put-run core gs g o regs r K σ xs c p c' p' (suc n) =
+    fun_ext (λ k. put-eval core gs g o regs K (run (sys (core ++ gs) regs c p) σ (λ i. put g K (xs i)) n) (xs n) (rnx regs k) (regsin-lt (nlen core) regs k r))
+      ∙ ap (λ τ. λ k. eval core (mix regs τ (xs n)) (rnx regs k)) (put-run core gs g o regs r K σ xs c p c' p' n)

@@ -1,0 +1,120 @@
+-- SPDX-License-Identifier: MIT
+-- loads and stores: the clock on which one retires is the model's step.
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌, ◌<◌
+from native.Bool use eqb, ltb
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use [], ◌∷◌
+from std.Path use ap, fun_ext, refl, sym, ◌≡◌, ◌∙◌
+from core.Base use bit, elem
+from core.Alu use fire, inst, ld-half, ld-byte, ld-of, ld-word, loads, pc, port, stores
+use core.Cond
+from core.Cond use absurd, which
+use core.Net
+from core.Classes use loads-is, stores-is
+from core.Core use Here, Sound, X, X', a-write, addr-is, aligned, crook, kept-csrs, len, literal, look, look', no-write, X-rf
+from core.Exec use does-word, mem-legal, mem-word, step-word
+from core.Regs use dest, on, value, writes
+from core.Rv32 use Cpu, MRET, W, csr, eaddr, exec, f3, goto, is_csr, is_load, is_store, loaded, misaligned, opc, rd, rs1, set, step, sx
+use core.Read
+use core.Say
+from core.Steps use Facts
+from core.Sys use Else, else-of, exec-else, no-alu, no-op
+
+-- ---- what the model makes of a load and of a store
+
+exec-load : (c : Cpu) (w len ld : ℕ) → is_load w ≡ true → exec c w len ld ≡ goto (set c (rd w) (loaded (f3 w) (eaddr c w) ld)) ((c.pc + len) % W)
+unfolding exec
+exec-load c w len ld h = let o : eqb (opc w) 3 ≡ true = op (eqb (opc w) 3) h in
+    grind only (h, no-alu w 3 o refl refl, no-op w 3 o 51 refl, no-op w 3 o 55 refl, no-op w 3 o 23 refl, no-op w 3 o 111 refl, no-op w 3 o 103 refl, no-op w 3 o 99 refl)
+  where
+    op : (a : Bool) {b : Bool} → (a && b) ≡ true → a ≡ true
+    op true h = refl
+    op false h = h
+exec-store : (c : Cpu) (w len ld : ℕ) → eqb (opc w) 35 ≡ true → exec c w len ld ≡ goto c ((c.pc + len) % W)
+unfolding exec
+exec-store c w len ld o =
+    grind only (no-alu w 35 o refl refl, no-op w 35 o 51 refl, no-op w 35 o 55 refl, no-op w 35 o 23 refl, no-op w 35 o 111 refl, no-op w 35 o 103 refl, no-op w 35 o 99 refl, no-op w 35 o 3 refl, no-op w 35 o 115 refl
+      , literal (λ w. eqb (opc w) 35) w MRET o refl)
+
+-- ---- the value a load writes
+
+low-bits : (a : ℕ) → (bit a 0 ≡ bit (a % 4) 0) × (bit a 1 ≡ bit (a % 4) 1)
+low-bits a = (grind, grind)
+half-at : (a d : ℕ) → ld-half a d ≡ ld-half (a % 4) d
+half-at a d = ap (λ b. cond b (d / 2 ^ 16 % 2 ^ 16) (d / 2 ^ 0 % 2 ^ 16)) (low-bits a).1
+byte-at : (a d : ℕ) → ld-byte a d ≡ ld-byte (a % 4) d
+byte-at a d = ap (λ h. cond (bit a 0) (h / 2 ^ 8 % 2 ^ 8) (h / 2 ^ 0 % 2 ^ 8)) (half-at a d) ∙ ap (λ b. cond b (ld-half (a % 4) d / 2 ^ 8 % 2 ^ 8) (ld-half (a % 4) d / 2 ^ 0 % 2 ^ 8)) (low-bits a).0
+pub four : {P : Type 0} (k : ℕ) → k < 4 → (k ≡ 0 → P) → (k ≡ 1 → P) → (k ≡ 2 → P) → (k ≡ 3 → P) → P
+four {P} k l a b c d = which k (omega) a b c d (λ e. absurd (grind)) (λ e. absurd (grind)) (λ e. absurd (grind)) (λ e. absurd (grind))
+at-4 : (P : ℕ → Type 0) (a j : ℕ) → P j → a % 4 ≡ j → P (a % 4)
+at-4 P a j p e = std.Path.subst P (sym e) p
+byte-is : (a d : ℕ) → ld-byte a d ≡ d / 2 ^ (8 * (a % 4)) % 2 ^ 8
+byte-is a d = let P : ℕ → Type 0 = λ j. ld-byte j d ≡ d / 2 ^ (8 * j) % 2 ^ 8 in
+    byte-at a d ∙ four (a % 4) (native.Nat.mod-lt a (omega)) (at-4 P a 0 (omega)) (at-4 P a 1 (omega)) (at-4 P a 2 (omega)) (at-4 P a 3 (omega))
+half-is : (a d : ℕ) → a % 2 ≡ 0 → ld-half a d ≡ d / 2 ^ (8 * (a % 4)) % 2 ^ 16
+half-is a d e = let P : ℕ → Type 0 = λ j. ld-half j d ≡ d / 2 ^ (8 * j) % 2 ^ 16 in
+    half-at a d ∙ four (a % 4) (native.Nat.mod-lt a (omega)) (at-4 P a 0 (omega)) (λ q. absurd (grind)) (at-4 P a 2 (omega)) (λ q. absurd (grind))
+sx-8 : (b : ℕ) → b < 2 ^ 8 → cond (bit b 7) 16777215 0 * 2 ^ 8 + b % 2 ^ 8 ≡ sx 8 b
+sx-8 b l = grind
+sx-16 : (b : ℕ) → b < 2 ^ 16 → cond (bit b 15) 65535 0 * 2 ^ 16 + b % 2 ^ 16 ≡ sx 16 b
+sx-16 b l = grind
+zx-8 : (b : ℕ) → b < 2 ^ 8 → 0 * 2 ^ 8 + b % 2 ^ 8 ≡ b
+zx-8 b l = grind
+zx-16 : (b : ℕ) → b < 2 ^ 16 → 0 * 2 ^ 16 + b % 2 ^ 16 ≡ b
+zx-16 b l = grind
+is-loaded : (k a d : ℕ) → k < 8 → elem k (0 ∷ 1 ∷ 2 ∷ 4 ∷ 5 ∷ []) ≡ true → eqb (a % 2 ^ (k % 4)) 0 ≡ true → ld-of k a d ≡ loaded k a d
+unfolding loaded elem
+is-loaded k a d l h e = which k l (on-k k 0 (λ e. b8 (λ b. cond (bit b 7) 16777215 0 * 2 ^ 8 + b % 2 ^ 8) (sx 8) sx-8)) (on-k k 1 (b16 (λ b. cond (bit b 15) 65535 0 * 2 ^ 16 + b % 2 ^ 16) (sx 16) sx-16)) (on-k k 2 (λ e. refl)) (λ q. absurd (sym (ap (λ k. elem k (0 ∷ 1 ∷ 2 ∷ 4 ∷ 5 ∷ [])) q) ∙ h))
+    (on-k k 4 (λ e. b8 (λ b. 0 * 2 ^ 8 + b % 2 ^ 8) (λ b. b) zx-8)) (on-k k 5 (b16 (λ b. 0 * 2 ^ 16 + b % 2 ^ 16) (λ b. b) zx-16)) (λ q. absurd (sym (ap (λ k. elem k (0 ∷ 1 ∷ 2 ∷ 4 ∷ 5 ∷ [])) q) ∙ h)) (λ q. absurd (sym (ap (λ k. elem k (0 ∷ 1 ∷ 2 ∷ 4 ∷ 5 ∷ [])) q) ∙ h)) e
+  where
+    G : ℕ → Type 0
+    G k = eqb (a % 2 ^ (k % 4)) 0 ≡ true → ld-of k a d ≡ loaded k a d
+    on-k : (k j : ℕ) → G j → k ≡ j → eqb (a % 2 ^ (k % 4)) 0 ≡ true → ld-of k a d ≡ loaded k a d
+    on-k k j g q = std.Path.subst G (sym q) g
+    b8 : (f g : ℕ → ℕ) → ((b : ℕ) → b < 2 ^ 8 → f b ≡ g b) → f (ld-byte a d) ≡ g (d / 2 ^ (8 * (a % 4)) % 2 ^ 8)
+    b8 f g h = ap f (byte-is a d) ∙ h (d / 2 ^ (8 * (a % 4)) % 2 ^ 8) (native.Nat.mod-lt (d / 2 ^ (8 * (a % 4))) (omega))
+    b16 : (f g : ℕ → ℕ) → ((b : ℕ) → b < 2 ^ 16 → f b ≡ g b) → eqb (a % 2) 0 ≡ true → f (ld-half a d) ≡ g (d / 2 ^ (8 * (a % 4)) % 2 ^ 16)
+    b16 f g h e = ap f (half-is a d (Cond.same e)) ∙ h (d / 2 ^ (8 * (a % 4)) % 2 ^ 16) (native.Nat.mod-lt (d / 2 ^ (8 * (a % 4))) (omega))
+
+-- ---- the clock on which one retires
+
+pub port-is : (m E : ℕ → ℕ) → Sound m E → fire E ≡ true → is_load (inst E) || is_store (inst E) ≡ true → port E ≡ X E (rs1 (inst E))
+port-is m E s r h = let v = Say.fire-valid E s.clock.now r in
+    Say.mem-port E s.clock.now v (Cond.or-is (loads-is (inst E)) (stores-is (inst E)) ∙ h) (Cond.inl {a = fire E} r) ∙ X-rf E s.clock.i0 v (rs1 (inst E))
+pub load-class : (m E : ℕ → ℕ) → Sound m E → fire E ≡ true → Here m E → is_load (inst E) ≡ true → look' E ≡ step m (look E) (E Net.i_ddat % 2 ^ 32)
+unfolding look set
+load-class m E s r e k =
+    let f : Facts E = s.clock.now in let i : ℕ = inst E in let l : loads i ≡ true = loads-is i ∙ k in let a : is_load i || is_store i ≡ true = ap (λ b. b || is_store i) k in
+    let al : misaligned (look E) i ≡ false = aligned m E s r a in let c : cond (loads i) true (stores i) ≡ true = Cond.inl {a = loads i} l in
+    kept-csrs E f (Say.fire-no-trap E f r) (Cond.inr {a = cond (fire E) false true} (Cond.inr {a = core.Alu.base i} (Cond.inr {a = core.Alu.idle i} (Cond.inl c))))
+      (Say.pc-mem E f r c) (a-write E false f (Read.ld-writes E f r l) ∙ fun_ext (λ j. new (eqb (dest E) 0) refl (eqb j (dest E)) (X E j)))
+    ∙ sym (mem-word (look E) i (len E) (E Net.i_ddat % 2 ^ 32) (mem-legal i a) al ∙ exec-load (look E) i (len E) (E Net.i_ddat % 2 ^ 32) k) ∙ step-word m (look E) (E Net.i_ddat % 2 ^ 32) i (len E) e.it e.long
+  where
+    v-is : eqb (dest E) 0 ≡ false → value E ≡ loaded (f3 (inst E)) (eaddr (look E) (inst E)) (E Net.i_ddat % 2 ^ 32)
+    v-is n = let w : ℕ = inst E in let f : Facts E = s.clock.now in let l : loads w ≡ true = loads-is w ∙ k in let a : is_load w || is_store w ≡ true = ap (λ b. b || is_store w) k in
+      Say.ld-value E f (Read.ld-writes E f r l ∙ ap not n) l ∙ is-loaded (f3 w) (core.Alu.addr E) (E Net.i_ddat % 2 ^ 32) (native.Nat.mod-lt (w / 2 ^ 12) (omega)) (kind (eqb (opc w) 3) k) (let i = Cond.inl {b = stores w} l in un-not (eqb (core.Alu.addr E % 2 ^ (f3 w % 4)) 0) (sym (crook w (core.Alu.addr E) i) ∙ Say.fire-aligned E f r i))
+        ∙ ap (λ a. loaded (f3 w) a (E Net.i_ddat % 2 ^ 32)) (addr-is E (port-is m E s r a))
+      where
+        kind : (a : Bool) {b : Bool} → (a && b) ≡ true → b ≡ true
+        kind true h = h
+        kind false h = absurd h
+        un-not : (b : Bool) → not b ≡ false → b ≡ true
+        un-not true h = refl
+        un-not false h = sym h
+    new : (z : Bool) → eqb (dest E) 0 ≡ z → (q : Bool) (o : ℕ) → cond (q && not (false || z)) (value E) o ≡ cond (q && not z) (loaded (f3 (inst E)) (eaddr (look E) (inst E)) (E Net.i_ddat % 2 ^ 32)) o
+    new true e q o = grind
+    new false e false o = refl
+    new false e true o = v-is e
+pub store-class : (m E : ℕ → ℕ) → Sound m E → fire E ≡ true → Here m E → (ld : ℕ) → is_store (inst E) ≡ true → look' E ≡ step m (look E) ld
+unfolding look
+store-class m E s r e ld k =
+    let f : Facts E = s.clock.now in let i : ℕ = inst E in let l : stores i ≡ true = stores-is i ∙ k in let a : is_load i || is_store i ≡ true = or2 (is_load i) k in
+    let al : misaligned (look E) i ≡ false = aligned m E s r a in let c : cond (loads i) true (stores i) ≡ true = Cond.inr {a = loads i} l in
+    let o : eqb (opc i) 35 ≡ true = Cond.fst {b = ltb (f3 i) 3} l in
+    kept-csrs E f (Say.fire-no-trap E f r) (Cond.inr {a = cond (fire E) false true} (Cond.inr {a = core.Alu.base i} (Cond.inr {a = core.Alu.idle i} (Cond.inl c))))
+      (Say.pc-mem E f r c) (no-write E f (Say.st-silent E f r l))
+    ∙ sym (mem-word (look E) i (len E) ld (mem-legal i a) al ∙ exec-store (look E) i (len E) ld o) ∙ step-word m (look E) ld i (len E) e.it e.long
+  where
+    or2 : (a : Bool) {b : Bool} → b ≡ true → (a || b) ≡ true
+    or2 true h = refl
+    or2 false h = h

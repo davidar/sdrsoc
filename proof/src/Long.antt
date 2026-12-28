@@ -1,0 +1,210 @@
+-- SPDX-License-Identifier: MIT
+-- multiplication and division: 33 or 34 clocks in execute. What the unit's registers hold on each of them, and the clock on which the instruction retires.
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌, ◌<◌
+from native.Bool use eqb, ltb
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.Path use ap, fun_ext, refl, sym, ◌≡◌, ◌∙◌
+from core.Base use bit
+from core.Alu use acc, acc', div-at, div-at', divw, ev, fire, inst, mul-at, mul-at', muls, mulw, on-it, on-it', pc, port, port2, quo, quo', ra, ra', rb, rb', rev, rev', turned
+use core.Alu
+use core.Cond
+from core.Cond use absurd
+from core.Core use Clock, Here, Sound, X, X', X-later, X-rf, a-write, kept-csrs, len, look, look', no-write, one-digit
+from core.Exec use does-word, step-word, plain-word
+use core.Net
+use core.Read
+from core.Regs use Later, dest, on, value, writes
+from core.Rv32 use Cpu, W, exec, f3, f7, goto, is_load, is_mul, is_store, legal, muldiv, opc, rd, rs1, rs2, set, step
+use core.Say
+use core.Signs
+from core.Signs use Divs, Muls, factor, minus1, minus2, off, settled, turn
+from core.Steps use Facts
+from core.Sys use no-op
+
+abbrev lo : ℕ → ℕ
+lo x = x / 2 ^ 0 % 2 ^ 32
+pub record Works (E : ℕ → ℕ) : Type 0 where
+  pub fits : on-it E ≡ true → (X E (rs1 (inst E)) < 2 ^ 32) × (X E (rs2 (inst E)) < 2 ^ 32)
+  pub mulling : on-it E ≡ true → mulw (inst E) ≡ true → Muls (f3 (inst E)) (X E (rs1 (inst E))) (X E (rs2 (inst E))) (ra E) (rb E) (mul-at E) (acc E)
+  pub dividing : on-it E ≡ true → divw (inst E) ≡ true → Divs (f3 (inst E)) (X E (rs1 (inst E))) (X E (rs2 (inst E))) (lo (ra E)) (rb E) (div-at E) (lo (acc E)) (rev E) (quo E)
+-- the same of the values that the registers get on this clock
+record Works' (E : ℕ → ℕ) (w : ℕ) (x : ℕ → ℕ) : Type 0 where
+  fits' : on-it' E ≡ true → (x (rs1 w) < 2 ^ 32) × (x (rs2 w) < 2 ^ 32)
+  mulling' : on-it' E ≡ true → mulw w ≡ true → Muls (f3 w) (x (rs1 w)) (x (rs2 w)) (ra' E) (rb' E) (mul-at' E) (acc' E)
+  dividing' : on-it' E ≡ true → divw w ≡ true → Divs (f3 w) (x (rs1 w)) (x (rs2 w)) (lo (ra' E)) (rb' E) (div-at' E) (lo (acc' E)) (rev' E) (quo' E)
+
+is-false : (b : Bool) → cond b false true ≡ true → b ≡ false
+is-false true h = absurd h
+is-false false h = refl
+lt-of : {a b : ℕ} → ltb a b ≡ true → a < b
+lt-of h = grind
+up-one : (c : ℕ) → c < 32 → (c + 1) % 2 ^ 6 ≡ suc c
+up-one c l = omega
+Mul-ap : {k a b A A' B B' c c' S S' : ℕ} → A' ≡ A → B' ≡ B → c' ≡ c → S' ≡ S → Muls k a b A B c S → Muls k a b A' B' c' S'
+Mul-ap {k = k} {a = a} {b = b} {A = A} {A' = A'} {B = B} {B' = B'} {c = c} {c' = c'} {S = S} {S' = S'} p q r s h =
+    std.Path.subst (λ A. Muls k a b A B' c' S') (sym p) (std.Path.subst (λ B. Muls k a b A B c' S') (sym q) (std.Path.subst (λ c. Muls k a b A B c S') (sym r) (std.Path.subst (Muls k a b A B c) (sym s) h)))
+Div-ap : {k a b A A' B B' c c' R R' Q : ℕ} {t t' : Bool} → A' ≡ A → B' ≡ B → c' ≡ c → R' ≡ R → t' ≡ t → Divs k a b A B c R t Q → Divs k a b A' B' c' R' t' Q
+Div-ap {k = k} {a = a} {b = b} {A = A} {A' = A'} {B = B} {B' = B'} {c = c} {c' = c'} {R = R} {R' = R'} {Q = Q} {t = t} {t' = t'} p q r s u h =
+    std.Path.subst (λ A. Divs k a b A B' c' R' t' Q) (sym p) (std.Path.subst (λ B. Divs k a b A B c' R' t' Q) (sym q) (std.Path.subst (λ c. Divs k a b A B c R' t' Q) (sym r)
+      (std.Path.subst (λ R. Divs k a b A B c R t' Q) (sym s) (std.Path.subst (λ t. Divs k a b A B c R t Q) (sym u) h))))
+
+-- the clock that takes the operands
+taking : (m E : ℕ → ℕ) → Clock m E → on-it E ≡ false → Works' E (inst E) (X E)
+taking m E c n = record
+    { fits' = λ y. (std.Path.subst (λ v. v < 2 ^ 32) (pa y) (d32 (E Net.v_zz_RegFilePlugin_regFile_port0)), std.Path.subst (λ v. v < 2 ^ 32) (pb y) (d32 (E Net.v_zz_RegFilePlugin_regFile_port1)))
+    ; mulling' = λ y w. let q = Say.md-up-m E c.now (gone y) w in std.Path.subst (λ a. Muls k a (X E (rs2 i)) (ra' E) (rb' E) (mul-at' E) (acc' E)) (pa y) (std.Path.subst (λ b. Muls k (port E) b (ra' E) (rb' E) (mul-at' E) (acc' E)) (pb y)
+        (Mul-ap q.1.1 (Say.md-up-b E c.now y n) q.0 q.1.0 (core.Signs.mul-first k (port E) (port2 E))))
+    ; dividing' = λ y w. let q = Say.md-up-d E c.now (gone y) w in std.Path.subst (λ a. Divs k a (X E (rs2 i)) (lo (ra' E)) (rb' E) (div-at' E) (lo (acc' E)) (rev' E) (quo' E)) (pa y) (std.Path.subst (λ b. Divs k (port E) b (lo (ra' E)) (rb' E) (div-at' E) (lo (acc' E)) (rev' E) (quo' E)) (pb y)
+        (Div-ap q.1.1 (Say.md-up-b E c.now y n) q.0 q.1.0 (as-digit (turned E) (Say.md-up-r E c.now (gone y) w)) (core.Signs.div-first k (port E) (port2 E) (quo' E) (d32 (E Net.v_zz_RegFilePlugin_regFile_port0)) (d32 (E Net.v_zz_RegFilePlugin_regFile_port1))))) }
+  where
+    i : ℕ
+    i = inst E
+    k : ℕ
+    k = f3 i
+    d32 : (a : ℕ) → a % 2 ^ 32 < 2 ^ 32
+    d32 a = omega
+    gone : on-it' E ≡ true → cond (on-it' E) (cond (on-it E) false true) false ≡ true
+    gone y = Cond.both y (Cond.isnt n)
+    pa : on-it' E ≡ true → port E ≡ X E (rs1 i)
+    pa y = let u = Say.md-up E c.now y n in u.1.1.1.1.0 ∙ X-rf E c.i0 u.0 (rs1 i)
+    pb : on-it' E ≡ true → port2 E ≡ X E (rs2 i)
+    pb y = let u = Say.md-up E c.now y n in u.1.1.1.1.1 ∙ X-rf E c.i0 u.0 (rs2 i)
+    as-digit : (b : Bool) {v : ℕ} → v % 2 ^ 1 ≡ cond b 1 0 → eqb (v % 2) 1 ≡ b
+    as-digit true h = ap (λ v. eqb v 1) h
+    as-digit false h = ap (λ v. eqb v 1) h
+
+-- a clock that does one place
+going : (m E : ℕ → ℕ) → Clock m E → Works E → on-it E ≡ true → Works' E (inst E) (X E)
+going m E c s o = record
+    { fits' = λ _. s.fits o
+    ; mulling' = λ y w. let q = Say.md-mul E c.now (Cond.both o y) w in let l : mul-at E < 32 = lt-of q.0 in
+        Mul-ap q.1.1.0 (half (rb E) ∙ (refl)) (q.1.0 ∙ up-one (mul-at E) l) (q.1.1.1.1 ∙ tidy (acc E))
+          (std.Path.subst (λ B. Muls k a b (ra E) B (suc (mul-at E)) (core.Multiply.shifted (ra E) (rb E) (acc E))) (sym (q.1.1.1.0 ∙ half' (rb E) (b32 (E Net.v_execute_MulDivIterativePlugin_rs2)))) (core.Signs.mul-next k a b (ra E) (rb E) (mul-at E) (acc E) (s.fits o).0 (b65 (E Net.v_execute_MulDivIterativePlugin_accumulator)) l (s.mulling o w)))
+    ; dividing' = λ y w. place y w (eqb (div-at E) 32) refl }
+  where
+    i : ℕ
+    i = inst E
+    k : ℕ
+    k = f3 i
+    a : ℕ
+    a = X E (rs1 i)
+    b : ℕ
+    b = X E (rs2 i)
+    b32 : (a : ℕ) → a % 2 ^ 32 < 2 ^ 32
+    b32 a = omega
+    b65 : (a : ℕ) → a % 2 ^ 65 < 2 ^ 65
+    b65 a = omega
+    half : (v : ℕ) → rb' E ≡ rb' E
+    half v = refl
+    half' : (v : ℕ) → v < 2 ^ 32 → 0 * 2 ^ 31 + v / 2 ^ 1 % 2 ^ 31 % 2 ^ 31 ≡ v / 2
+    half' v l = omega
+    tidy : (s : ℕ) → ((s / 2 ^ 32 % 2 ^ 33 / 2 ^ 32 % 2 ^ 1 * 2 ^ 33 + s / 2 ^ 32 % 2 ^ 33 % 2 ^ 33) + cond (bit (rb E) 0) (ra E / 2 ^ 32 % 2 ^ 1 * 2 ^ 33 + ra E % 2 ^ 33) 0) % 2 ^ 34 * 2 ^ 31 + s / 2 ^ 1 % 2 ^ 31 % 2 ^ 31
+        ≡ core.Multiply.shifted (ra E) (rb E) s
+    tidy s = by (s / 2 ^ 32 % 2 ^ 33) (ra E) (rb E) (small1 (s / 2 ^ 32)) (small1 (E Net.v_execute_MulDivIterativePlugin_rs1))
+      where
+        small1 : (v : ℕ) → v % 2 ^ 33 < 2 ^ 33
+        small1 v = omega
+        by : (h a b : ℕ) → h < 2 ^ 33 → a < 2 ^ 33 → ((h / 2 ^ 32 % 2 ^ 1 * 2 ^ 33 + h % 2 ^ 33) + cond (bit b 0) (a / 2 ^ 32 % 2 ^ 1 * 2 ^ 33 + a % 2 ^ 33) 0) % 2 ^ 34 * 2 ^ 31 + s / 2 ^ 1 % 2 ^ 31 % 2 ^ 31
+            ≡ (h / 2 ^ 32 % 2 * 2 ^ 33 + h + cond (eqb (b % 2) 1) (a / 2 ^ 32 % 2 * 2 ^ 33 + a) 0) % 2 ^ 34 * 2 ^ 31 + s % 2 ^ 32 / 2
+        by h a b lh la = grind
+    place : on-it' E ≡ true → divw i ≡ true → (z : Bool) → eqb (div-at E) 32 ≡ z → Divs k a b (lo (ra' E)) (rb' E) (div-at' E) (lo (acc' E)) (rev' E) (quo' E)
+    place y w true e = let q = Say.md-div-last E c.now (Cond.both o y) w e in
+        core.Signs.div-over k a b (lo (ra' E)) (rb' E) (lo (acc' E)) (div-at' E) (rev' E) q.0 (quo' E)
+          (q.1 ∙ (unfold settled in refl) ∙ core.Signs.div-last k a b (lo (ra E)) (rb E) (lo (acc E)) (rev E) (quo E) (native.Nat.mod-lt (i / 2 ^ 12) (omega)) (Cond.snd {a = muls i} w) (s.fits o).0 (s.fits o).1
+              (std.Path.subst (λ c. Divs k a b (lo (ra E)) (rb E) c (lo (acc E)) (rev E) (quo E)) (Cond.same e) (s.dividing o w)))
+    place y w false e = zero? (eqb (rb E) 0) refl
+      where
+        l : div-at E < 32
+        l = less (div-at E) (Say.md-div-over E c.now (Cond.both o y) w) e
+          where
+            less : (c : ℕ) → ltb c 33 ≡ true → eqb c 32 ≡ false → c < 32
+            less c h n = grind
+        l' : ltb (div-at E) 32 ≡ true
+        l' = says (div-at E) l
+          where
+            says : (c : ℕ) → c < 32 → ltb c 32 ≡ true
+            says c h = grind
+        requo : {A B c R : ℕ} {t : Bool} {Q Q' : ℕ} → eqb c 33 ≡ false → Divs k a b A B c R t Q → Divs k a b A B c R t Q'
+        requo n h = record { early = h.early; late = λ e. absurd (sym n ∙ ap (λ c. eqb c 33) e) }
+        not-33 : (c : ℕ) → c < 32 → eqb (suc c) 33 ≡ false
+        not-33 c l = grind
+        zero? : (z : Bool) → eqb (rb E) 0 ≡ z → Divs k a b (lo (ra' E)) (rb' E) (div-at' E) (lo (acc' E)) (rev' E) (quo' E)
+        zero? true z = let q = Say.md-div-0 E c.now (Cond.both o y) w l' z (core.Signs.acc-low k a b (ra E) (rb E) (div-at E) (acc E) (rev E) (quo E) (s.fits o).0 l z (s.dividing o w)) in
+            Div-ap q.1.1.1.0 q.1.0 (q.0 ∙ up-one (div-at E) l) q.1.1.1.1 (one-digit q.1.1.0) (requo (not-33 (div-at E) l) (core.Signs.div-next-0 k a b (ra E) (rb E) (div-at E) (acc E) (rev E) (quo E) (s.fits o).0 l z (s.dividing o w)))
+        zero? false z = let q = Say.md-div E c.now (Cond.both o y) w l' (core.Signs.acc-less k a b (ra E) (rb E) (div-at E) (acc E) (rev E) (quo E) l z (s.dividing o w)) in
+            Div-ap q.1.1.1.0 q.1.0 (q.0 ∙ up-one (div-at E) l) q.1.1.1.1 (one-digit q.1.1.0) (requo (not-33 (div-at E) l) (core.Signs.div-next k a b (ra E) (rb E) (div-at E) (acc E) (rev E) (quo E) (s.fits o).0 (s.fits o).1 l z (s.dividing o w)))
+
+either-way : (m E : ℕ → ℕ) → Clock m E → Works E → Works' E (inst E) (X E)
+either-way m E c s = by (on-it E) refl
+  where
+    by : (b : Bool) → on-it E ≡ b → Works' E (inst E) (X E)
+    by true e = going m E c s e
+    by false e = taking m E c e
+-- execute holds the same instruction on the next clock, and no register has changed
+stays-put : (m E : ℕ → ℕ) → Clock m E → on-it' E ≡ true → (E Net.n_execute_INSTRUCTION % 2 ^ 32 ≡ inst E) × (fire E ≡ false)
+stays-put m E c y = by (on-it E) refl
+  where
+    by : (b : Bool) → on-it E ≡ b → (E Net.n_execute_INSTRUCTION % 2 ^ 32 ≡ inst E) × (fire E ≡ false)
+    by true o = let q = Say.md-run E c.now o y in (q.1.1, q.1.0)
+    by false o = let q = Say.md-up E c.now y o in (q.1.1.1.0, q.1.1.0)
+pub works-next : (m E E' : ℕ → ℕ) → Clock m E → Works E → Later E E' → Works E'
+works-next m E E' c s l = record
+    { fits = λ y. let v = back y in std.Path.subst (λ x. (x (rs1 (inst E')) < 2 ^ 32) × (x (rs2 (inst E')) < 2 ^ 32)) (sym (px v)) (std.Path.subst (λ w. (X E (rs1 w) < 2 ^ 32) × (X E (rs2 w) < 2 ^ 32)) (sym (pw v)) (t.fits' v))
+    ; mulling = λ y w. let v = back y in std.Path.subst (λ x. Muls (f3 (inst E')) (x (rs1 (inst E'))) (x (rs2 (inst E'))) (ra E') (rb E') (mul-at E') (acc E')) (sym (px v))
+        (std.Path.subst (λ w. Muls (f3 w) (X E (rs1 w)) (X E (rs2 w)) (ra E') (rb E') (mul-at E') (acc E')) (sym (pw v))
+          (Mul-ap l.l_execute_MulDivIterativePlugin_rs1 l.l_execute_MulDivIterativePlugin_rs2 l.l_execute_MulDivIterativePlugin_mul_counter_value l.l_execute_MulDivIterativePlugin_accumulator (t.mulling' v (ap mulw (sym (pw v)) ∙ w))))
+    ; dividing = λ y w. let v = back y in std.Path.subst (λ x. Divs (f3 (inst E')) (x (rs1 (inst E'))) (x (rs2 (inst E'))) (lo (ra E')) (rb E') (div-at E') (lo (acc E')) (rev E') (quo E')) (sym (px v))
+        (std.Path.subst (λ w. Divs (f3 w) (X E (rs1 w)) (X E (rs2 w)) (lo (ra E')) (rb E') (div-at E') (lo (acc E')) (rev E') (quo E')) (sym (pw v))
+          (std.Path.subst (Divs (f3 (inst E)) (X E (rs1 (inst E))) (X E (rs2 (inst E))) (lo (ra E')) (rb E') (div-at E') (lo (acc E')) (rev E')) (sym l.l_execute_MulDivIterativePlugin_div_result)
+            (Div-ap (ap lo l.l_execute_MulDivIterativePlugin_rs1) l.l_execute_MulDivIterativePlugin_rs2 l.l_execute_MulDivIterativePlugin_div_counter_value (ap lo l.l_execute_MulDivIterativePlugin_accumulator) (one-digit l.l_zz_execute_MulDivIterativePlugin_div_result_5)
+              (t.dividing' v (ap divw (sym (pw v)) ∙ w))))) }
+  where
+    t : Works' E (inst E) (X E)
+    t = either-way m E c s
+    back : on-it E' ≡ true → on-it' E ≡ true
+    back y = sym (one-digit l.l_execute_MulDivIterativePlugin_frontendOk) ∙ y
+    pw : on-it' E ≡ true → inst E' ≡ inst E
+    pw v = l.l_execute_INSTRUCTION ∙ (stays-put m E c v).0
+    px : on-it' E ≡ true → X E' ≡ X E
+    px v = X-later E E' l ∙ no-write E c.now (ap (λ f. cond f (on E Net.v_zz_lastStageRegFileWrite_valid) false) (stays-put m E c v).1)
+pub idle-works : (E : ℕ → ℕ) → on-it E ≡ false → Works E
+idle-works E n = record { fits = λ y. absurd (sym n ∙ y); mulling = λ y. absurd (sym n ∙ y); dividing = λ y. absurd (sym n ∙ y) }
+
+-- ---- the clock on which it retires
+
+exec-mul : (c : Cpu) (w len ld : ℕ) → is_mul w ≡ true → exec c w len ld ≡ goto (set c (rd w) (muldiv (f3 w) (c.x (rs1 w)) (c.x (rs2 w)))) ((c.pc + len) % W)
+unfolding exec core.Rv32.is_alu
+exec-mul c w len ld h = grind
+word-mul : (c : Cpu) (w len ld : ℕ) → is_mul w ≡ true → does-word c w len ld ≡ exec c w len ld
+word-mul c w len ld h = plain-word c w len ld (unfold legal in grind only (h)) (let o : eqb (opc w) 51 ≡ true = fst (eqb (opc w) 51) h in grind only (no-op w 51 o 3 refl, no-op w 51 o 35 refl))
+  where
+    fst : (a : Bool) {b : Bool} → (a && b) ≡ true → a ≡ true
+    fst true h = refl
+    fst false h = h
+pub mul-class : (m E : ℕ → ℕ) → Sound m E → Works E → fire E ≡ true → Here m E → (ld : ℕ) → is_mul (inst E) ≡ true → look' E ≡ step m (look E) ld
+unfolding look set
+mul-class m E s v r e ld h =
+    let f : Facts E = s.clock.now in let i : ℕ = inst E in let k : muls i ≡ true = as-cond (eqb (opc i) 51) h in
+    kept-csrs E f (Say.fire-no-trap E f r) (Cond.inr {a = cond (fire E) false true} (Cond.inr {a = core.Alu.base i} (Cond.inr {a = core.Alu.idle i} (Cond.inr {a = cond (core.Alu.loads i) true (core.Alu.stores i)} k))))
+      (Say.md-pc E f r k) (a-write E false f (Read.md-writes E f r k) ∙ fun_ext (λ j. new (eqb (dest E) 0) refl (eqb j (dest E)) (X E j)))
+    ∙ sym (word-mul (look E) i (len E) ld h ∙ exec-mul (look E) i (len E) ld h) ∙ step-word m (look E) ld i (len E) e.it e.long
+  where
+    as-cond : (a : Bool) {b : Bool} → (a && b) ≡ true → cond a b false ≡ true
+    as-cond true h = h
+    as-cond false h = h
+    M : ℕ
+    M = muldiv (f3 (inst E)) (X E (rs1 (inst E))) (X E (rs2 (inst E)))
+    k8 : f3 (inst E) < 8
+    k8 = native.Nat.mod-lt (inst E / 2 ^ 12) (omega)
+    v-is : writes E ≡ true → (z : Bool) → bit (f3 (inst E)) 2 ≡ z → value E ≡ M
+    v-is w true z = let q = Say.md-div-end E s.clock.now w (Cond.both (as-cond (eqb (opc (inst E)) 51) h) z) in q.1.1 ∙ (v.dividing q.0 (Cond.both (as-cond (eqb (opc (inst E)) 51) h) z)).late q.1.0
+    v-is w false z = let y : mulw (inst E) ≡ true = Cond.both (as-cond (eqb (opc (inst E)) 51) h) (Cond.isnt z) in let q = Say.md-mul-end E s.clock.now w y in
+        q.1.1 ∙ core.Signs.mul-last (f3 (inst E)) (X E (rs1 (inst E))) (X E (rs2 (inst E))) (ra E) (rb E) (acc E) k8 z (v.fits q.0).0 (v.fits q.0).1 (b65 (E Net.v_execute_MulDivIterativePlugin_accumulator))
+          (std.Path.subst (λ c. Muls (f3 (inst E)) (X E (rs1 (inst E))) (X E (rs2 (inst E))) (ra E) (rb E) c (acc E)) q.1.0 (v.mulling q.0 y))
+      where
+        b65 : (a : ℕ) → a % 2 ^ 65 < 2 ^ 65
+        b65 a = omega
+    new : (z : Bool) → eqb (dest E) 0 ≡ z → (q : Bool) (o : ℕ) → cond (q && not (false || z)) (value E) o ≡ cond (q && not z) M o
+    new true e q o = grind
+    new false e false o = refl
+    new false e true o = v-is (Read.md-writes E s.clock.now r (as-cond (eqb (opc (inst E)) 51) h) ∙ ap not e) (bit (f3 (inst E)) 2) refl

@@ -1,0 +1,254 @@
+-- SPDX-License-Identifier: MIT
+-- The data bus: every request the core makes is the load or store of an instruction of the program, once and in the program's order.
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌, ◌<◌
+from native.Bool use eqb, ltb
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Path use ap, refl, sym, ◌≡◌, ◌∙◌
+from core.Base use bit
+from core.Alu use acked, addr, asking, began, crooked, ev, exc, fire, inst, intr, loads, pc, port, sent, sent', stores, trapped
+use core.Alu
+use core.Cond
+from core.Cond use absurd, which
+from core.Classes use loads-is, stores-is
+from core.Core use Halves, Here, Sound, X, X-rf, addr-is, aligned, crook, here, look
+from core.Exec use due, mem-legal, unlawful
+from core.Implements use Ev, one, still, taken
+from core.Mem use four, port-is
+use core.Net
+from core.Regs use Later, on
+from core.Rv32 use Act, Cpu, act, eaddr, f3, fetch, is_load, is_store, legal, load, misaligned, none, reserved, opc, rs1, rs2, store
+use core.Say
+from core.Steps use Facts
+
+-- ---- the statement's words
+
+-- what a request says: a write?, which word, which of its four bytes, and what is written there (0 elsewhere, and for a read)
+pub record Req : Type 0 where
+  pub write : Bool
+  pub word : ℕ
+  pub lanes : ℕ
+  pub bytes : ℕ
+abbrev pub on-lanes : ℕ → ℕ → ℕ
+on-lanes l d = cond (bit l 0) (d % 2 ^ 8) 0 + cond (bit l 1) (d / 2 ^ 8 % 2 ^ 8 * 2 ^ 8) 0 + cond (bit l 2) (d / 2 ^ 16 % 2 ^ 8 * 2 ^ 16) 0 + cond (bit l 3) (d / 2 ^ 24 % 2 ^ 8 * 2 ^ 24) 0
+-- the request on the pins
+unfoldable pub seen : (ℕ → ℕ) → Req
+seen E = let l : ℕ = E Net.w_dsel % 2 ^ 4 in
+    record { write = on E Net.w_dwe; word = E Net.w_dadr % 2 ^ 30; lanes = l; bytes = cond (on E Net.w_dwe) (on-lanes l (E Net.w_ddatw % 2 ^ 32)) 0 }
+-- the request that stands for what an instruction asks of the memory. This core reads the whole word for every load
+unfoldable pub wired : Act → List Req
+wired none = []
+wired (load a n) = record { write = false; word = a / 4; lanes = 15; bytes = 0 } ∷ []
+wired (store a n v) = record { write = true; word = a / 4; lanes = (2 ^ n - 1) * 2 ^ (a % 4); bytes = v * 2 ^ (8 * (a % 4)) } ∷ []
+-- what the instruction at the pc asks for, if it does not trap
+unfoldable pub asks : (ℕ → ℕ) → Cpu → List Req
+asks m c = let w : ℕ = (fetch m c.pc).0 in cond (legal w && not (misaligned c w)) (wired (act c w)) []
+-- what the program asks for on a clock that does e
+unfoldable pub done : (ℕ → ℕ) → Ev → Cpu → List Req
+done m still c = []
+done m (one ld) c = asks m c
+done m (taken k) c = []
+-- a request goes out between a clock and the next
+unfoldable pub begun : (ℕ → ℕ) → (ℕ → ℕ) → List Req
+begun E E' = cond (asking E') (cond (asking E) [] (seen E' ∷ [])) []
+-- the request of a load that has asked and has not retired
+unfoldable pub owed : (ℕ → ℕ) → List Req
+owed E = cond (sent E) (seen E ∷ []) []
+
+-- ---- the pins, from the registers behind them
+
+lanes-at : ℕ → ℕ → ℕ                            -- the byte lanes of an access of size z at a place k in the word; at address a
+lanes-at z k = let s : ℕ = cond (eqb z 0) 1 (cond (eqb z 1) 3 15) in
+    cond (eqb k 0) s (cond (eqb k 1) (s / 2 ^ 0 % 2 ^ 3 * 2 ^ 1 + 0 % 2 ^ 1) (cond (eqb k 2) (s / 2 ^ 0 % 2 ^ 2 * 2 ^ 2 + 0 % 2 ^ 2) (s / 2 ^ 0 % 2 ^ 1 * 2 ^ 3 + 0 % 2 ^ 3)))
+shape : ℕ → ℕ → ℕ
+shape z a = lanes-at z (a / 2 ^ 0 % 2 ^ 2)
+from-regs : Bool → ℕ → ℕ → ℕ → Req
+from-regs w a z d = let l : ℕ = cond w (shape z a) 15 in record { write = w; word = a / 2 ^ 2 % 2 ^ 30; lanes = l; bytes = cond w (on-lanes l d) 0 }
+regs' : (ℕ → ℕ) → Req                           -- of the next clock
+regs' E = from-regs (on E Net.n_dwe) (E Net.n_dBus_cmd_halfPipe_payload_address % 2 ^ 32) (E Net.n_dBus_cmd_halfPipe_payload_size % 2 ^ 2) (E Net.n_ddatw % 2 ^ 32)
+pins : (E : ℕ → ℕ) → Facts E → seen E ≡ from-regs (on E Net.w_dwe) (E Net.v_dBus_cmd_halfPipe_payload_address % 2 ^ 32) (E Net.v_dBus_cmd_halfPipe_payload_size % 2 ^ 2) (E Net.w_ddatw % 2 ^ 32)
+unfolding seen from-regs shape lanes-at
+pins E f = let w : Bool = on E Net.w_dwe in let d : ℕ = E Net.w_ddatw % 2 ^ 32 in
+    ap (λ a. record { write = w; word = a; lanes = E Net.w_dsel % 2 ^ 4; bytes = cond w (on-lanes (E Net.w_dsel % 2 ^ 4) d) 0 }) (Say.bus-word E f)
+      ∙ ap (λ l. record { write = w; word = E Net.v_dBus_cmd_halfPipe_payload_address % 2 ^ 32 / 2 ^ 2 % 2 ^ 30; lanes = l; bytes = cond w (on-lanes l d) 0 }) (Say.bus-lanes E f)
+regs-same : {w w' : Bool} {a a' z z' d d' : ℕ} → w ≡ w' → a ≡ a' → z ≡ z' → d ≡ d' → from-regs w a z d ≡ from-regs w' a' z' d'
+regs-same {w = w} {w' = w'} {a = a} {a' = a'} {z = z} {z' = z'} {d = d} p q r s = ap (λ w. from-regs w a z d) p ∙ ap (λ a. from-regs w' a z d) q ∙ ap (λ z. from-regs w' a' z d) r ∙ ap (from-regs w' a' z') s
+bit-of : {a b : ℕ} → a % 2 ^ 1 ≡ b % 2 ^ 1 → eqb (a % 2) 1 ≡ eqb (b % 2) 1
+bit-of p = ap (λ v. eqb v 1) p
+seen-next : (E E' : ℕ → ℕ) → Facts E' → Later E E' → seen E' ≡ regs' E
+unfolding regs'
+seen-next E E' f l = pins E' f ∙ regs-same (bit-of l.l_dwe) l.l_dBus_cmd_halfPipe_payload_address l.l_dBus_cmd_halfPipe_payload_size l.l_ddatw
+
+-- ---- a request stands until it is answered, and one answer ends it
+
+pub held : (E E' : ℕ → ℕ) → Facts E → Facts E' → Later E E' → asking E ≡ true → acked E ≡ false → (asking E' ≡ true) × (seen E' ≡ seen E)
+unfolding regs'
+held E E' f f' l a n = let h = Say.bus-held E f a n in
+    (bit-of l.l_dcyc ∙ h.0, seen-next E E' f' l ∙ regs-same (bit-of h.1.0) h.1.1.0 h.1.1.1.0 h.1.1.1.1 ∙ sym (pins E f))
+pub ended : (E E' : ℕ → ℕ) → Facts E → Later E E' → asking E ≡ true → acked E ≡ true → asking E' ≡ false
+ended E E' f l a y = bit-of l.l_dcyc ∙ Say.bus-ends E f a y
+
+-- ---- a load's request, a store's
+
+read-is : (z d a n : ℕ) → a < 2 ^ 32 → from-regs false a z d ∷ [] ≡ wired (load a n)
+unfolding from-regs wired
+read-is z d a n l = ap (λ w. record { write = false; word = w; lanes = 15; bytes = 0 } ∷ []) (omega)
+rep : ℕ → ℕ → ℕ
+rep k v = cond (eqb k 0) (((v / 2 ^ 0 % 2 ^ 8 * 2 ^ 8 + v / 2 ^ 0 % 2 ^ 8 % 2 ^ 8) * 2 ^ 8 + v / 2 ^ 0 % 2 ^ 8 % 2 ^ 8) * 2 ^ 8 + v / 2 ^ 0 % 2 ^ 8 % 2 ^ 8) (cond (eqb k 1) (v / 2 ^ 0 % 2 ^ 16 * 2 ^ 16 + v / 2 ^ 0 % 2 ^ 16 % 2 ^ 16) v)
+write' : ℕ → ℕ → ℕ → List Req
+write' a l d = record { write = true; word = a; lanes = l; bytes = d } ∷ []
+req : {w l l' d d' a : ℕ} → a ≡ w → l ≡ l' → d ≡ d' → write' a l d ≡ write' w l' d'
+req {w = w} {l = l} {l' = l'} {d = d} p q r = ap (λ a. write' a l d) p ∙ ap (λ l. write' w l d) q ∙ ap (write' w l') r
+-- a store of 2^k bytes at place j of the word, by the size k and j
+Placed : ℕ → ℕ → ℕ → Type 0
+Placed v k j = eqb (j % 2 ^ k) 0 ≡ true → (lanes-at k j ≡ (2 ^ 2 ^ k - 1) * 2 ^ j) × (on-lanes (lanes-at k j) (rep k v) ≡ v % 2 ^ (8 * 2 ^ k) * 2 ^ (8 * j))
+placed : (v k j : ℕ) → v < 2 ^ 32 → k < 3 → j < 4 → Placed v k j
+unfolding Placed lanes-at rep
+placed v k j lv lk lj = four k (omega) (λ p. to-k 0 p (four j lj (λ q. to-j 0 0 q (λ e. (refl, omega))) (λ q. to-j 0 1 q (λ e. (refl, omega))) (λ q. to-j 0 2 q (λ e. (refl, omega))) (λ q. to-j 0 3 q (λ e. (refl, omega)))))
+    (λ p. to-k 1 p (four j lj (λ q. to-j 1 0 q (λ e. (refl, omega))) (λ q. to-j 1 1 q (λ e. absurd e)) (λ q. to-j 1 2 q (λ e. (refl, omega))) (λ q. to-j 1 3 q (λ e. absurd e))))
+    (λ p. to-k 2 p (four j lj (λ q. to-j 2 0 q (λ e. (refl, omega))) (λ q. to-j 2 1 q (λ e. absurd e)) (λ q. to-j 2 2 q (λ e. absurd e)) (λ q. to-j 2 3 q (λ e. absurd e)))) (λ p. absurd (grind))
+  where
+    to-k : (n : ℕ) → k ≡ n → Placed v n j → Placed v k j
+    to-k n p h = std.Path.subst (λ k. Placed v k j) (sym p) h
+    to-j : (k n : ℕ) → j ≡ n → Placed v k n → Placed v k j
+    to-j k n p h = std.Path.subst (Placed v k) (sym p) h
+write-is : (k v a : ℕ) → k < 3 → v < 2 ^ 32 → a < 2 ^ 32 → eqb (a % 2 ^ k) 0 ≡ true → from-regs true a k (rep k v) ∷ [] ≡ wired (store a (2 ^ k) (v % 2 ^ (8 * 2 ^ k)))
+unfolding from-regs wired shape write' Placed
+write-is k v a lk lv la e = let q : a / 2 ^ 0 % 2 ^ 2 ≡ a % 4 = omega in
+    let p : Placed v k (a % 4) = placed v k (a % 4) lv lk (native.Nat.mod-lt a (omega)) in let r = p (deep k lk ∙ e) in
+    req (omega) (ap (lanes-at k) q ∙ r.0) (ap (λ j. on-lanes (lanes-at k j) (rep k v)) q ∙ r.1)
+  where
+    deep : (k : ℕ) → k < 3 → eqb (a % 4 % 2 ^ k) 0 ≡ eqb (a % 2 ^ k) 0
+    deep k l = four k (omega) (λ p. at-k k 0 p (omega)) (λ p. at-k k 1 p (omega)) (λ p. at-k k 2 p (omega)) (λ p. absurd (grind))
+      where
+        at-k : (k n : ℕ) → k ≡ n → a % 4 % 2 ^ n ≡ a % 2 ^ n → eqb (a % 4 % 2 ^ k) 0 ≡ eqb (a % 2 ^ k) 0
+        at-k k n p h = std.Path.subst (λ k. eqb (a % 4 % 2 ^ k) 0 ≡ eqb (a % 2 ^ k) 0) (sym p) (ap (λ v. eqb v 0) h)
+
+-- ---- what each clock does to the requests
+
+none-asked : (m : ℕ → ℕ) (c : Cpu) (k : ℕ) → due c (fetch m c.pc).0 k ≡ true → asks m c ≡ []
+unfolding asks due
+none-asked m c k h = let w : ℕ = (fetch m c.pc).0 in ap (λ b. cond b (wired (act c w)) []) (no (legal w) (misaligned c w) h)
+  where
+    no : (l a : Bool) {p q : Bool} → (not l && p) || (a && q) ≡ true → (l && not a) ≡ false
+    no false a h = refl
+    no true true h = refl
+    no true false h = absurd h
+asks-as : (m E : ℕ → ℕ) → Here m E → legal (inst E) ≡ true → misaligned (look E) (inst E) ≡ false → asks m (look E) ≡ wired (act (look E) (inst E))
+unfolding asks
+asks-as m E e l a = ap (λ w. cond (legal w && not (misaligned (look E) w)) (wired (act (look E) w)) []) (sym (unfold look in e.it))
+    ∙ ap (λ b. cond (b && not (misaligned (look E) (inst E))) (wired (act (look E) (inst E))) []) l ∙ ap (λ b. cond (not b) (wired (act (look E) (inst E))) []) a
+
+-- before ++ now ≡ asked ++ after, by three flags
+Line : Req → Req → Bool → Bool → Bool → List Req → Type 0
+Line x y s b t d = cond s (x ∷ []) [] ++ cond b (y ∷ []) [] ≡ d ++ cond t (y ∷ []) []
+fill : {x y : Req} {s s' b b' t t' : Bool} {d d' : List Req} → s ≡ s' → b ≡ b' → t ≡ t' → d ≡ d' → Line x y s' b' t' d' → Line x y s b t d
+fill {x} {y} {s = s} {s' = s'} {b = b} {b' = b'} {t = t} {t' = t'} {d = d} {d' = d'} p q r u h = std.Path.subst (λ s. Line x y s b t d) (sym p) (std.Path.subst (λ b. Line x y s' b t d) (sym q)
+    (std.Path.subst (λ t. Line x y s' b' t d) (sym r) (std.Path.subst (Line x y s' b' t') (sym u) h)))
+begun-is : (E E' : ℕ → ℕ) → Later E E' → begun E E' ≡ cond (began E) (seen E' ∷ []) []
+unfolding begun
+begun-is E E' l = ap (λ a. cond a (cond (asking E) [] (seen E' ∷ [])) []) (bit-of l.l_dcyc) ∙ by (on E Net.n_dcyc) (asking E)
+  where
+    by : (a b : Bool) {z : List Req} → cond a (cond b [] z) [] ≡ cond (cond a (cond b false true) false) z []
+    by true true = refl
+    by true false = refl
+    by false b = refl
+ld-req : (m E : ℕ → ℕ) → Sound m E → fire E ≡ true → is_load (inst E) ≡ true → wired (act (look E) (inst E)) ≡ seen E ∷ []
+unfolding act
+ld-req m E s r k = let f : Facts E = s.clock.now in let w : ℕ = inst E in let g = Say.ld-done E f r (loads-is w ∙ k) in let h = Say.sent-is E f g.0 in
+    let a : Alu.addr E ≡ eaddr (look E) w = addr-is E (port-is m E s r (ap (λ b. b || is_store w) k)) in
+    ap (λ b. wired (cond b (load (eaddr (look E) w) (2 ^ (f3 w % 4))) (cond (is_store w) (store (eaddr (look E) w) (2 ^ f3 w) ((look E).x (rs2 w) % 2 ^ (8 * 2 ^ f3 w))) none))) k
+      ∙ sym (read-is (E Net.v_dBus_cmd_halfPipe_payload_size % 2 ^ 2) (E Net.w_ddatw % 2 ^ 32) (eaddr (look E) w) (2 ^ (f3 w % 4)) (native.Nat.mod-lt ((look E).x (rs1 w) + cond (bit w 5) (core.Rv32.imm_s w) (core.Rv32.imm_i w)) (omega)))
+      ∙ ap (λ q. q ∷ []) (sym (pins E f ∙ regs-same h.1.0 (h.1.1 ∙ a) refl refl))
+less : {a b : ℕ} → ltb a b ≡ true → a < b
+less h = grind
+st-req : (m E : ℕ → ℕ) → Sound m E → fire E ≡ true → is_load (inst E) ≡ false → is_store (inst E) ≡ true → wired (act (look E) (inst E)) ≡ regs' E ∷ []
+unfolding regs' act look rep
+st-req m E s r n k = let f : Facts E = s.clock.now in let w : ℕ = inst E in let l : stores w ≡ true = stores-is w ∙ k in let h = Say.st-asks E f r l in
+    let o : is_load w || is_store w ≡ true = ap (λ b. b || is_store w) n ∙ k in
+    let c : cond (loads w) true (stores w) ≡ true = Cond.inr {a = loads w} l in let a : Alu.addr E ≡ eaddr (look E) w = addr-is E (port-is m E s r o) in
+    let v : ℕ = E Net.v_zz_RegFilePlugin_regFile_port1 % 2 ^ 32 in let u : f3 w < 3 = less (Cond.snd {a = eqb (opc w) 35} l) in
+    let vq : v ≡ X E (rs2 w) = Say.st-port E f r l ∙ X-rf E s.clock.i0 (Say.fire-valid E f r) (rs2 w) in let z : w / 2 ^ 12 % 2 ^ 2 ≡ f3 w = low (w / 2 ^ 12) u in
+    let al : eqb (eaddr (look E) w % 2 ^ f3 w) 0 ≡ true = whole (f3 w) u (eaddr (look E) w) (no-not (eqb (eaddr (look E) w % 2 ^ (f3 w % 4)) 0) (sym (ap (λ a. not (eqb (a % 2 ^ (f3 w % 4)) 0)) a) ∙ sym (crook w (Alu.addr E) c) ∙ Say.fire-aligned E f r c)) in
+    ap (λ b. wired (cond b (load (eaddr (look E) w) (2 ^ (f3 w % 4))) (cond (is_store w) (store (eaddr (look E) w) (2 ^ f3 w) (X E (rs2 w) % 2 ^ (8 * 2 ^ f3 w))) none))) n
+      ∙ ap (λ b. wired (cond b (store (eaddr (look E) w) (2 ^ f3 w) (X E (rs2 w) % 2 ^ (8 * 2 ^ f3 w))) none)) k
+      ∙ ap (λ v. wired (store (eaddr (look E) w) (2 ^ f3 w) (v % 2 ^ (8 * 2 ^ f3 w)))) (sym vq)
+      ∙ sym (write-is (f3 w) v (eaddr (look E) w) u (native.Nat.mod-lt (E Net.v_zz_RegFilePlugin_regFile_port1) (omega)) (native.Nat.mod-lt ((look E).x (rs1 w) + cond (bit w 5) (core.Rv32.imm_s w) (core.Rv32.imm_i w)) (omega)) al)
+      ∙ ap (λ q. q ∷ []) (sym (regs-same h.1.1.0 (h.1.1.1.0 ∙ a) (h.1.1.1.1.0 ∙ z) (h.1.1.1.1.1 ∙ ap (λ k. rep k v) z)))
+  where
+    low : (a : ℕ) → a % 2 ^ 3 < 3 → a % 2 ^ 2 ≡ a % 2 ^ 3
+    low a l = omega
+    no-not : (b : Bool) → not b ≡ false → b ≡ true
+    no-not true h = refl
+    no-not false h = sym h
+    whole : (k : ℕ) → k < 3 → (a : ℕ) → eqb (a % 2 ^ (k % 4)) 0 ≡ true → eqb (a % 2 ^ k) 0 ≡ true
+    whole k l a h = ap (λ j. eqb (a % 2 ^ j) 0) (sym (mod4 k l)) ∙ h
+      where
+        mod4 : (k : ℕ) → k < 3 → k % 4 ≡ k
+        mod4 k l = omega
+pub per-clock : (m E E' : ℕ → ℕ) → Halves m → Sound m E → Facts E' → Later E E' → reserved (m ((look E).pc / 2)) ≡ false → (j ld : ℕ)
+    → owed E ++ begun E E' ≡ done m (cond (intr E) (taken j) (cond (cond (fire E) true (exc E)) (one ld) still)) (look E) ++ owed E'
+unfolding owed Line
+per-clock m E E' h s f' l q j ld = ap (λ b. cond (sent E) (seen E ∷ []) [] ++ b) (begun-is E E' l) ∙ line ∙ ap (λ b. done m ev' (look E) ++ cond b (seen E' ∷ []) []) (sym (bit-of l.l_zz_dBus_cmd_valid))
+  where
+    f : Facts E
+    f = s.clock.now
+    at-pc : reserved (m (pc E / 2)) ≡ false
+    at-pc = unfold look in q
+    ev' : Ev
+    ev' = cond (intr E) (taken j) (cond (cond (fire E) true (exc E)) (one ld) still)
+    G : Bool → Bool → Bool → Type 0
+    G i r x = Line (seen E) (seen E') (sent E) (began E) (sent' E) (done m (cond i (taken j) (cond (cond r true x) (one ld) still)) (look E))
+    calm : trapped E ≡ true → {d : List Req} → d ≡ [] → Line (seen E) (seen E') (sent E) (began E) (sent' E) d
+    calm t e = let c = Say.ld-calm E f t in fill c.0 c.1.0 c.1.1 e (unfold Line in refl)
+    line : G (intr E) (fire E) (exc E)
+    line = by (intr E) (fire E) (exc E) refl refl refl
+      where
+        w : ℕ
+        w = inst E
+        quiet : fire E ≡ false → exc E ≡ false → intr E ≡ false → (b t' : Bool) → began E ≡ b → sent E ≡ t' → Line (seen E) (seen E') (sent E) (began E) (sent' E) []
+        quiet r x i true t' p u = let a = Say.ld-asks E f p r in fill {x = seen E} {y = seen E'} {d = []} {d' = []} a.1.1.1.0 p a.1.1.1.1.0 refl (unfold Line in refl)
+        quiet r x i false false p u = fill {x = seen E} {y = seen E'} {d = []} {d' = []} u p (sym (bit-of (sym (Say.ld-waits E f r p))) ∙ u) refl (unfold Line in refl)
+        quiet r x i false true p u = let d = Say.sent-is E f u in let y : acked E ≡ false = un-acked (acked E) refl d.0 in
+            fill {x = seen E} {y = seen E'} {d = []} {d' = []} u p (sym (bit-of (sym (Say.ld-waits E f r p))) ∙ u) refl (unfold Line in ap (λ q. q ∷ []) (sym (held E E' f f' l d.0 y).1))
+          where
+            other : (a : Bool) {b : Bool} → cond a true b ≡ true → a ≡ false → b ≡ true
+            other true h e = absurd (sym e)
+            other false h e = h
+            un-acked : (y : Bool) → acked E ≡ y → asking E ≡ true → acked E ≡ false
+            un-acked false e a = e
+            un-acked true e a = absurd (sym (Say.bus-ends E f a e) ∙ other (fire E) (Say.ld-stays E f u) r)
+        retire : fire E ≡ true → Line (seen E) (seen E') (sent E) (began E) (sent' E) (asks m (look E))
+        retire r = kinds (is_load w) (is_store w) refl refl
+          where
+            e : Here m E
+            e = here m E h s r at-pc
+            over : sent' E ≡ false
+            over = Say.sent-over E f r
+            legal-e : legal w ≡ true
+            legal-e = sym (core.Classes.lawful-is w) ∙ Say.fire-legal E f r
+            not-crooked : (b : Bool) → is_load w || is_store w ≡ b → misaligned (look E) w ≡ false
+            not-crooked true p = aligned m E s r p
+            not-crooked false p = unfold misaligned in ap (λ b. b && not (eqb (eaddr (look E) w % 2 ^ (f3 w % 4)) 0)) p
+            these : asks m (look E) ≡ wired (act (look E) w)
+            these = asks-as m E e legal-e (not-crooked (is_load w || is_store w) refl)
+            kinds : (a b : Bool) → is_load w ≡ a → is_store w ≡ b → Line (seen E) (seen E') (sent E) (began E) (sent' E) (asks m (look E))
+            kinds true b p o = let g = Say.ld-done E f r (loads-is w ∙ p) in fill g.0 g.1.1 over (these ∙ ld-req m E s r p) (unfold Line in refl)
+            kinds false true p o = let g = Say.st-asks E f r (stores-is w ∙ o) in fill g.1.0 g.0 over (these ∙ st-req m E s r p o ∙ ap (λ q. q ∷ []) (sym (seen-next E E' f' l))) (unfold Line in refl)
+            kinds false false p o = let g = Say.no-ask E f r (Cond.or-is (loads-is w ∙ p) (stores-is w ∙ o)) in fill g.1 g.0 over (these ∙ nothing-asked p o) (unfold Line in refl)
+              where
+                nothing-asked : is_load w ≡ false → is_store w ≡ false → wired (act (look E) w) ≡ []
+                nothing-asked p o = unfold act wired in ap (λ b. wired (cond b (load (eaddr (look E) w) (2 ^ (f3 w % 4))) (cond (is_store w) (store (eaddr (look E) w) (2 ^ f3 w) ((look E).x (rs2 w) % 2 ^ (8 * 2 ^ f3 w))) none))) p
+                  ∙ ap (λ b. wired (cond b (store (eaddr (look E) w) (2 ^ f3 w) ((look E).x (rs2 w) % 2 ^ (8 * 2 ^ f3 w))) none)) o
+        by : (i r x : Bool) → intr E ≡ i → fire E ≡ r → exc E ≡ x → G i r x
+        by true r x p u z = calm (Cond.inr {a = exc E} p) (unfold done in refl)
+        by false true x p u z = unfold done in retire u
+        by false false true p u z = calm (Cond.inl {b = intr E} z) (unfold done in none-asked m (look E) (Alu.code E) (unfold look in s.waits-e (Cond.inr {a = Alu.exe E} z) at-pc))
+        by false false false p u z = unfold done in quiet u z p (began E) (sent E) refl refl
+
+-- a load retires on the answer to its own request
+pub answered : (m E : ℕ → ℕ) → Halves m → Sound m E → reserved (m ((look E).pc / 2)) ≡ false → fire E ≡ true → is_load (fetch m (look E).pc).0 ≡ true
+    → (asking E ≡ true) × ((acked E ≡ true) × (seen E ∷ [] ≡ asks m (look E)))
+answered m E h s q r k = let e : Here m E = here m E h s r (unfold look in q) in let f : Facts E = s.clock.now in let w : ℕ = inst E in
+    let k' : is_load w ≡ true = ap is_load e.it ∙ (unfold look in k) in let g = Say.ld-done E f r (loads-is w ∙ k') in
+    ((Say.sent-is E f g.0).0, (g.1.0, sym (asks-as m E e (sym (core.Classes.lawful-is w) ∙ Say.fire-legal E f r) (aligned m E s r (ap (λ b. b || is_store w) k')) ∙ ld-req m E s r k')))

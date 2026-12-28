@@ -1,0 +1,23 @@
+-- SPDX-License-Identifier: MIT
+-- What "this machine runs RV32IMC programs" says, for any clocked machine and any way of reading an instruction-set state off it.
+from Prim.Native.Nat use suc, ℕ
+from std.Path use ◌≡◌
+from core.Rv32 use Cpu, interrupt, step
+
+-- what one clock does for the program: nothing, one instruction (executed or trapped; the number is the data memory's answer), or
+-- interrupt k taken in front of the next instruction
+pub data Ev : Type 0 where
+  still : Ev
+  one : ℕ → Ev
+  taken : ℕ → Ev
+
+unfoldable pub does : (ℕ → ℕ) → Ev → Cpu → Cpu
+does m still c = c
+does m (one ld) c = step m c ld
+does m (taken k) c = interrupt c k
+
+-- s n is the machine's state after n clocks, i n its inputs on clock n. `Ok` is what is assumed of a run: reset on the first clock and
+-- not after it, and the memory contract. `In`: the instructions the theorem speaks of.
+abbrev pub Implements : (S I : Type 0) → (S → Cpu) → (S → I → Ev) → ((ℕ → S) → (ℕ → I) → (ℕ → ℕ) → Type 0) → ((ℕ → ℕ) → Cpu → Type 0) → Type 0
+Implements S I view ev Ok In = (s : ℕ → S) (i : ℕ → I) (m : ℕ → ℕ) → Ok s i m → (n : ℕ) → In m (view (s (suc n)))
+    → view (s (suc (suc n))) ≡ does m (ev (s (suc n)) (i (suc n))) (view (s (suc n)))

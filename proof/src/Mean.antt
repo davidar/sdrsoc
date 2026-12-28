@@ -1,0 +1,119 @@
+-- SPDX-License-Identifier: MIT
+-- What a clause says, as a proposition one can read: conditions as Bool, words as numbers. `means` computes at the numerals of a clause.
+from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+from native.Bool use eqb, ltb
+from std.Bool use Bool, cond, false, not, true
+from std.List use List, [], ◌∷◌
+from std.Path use ap, refl, ◌≡◌, ◌∙◌
+from sat.Sat.Circuit use Node, add, band, bnot, bor, bxor, concat, const, eq, eval, evals, input, ite, nval, set, slice, sub, ult
+from sat.Sat.Seq use nlen
+from core.Base use bit
+from core.Cut use Cl, val
+from core.Sim use aval, aval-ok
+
+-- a node as a condition: is it not 0; as a word: its value. e, t: the nodes before it
+unfoldable pub tval : (ℕ → ℕ) → (ℕ → ℕ) → (ℕ → Bool) → Node → Bool
+tval s e t (input w k) = cond (eqb w 1) (eqb (s k % 2) 1) (not (eqb (s k % 2 ^ w) 0))
+tval s e t (const w v) = not (eqb (v % 2 ^ w) 0)
+tval s e t (ite w c a b) = cond (t c) (t a) (t b)
+tval s e t (slice a u l) = cond (eqb u l) (bit (e a) l) (not (eqb (e a / 2 ^ l % 2 ^ (u + 1 - l)) 0))
+tval s e t (eq w a b) = eqb (e a) (e b)
+tval s e t (ult w a b) = ltb (e a) (e b)
+tval s e t (bnot w a) = not (eqb (aval s e (bnot w a)) 0)
+tval s e t (band w a b) = not (eqb (aval s e (band w a b)) 0)
+tval s e t (bor w a b) = not (eqb (aval s e (bor w a b)) 0)
+tval s e t (bxor w a b) = not (eqb (aval s e (bxor w a b)) 0)
+tval s e t (concat w a b) = not (eqb (aval s e (concat w a b)) 0)
+tval s e t (add w a b) = not (eqb (aval s e (add w a b)) 0)
+tval s e t (sub w a b) = not (eqb (aval s e (sub w a b)) 0)
+
+unfoldable pub wval : (ℕ → ℕ) → (ℕ → ℕ) → (ℕ → Bool) → Node → ℕ
+wval s e t (ite w c a b) = cond (t c) (e a) (e b)
+wval s e t (input w k) = s k % 2 ^ w
+wval s e t (const w v) = v % 2 ^ w
+wval s e t (slice a u l) = e a / 2 ^ l % 2 ^ (u + 1 - l)
+wval s e t (eq w a b) = cond (eqb (e a) (e b)) 1 0
+wval s e t (ult w a b) = cond (ltb (e a) (e b)) 1 0
+wval s e t (bnot w a) = aval s e (bnot w a)
+wval s e t (band w a b) = aval s e (band w a b)
+wval s e t (bor w a b) = aval s e (bor w a b)
+wval s e t (bxor w a b) = aval s e (bxor w a b)
+wval s e t (concat w a b) = aval s e (concat w a b)
+wval s e t (add w a b) = aval s e (add w a b)
+wval s e t (sub w a b) = aval s e (sub w a b)
+
+abbrev pub Truth : (ℕ → ℕ) → (ℕ → Bool) → Type 0
+Truth e t = (j : ℕ) → t j ≡ not (eqb (e j) 0)
+
+one-digit : (x : ℕ) → eqb (x % 2) 1 ≡ not (eqb (x % 2) 0)
+one-digit x = grind
+the-digit : (x u l : ℕ) → eqb u l ≡ true → bit x l ≡ not (eqb (x / 2 ^ l % 2 ^ (u + 1 - l)) 0)
+the-digit x u l h = let q : u + 1 - l ≡ 1 = grind in one-digit (x / 2 ^ l) ∙ ap (λ w. not (eqb (x / 2 ^ l % 2 ^ w) 0)) (std.Path.sym q)
+
+pub wval-ok : (s e : ℕ → ℕ) (t : ℕ → Bool) (nd : Node) → Truth e t → wval s e t nd ≡ nval s e nd
+unfolding wval
+wval-ok s e t (ite w c a b) h = unfold nval in grind (h c)
+wval-ok s e t (input w k) h = unfold nval in refl
+wval-ok s e t (const w v) h = unfold nval in refl
+wval-ok s e t (slice a u l) h = unfold nval in refl
+wval-ok s e t (eq w a b) h = unfold nval in refl
+wval-ok s e t (ult w a b) h = unfold nval in refl
+wval-ok s e t (bnot w a) h = std.Path.sym (aval-ok s e (bnot w a))
+wval-ok s e t (band w a b) h = std.Path.sym (aval-ok s e (band w a b))
+wval-ok s e t (bor w a b) h = std.Path.sym (aval-ok s e (bor w a b))
+wval-ok s e t (bxor w a b) h = std.Path.sym (aval-ok s e (bxor w a b))
+wval-ok s e t (concat w a b) h = std.Path.sym (aval-ok s e (concat w a b))
+wval-ok s e t (add w a b) h = std.Path.sym (aval-ok s e (add w a b))
+wval-ok s e t (sub w a b) h = std.Path.sym (aval-ok s e (sub w a b))
+
+in-ok : (x w : ℕ) (b : Bool) → eqb w 1 ≡ b → cond b (eqb (x % 2) 1) (not (eqb (x % 2 ^ w) 0)) ≡ not (eqb (x % 2 ^ w) 0)
+in-ok x w true h = let q : w ≡ 1 = grind in one-digit x ∙ ap (λ w. not (eqb (x % 2 ^ w) 0)) (std.Path.sym q)
+in-ok x w false h = refl
+sl-ok : (x u l : ℕ) (b : Bool) → eqb u l ≡ b → cond b (bit x l) (not (eqb (x / 2 ^ l % 2 ^ (u + 1 - l)) 0)) ≡ not (eqb (x / 2 ^ l % 2 ^ (u + 1 - l)) 0)
+sl-ok x u l true h = the-digit x u l h
+sl-ok x u l false h = refl
+
+pub tval-ok : (s e : ℕ → ℕ) (t : ℕ → Bool) (nd : Node) → Truth e t → tval s e t nd ≡ not (eqb (wval s e t nd) 0)
+unfolding tval wval
+tval-ok s e t (ite w c a b) h = grind (h c, h a, h b)
+tval-ok s e t (input w k) h = in-ok (s k) w (eqb w 1) refl
+tval-ok s e t (const w v) h = refl
+tval-ok s e t (slice a u l) h = sl-ok (e a) u l (eqb u l) refl
+tval-ok s e t (eq w a b) h = grind
+tval-ok s e t (ult w a b) h = grind
+tval-ok s e t (bnot w a) h = refl
+tval-ok s e t (band w a b) h = refl
+tval-ok s e t (bor w a b) h = refl
+tval-ok s e t (bxor w a b) h = refl
+tval-ok s e t (concat w a b) h = refl
+tval-ok s e t (add w a b) h = refl
+tval-ok s e t (sub w a b) h = refl
+
+unfoldable pub means : (ℕ → ℕ) → ℕ → (ℕ → ℕ) → (ℕ → Bool) → List Node → ℕ → Bool
+means s i e t [] = t
+means s i e t (nd ∷ ns) = means s (suc i) (set e i (wval s e t nd)) (set t i (tval s e t nd)) ns
+
+pub means-ok : (s : ℕ → ℕ) (ns : List Node) (i : ℕ) (e e' : ℕ → ℕ) (t : ℕ → Bool) → ((j : ℕ) → e j ≡ e' j) → Truth e t → (j : ℕ)
+    → means s i e t ns j ≡ not (eqb (evals s i e' ns j) 0)
+unfolding means evals
+means-ok s [] i e e' t q h j = h j ∙ ap (λ v. not (eqb v 0)) (q j)
+means-ok s (nd ∷ ns) i e e' t q h j =
+    means-ok s ns (suc i) (set e i (wval s e t nd)) (set e' i (nval s e' nd)) (set t i (tval s e t nd))
+      (λ k. grind (q k, wval-ok s e t nd h, ap (λ f. nval s f nd) (std.Path.fun_ext q))) (λ k. grind (h k, tval-ok s e t nd h)) j
+
+-- what clause ns says of the values s of its inputs
+unfoldable pub says : List Node → (ℕ → ℕ) → Bool
+says ns s = means s 0 (λ j. 0) (λ j. false) ns (nlen ns - 1)
+
+pub said : (ns : List Node) (s : ℕ → ℕ) → eval ns s (nlen ns - 1) ≡ 1 → says ns s ≡ true
+unfolding eval says
+said ns s h = means-ok s ns 0 (λ j. 0) (λ j. 0) (λ j. false) (λ j. refl) (λ j. refl) (nlen ns - 1) ∙ ap (λ v. not (eqb v 0)) h
+pub says-it : (ns : List Node) (s : ℕ → ℕ) → says ns s ≡ true → ltb (eval ns s (nlen ns - 1)) 2 ≡ true → eval ns s (nlen ns - 1) ≡ 1
+unfolding eval says
+says-it ns s h l = grind (means-ok s ns 0 (λ j. 0) (λ j. 0) (λ j. false) (λ j. refl) (λ j. refl) (nlen ns - 1))
+
+-- a clause of the lists in Clauses.antt, read
+pub said-of : (E : ℕ → ℕ) (c : Cl) → val E c ≡ 1 → says c.ns (λ k. E (c.at k)) ≡ true
+said-of E c h = said c.ns (λ k. E (c.at k)) h
+
+pub unfolding reader = (says, means, wval, tval, aval, nval, nlen, set)

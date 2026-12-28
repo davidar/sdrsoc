@@ -1,0 +1,625 @@
+-- SPDX-License-Identifier: MIT
+-- One clock of the core, against the model. `Clock m E`: the facts of a clock hold at E, and the
+-- invariants, whichever word of the code memory m is looked at.
+from Prim.Native.Nat use bit_and, bit_or, bit_xor, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌, ◌<◌
+from native.Bool use eqb, leb, ltb
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.Path use ap, fun_ext, refl, sym, ◌≡◌, ◌∙◌
+from core.Base use b2n, bit, elem, field
+from core.Classes use cover-is, covered, lawful-is, loads-is, stores-is
+from core.Alu use First, Word, base, cover, idle, base-is, branch, branch-is, cls, cls-is, d-first, d-second, dinst, dpc, dshort, dv, e-first, e-second, epc, ev, exc, fire, inst, intr, jalr, onward, pc, short, word
+use core.Alu
+use core.Cond
+from core.Cond use absurd, which
+use core.Net
+from core.Exec use base-step, does-base, due, due-step, unlawful, no-place, placed, result, six, target, wrote
+use core.Read
+use core.Say
+from core.Regs use Later, after, before, dest, on, rf-next, table, table-later, value, writes
+from core.Rv32 use Cpu, W, alt, alu, expand, f3, fetch, flip, goto, interrupt, is_alu, is_base, is_branch, is_csr, is_jalr, reads_0, rd, reserved, rs1, rs2, set, shift, step
+from core.Steps use Facts, Inv
+
+-- the constants, for word a of the code memory m
+unfoldable pub ghost : (ℕ → ℕ) → ℕ → ℕ → ℕ
+ghost m a k = cond (eqb k Net.v_memA) a (cond (eqb k Net.v_memL) (m (2 * a)) (cond (eqb k Net.v_memU) (m (2 * a + 1))
+    (cond (eqb k Net.v_memXL) (expand (m (2 * a))) (cond (eqb k Net.v_memXU) (expand (m (2 * a + 1))) 0))))
+abbrev pub looking : (ℕ → ℕ) → ℕ → (ℕ → ℕ) → ℕ → ℕ
+looking m a E k = cond (ltb k Net.v_memA) (E k) (ghost m a k)
+
+pub record Clock (m E : ℕ → ℕ) : Type 0 where
+  pub inv : (a : ℕ) → a < 2 ^ 30 → Inv (looking m a E)
+  pub i0 : Inv E
+  pub now : Facts E
+abbrev pub Halves : (ℕ → ℕ) → Type 0
+Halves m = (i : ℕ) → m i < 2 ^ 16
+
+-- ---- the word in execute and the word in decode are the memory's
+
+pick : (m : ℕ → ℕ) → Halves m → (p : ℕ) → p < 2 ^ 32 → cond (bit p 1) (m (2 * (p / 4) + 1) % 2 ^ 16) (m (2 * (p / 4)) % 2 ^ 16) ≡ m (p / 2)
+pick m h p l = by (bit p 1) refl
+  where
+    by : (b : Bool) → bit p 1 ≡ b → cond b (m (2 * (p / 4) + 1) % 2 ^ 16) (m (2 * (p / 4)) % 2 ^ 16) ≡ m (p / 2)
+    by true e = let q : 2 * (p / 4) + 1 ≡ p / 2 = grind in native.Nat.mod-eq_of_lt (h (2 * (p / 4) + 1)) ∙ ap m q
+    by false e = let q : 2 * (p / 4) ≡ p / 2 = grind in native.Nat.mod-eq_of_lt (h (2 * (p / 4))) ∙ ap m q
+pick-x : (m : ℕ → ℕ) → Halves m → (p : ℕ) → p < 2 ^ 32
+    → cond (bit p 1) (expand (m (2 * (p / 4) + 1)) % 2 ^ 32) (expand (m (2 * (p / 4))) % 2 ^ 32) ≡ expand (m (p / 2))
+pick-x m h p l = by (bit p 1) refl
+  where
+    by : (b : Bool) → bit p 1 ≡ b → cond b (expand (m (2 * (p / 4) + 1)) % 2 ^ 32) (expand (m (2 * (p / 4))) % 2 ^ 32) ≡ expand (m (p / 2))
+    by true e = let q : 2 * (p / 4) + 1 ≡ p / 2 = grind in native.Nat.mod-eq_of_lt (core.Expand.lt (m (2 * (p / 4) + 1))) ∙ ap (λ i. expand (m i)) q
+    by false e = let q : 2 * (p / 4) ≡ p / 2 = grind in native.Nat.mod-eq_of_lt (core.Expand.lt (m (2 * (p / 4)))) ∙ ap (λ i. expand (m i)) q
+as-first : {h h' x x' w : ℕ} {s : Bool} → h ≡ h' → x ≡ x' → First h x w s → First h' x' w s
+as-first p q f = record { kind = f.kind ∙ ap (λ v. not (eqb (v % 4) 3)) p; whole = λ a b. f.whole a (ap Alu.rsv p ∙ b) ∙ q; low = λ a. f.low a ∙ p }
+
+d32 : (a : ℕ) → a % 2 ^ 32 < 2 ^ 32
+d32 a = native.Nat.mod-lt a (omega)
+quarter : (p : ℕ) → p < 2 ^ 32 → p / 4 < 2 ^ 30
+quarter p l = omega
+second-half : (p : ℕ) → p < 2 ^ 32 → (p + 2) % 2 ^ 32 / 2 ≡ (p / 2 + 1) % 2 ^ 31
+second-half p l = omega
+
+pub e-word : (m E : ℕ → ℕ) → Halves m → Clock m E → ev E ≡ true → Word m (epc E) (inst E) (short E)
+unfolding ghost
+e-word m E h c v =
+    let p : ℕ = epc E in let l : p < 2 ^ 32 = d32 (E Net.v_decode_to_execute_PC) in
+    let p' : ℕ = (p + 2) % 2 ^ 32 in let l' : p' < 2 ^ 32 = d32 (p + 2) in
+    word m p (inst E) (short E) (d32 (E Net.v_execute_INSTRUCTION))
+      (as-first (pick m h p l) (pick-x m h p l) (e-first (looking m (p / 4) E) (c.inv (p / 4) (quarter p l)) v refl))
+      (λ s. e-second (looking m (p' / 4) E) (c.inv (p' / 4) (quarter p' l')) v s refl ∙ pick m h p' l' ∙ ap m (second-half p l))
+pub d-word : (m E : ℕ → ℕ) → Halves m → Clock m E → dv E ≡ true → Word m (dpc E) (dinst E) (dshort E)
+unfolding ghost
+d-word m E h c v =
+    let p : ℕ = dpc E in let l : p < 2 ^ 32 = d32 (E Net.v_IBusSimplePlugin_decodePc_pcReg) in
+    let p' : ℕ = (p + 2) % 2 ^ 32 in let l' : p' < 2 ^ 32 = d32 (p + 2) in
+    word m p (dinst E) (dshort E) (d32 (E Net.v_IBusSimplePlugin_injector_decodeInput_payload_rsp_inst))
+      (as-first (pick m h p l) (pick-x m h p l) (d-first (looking m (p / 4) E) (c.inv (p / 4) (quarter p l)) v refl))
+      (λ s. d-second (looking m (p' / 4) E) (c.inv (p' / 4) (quarter p' l')) v s refl ∙ pick m h p' l' ∙ ap m (second-half p l))
+
+-- unless it is a reserved encoding, it is the word at p
+pub fine-word : (m : ℕ → ℕ) (p w : ℕ) (s : Bool) → Word m p w s → reserved (m (p / 2)) ≡ false → w ≡ (fetch m p).0
+fine-word m p w s i n = i.is (λ q. n)
+
+-- ---- the instruction-set state, read off the registers before and after a clock
+
+unfoldable pub X : (ℕ → ℕ) → ℕ → ℕ
+X E i = cond (eqb i 0) 0 (table E before 0 i)
+unfoldable pub X' : (ℕ → ℕ) → ℕ → ℕ
+X' E i = cond (eqb i 0) 0 (table E after 0 i)
+
+unfoldable pub look : (ℕ → ℕ) → Cpu
+look E = record
+    { pc = pc E
+    ; x = X E
+    ; mie = on E Net.v_CsrPlugin_mstatus_MIE
+    ; mpie = on E Net.v_CsrPlugin_mstatus_MPIE
+    ; msie = on E Net.v_CsrPlugin_mie_MSIE
+    ; mtie = on E Net.v_CsrPlugin_mie_MTIE
+    ; meie = on E Net.v_CsrPlugin_mie_MEIE
+    ; mtvec = E Net.v_CsrPlugin_mtvec_base % 2 ^ 30 * 4
+    ; mepc = E Net.v_CsrPlugin_mepc_base % 2 ^ 31 * 2
+    ; mcause = 2 ^ 31 * (E Net.v_CsrPlugin_mcause_interrupt % 2) + E Net.v_CsrPlugin_mcause_exceptionCode % 2 ^ 4
+    ; mscratch = E Net.v_CsrPlugin_mscratch % 2 ^ 32 }
+
+unfoldable pub look' : (ℕ → ℕ) → Cpu
+look' E = record
+    { pc = Alu.pc' E
+    ; x = X' E
+    ; mie = on E Net.n_CsrPlugin_mstatus_MIE
+    ; mpie = on E Net.n_CsrPlugin_mstatus_MPIE
+    ; msie = on E Net.n_CsrPlugin_mie_MSIE
+    ; mtie = on E Net.n_CsrPlugin_mie_MTIE
+    ; meie = on E Net.n_CsrPlugin_mie_MEIE
+    ; mtvec = E Net.n_CsrPlugin_mtvec_base % 2 ^ 30 * 4
+    ; mepc = E Net.n_CsrPlugin_mepc_base % 2 ^ 31 * 2
+    ; mcause = 2 ^ 31 * (E Net.n_CsrPlugin_mcause_interrupt % 2) + E Net.n_CsrPlugin_mcause_exceptionCode % 2 ^ 4
+    ; mscratch = E Net.n_CsrPlugin_mscratch % 2 ^ 32 }
+
+abbrev mk : ℕ → (ℕ → ℕ) → Bool → Bool → Bool → Bool → Bool → ℕ → ℕ → ℕ → ℕ → Cpu
+mk p x a b c d e t u v s = record { pc = p; x = x; mie = a; mpie = b; msie = c; mtie = d; meie = e; mtvec = t; mepc = u; mcause = v; mscratch = s }
+pub cpu : {p p' : ℕ} {x x' : ℕ → ℕ} {a a' b b' c c' d d' e e' : Bool} {t t' u u' v v' s s' : ℕ}
+    → p ≡ p' → x ≡ x' → a ≡ a' → b ≡ b' → c ≡ c' → d ≡ d' → e ≡ e' → t ≡ t' → u ≡ u' → v ≡ v' → s ≡ s'
+    → mk p x a b c d e t u v s ≡ mk p' x' a' b' c' d' e' t' u' v' s'
+cpu {p = p} {p' = p'} {x = x} {x' = x'} {a = a} {a' = a'} {b = b} {b' = b'} {c = c} {c' = c'} {d = d} {d' = d'} {e = e} {e' = e'} {t = t} {t' = t'} {u = u} {u' = u'} {v = v} {v' = v'} {s = s} {s' = s'}
+    q1 q2 q3 q4 q5 q6 q7 q8 q9 q0 qs =
+    ap (λ z. mk z x a b c d e t u v s) q1 ∙ ap (λ z. mk p' z a b c d e t u v s) q2 ∙ ap (λ z. mk p' x' z b c d e t u v s) q3 ∙ ap (λ z. mk p' x' a' z c d e t u v s) q4
+    ∙ ap (λ z. mk p' x' a' b' z d e t u v s) q5 ∙ ap (λ z. mk p' x' a' b' c' z e t u v s) q6 ∙ ap (λ z. mk p' x' a' b' c' d' z t u v s) q7
+    ∙ ap (λ z. mk p' x' a' b' c' d' e' z u v s) q8 ∙ ap (λ z. mk p' x' a' b' c' d' e' t' z v s) q9 ∙ ap (λ z. mk p' x' a' b' c' d' e' t' u' z s) q0
+    ∙ ap (λ z. mk p' x' a' b' c' d' e' t' u' v' z) qs
+
+pub one-digit : {a b : ℕ} → a % 2 ^ 1 ≡ b % 2 ^ 1 → eqb (a % 2) 1 ≡ eqb (b % 2) 1
+one-digit p = ap (λ v. eqb v 1) p
+pcs : {a a' b b' c c' d d' : ℕ} → a % 2 ^ 1 ≡ a' % 2 ^ 1 → b % 2 ^ 1 ≡ b' % 2 ^ 1 → c ≡ c' → d ≡ d'
+    → cond (cond (eqb (a % 2) 1) true (eqb (b % 2) 1)) c d ≡ cond (cond (eqb (a' % 2) 1) true (eqb (b' % 2) 1)) c' d'
+pcs p q r s = grind
+pub X-later : (E E' : ℕ → ℕ) → Later E E' → X E' ≡ X' E
+unfolding X X'
+X-later E E' l = fun_ext (λ i. ap (λ v. cond (eqb i 0) 0 v) (table-later E E' l i))
+
+-- the state before the next clock is the state after this one
+pub look-later : (E E' : ℕ → ℕ) → Later E E' → look E' ≡ look' E
+unfolding look look'
+look-later E E' l = cpu
+    (pcs l.l_execute_arbitration_isValid l.l_CsrPlugin_hadException l.l_decode_to_execute_PC l.l_IBusSimplePlugin_decodePc_pcReg)
+    (X-later E E' l) (one-digit l.l_CsrPlugin_mstatus_MIE) (one-digit l.l_CsrPlugin_mstatus_MPIE) (one-digit l.l_CsrPlugin_mie_MSIE) (one-digit l.l_CsrPlugin_mie_MTIE)
+    (one-digit l.l_CsrPlugin_mie_MEIE) (ap (λ v. v * 4) l.l_CsrPlugin_mtvec_base) (ap (λ v. v * 2) l.l_CsrPlugin_mepc_base)
+    (cause l.l_CsrPlugin_mcause_interrupt l.l_CsrPlugin_mcause_exceptionCode) l.l_CsrPlugin_mscratch
+  where
+    cause : {a b c d : ℕ} → a % 2 ^ 1 ≡ b % 2 ^ 1 → c ≡ d → 2 ^ 31 * (a % 2) + c ≡ 2 ^ 31 * (b % 2) + d
+    cause p q = grind
+
+-- ---- what a clock does to the registers
+
+X'-one : (E : ℕ → ℕ) → Facts E → (i : ℕ) → X' E i ≡ cond (eqb i 0) 0 (cond (cond (writes E) (eqb (dest E) i) false) (value E) (table E before 0 i))
+unfolding X'
+X'-one E f i = by (eqb i 0) refl
+  where
+    by : (b : Bool) → eqb i 0 ≡ b → cond b 0 (table E after 0 i) ≡ cond b 0 (cond (cond (writes E) (eqb (dest E) i) false) (value E) (table E before 0 i))
+    by true e = refl
+    by false e = rf-next E f i e
+pub no-write : (E : ℕ → ℕ) → Facts E → writes E ≡ false → X' E ≡ X E
+unfolding X
+no-write E f n = fun_ext (λ i. X'-one E f i ∙ ap (λ w. cond (eqb i 0) 0 (cond (cond w (eqb (dest E) i) false) (value E) (table E before 0 i))) n)
+pub a-write : (E : ℕ → ℕ) (b : Bool) → Facts E → writes E ≡ not (cond b true (eqb (dest E) 0)) → X' E ≡ (λ i. cond (eqb i (dest E) && not (b || eqb (dest E) 0)) (value E) (X E i))
+unfolding X
+a-write E b f n = fun_ext (λ i. X'-one E f i ∙ ap (λ w. cond (eqb i 0) 0 (cond (cond w (eqb (dest E) i) false) (value E) (table E before 0 i))) n ∙ sort b i (dest E) (value E) (table E before 0 i))
+  where
+    sort : (b : Bool) (i d v t : ℕ) → cond (eqb i 0) 0 (cond (cond (not (cond b true (eqb d 0))) (eqb d i) false) v t) ≡ cond (eqb i d && not (b || eqb d 0)) v (cond (eqb i 0) 0 t)
+    sort true i d v t = grind
+    sort false i d v t = grind
+
+-- ---- what holds along a run
+
+abbrev pub operand : (ℕ → ℕ) → ℕ                                     -- the second operand, in the instruction set's words
+operand E = cond (bit (inst E) 5) (X E (rs2 (inst E))) (core.Rv32.imm_i (inst E))
+abbrev pub want : (ℕ → ℕ) → ℕ
+want E = shift (f3 (inst E)) (alt (inst E)) (X E (rs1 (inst E))) (operand E % 2 ^ 5)
+
+pub record Sound (m E : ℕ → ℕ) : Type 0 where
+  pub clock : Clock m E
+  -- a shift under way will end where the instruction says
+  pub shifting : Alu.busy E ≡ true → shift (f3 (inst E)) (alt (inst E)) (Alu.part E) (Alu.left E) ≡ want E
+  -- an exception that waits is one the instruction should raise, with its cause
+  pub waits-d : Alu.exd E ≡ true → reserved (m (dpc E / 2)) ≡ false → unlawful (fetch m (dpc E)).0 (Alu.code E) ≡ true
+  pub waits-e : cond (Alu.exe E) true (exc E) ≡ true → reserved (m (pc E / 2)) ≡ false → due (look E) (fetch m (pc E)).0 (Alu.code E) ≡ true
+  pub even : Alu.even-now E ≡ true
+
+shifts-cls : (w : ℕ) → Alu.shifts w ≡ true → cls w ≡ true
+shifts-cls w h = Cond.fst h
+pub X-rf : (E : ℕ → ℕ) → Inv E → ev E ≡ true → (i : ℕ) → Alu.rf E i ≡ X E i
+unfolding X
+X-rf E i v k = by (eqb k 0) refl
+  where
+    by : (b : Bool) → eqb k 0 ≡ b → Alu.rf E k ≡ cond b 0 (Alu.rf E k)
+    by true e = ap (Alu.rf E) (Cond.same e) ∙ Read.x0-is-0 E i v
+    by false e = refl
+operands : (m E : ℕ → ℕ) → Clock m E → ev E ≡ true → Read.reads (inst E) ≡ true → cond (fire E) true (Alu.busy' E) ≡ true
+    → (Alu.s1 E ≡ X E (rs1 (inst E))) × (Alu.s2 E ≡ operand E)
+operands m E c v k u = (Say.src1 E c.now k u ∙ X-rf E c.i0 v (rs1 (inst E))
+    , Read.src2 E c.now k u ∙ ap (λ a. cond (bit (inst E) 5) a (core.Rv32.imm_i (inst E))) (X-rf E c.i0 v (rs2 (inst E))))
+
+-- what is still to be done of a shift gives what is wanted, busy or just begun
+to-do : (m E : ℕ → ℕ) → Sound m E → ev E ≡ true → cls (inst E) ≡ true → cond (fire E) true (Alu.busy' E) ≡ true
+    → shift (f3 (inst E)) (alt (inst E)) (Alu.now-part E) (Alu.now-left E) ≡ want E
+to-do m E s v k u = by (Alu.busy E) refl
+  where
+    o : (Alu.s1 E ≡ X E (rs1 (inst E))) × (Alu.s2 E ≡ operand E)
+    o = operands m E s.clock v (Cond.inl k) u
+    amount : (a b : ℕ) → a ≡ b → a / 1 % 2 ^ 5 ≡ b % 2 ^ 5
+    amount a b p = grind
+    by : (b : Bool) → Alu.busy E ≡ b
+        → shift (f3 (inst E)) (alt (inst E)) (cond b (Alu.part E) (Alu.s1 E)) (cond b (Alu.left E) (Alu.s2 E / 1 % 2 ^ 5)) ≡ want E
+    by true e = s.shifting e
+    by false e = ap (λ a. shift (f3 (inst E)) (alt (inst E)) a (Alu.s2 E / 1 % 2 ^ 5)) o.0
+        ∙ ap (shift (f3 (inst E)) (alt (inst E)) (X E (rs1 (inst E)))) (amount (Alu.s2 E) (operand E) o.1)
+part-32 : (E : ℕ → ℕ) → Alu.now-part E < 2 ^ 32
+part-32 E = by (Alu.busy E)
+  where
+    by : (b : Bool) → cond b (Alu.part E) (Alu.s1 E) < 2 ^ 32
+    by true = d32 (E Net.v_execute_LightShifterPlugin_shiftReg)
+    by false = d32 (E Net.w_execute_SRC1)
+
+-- on the next clock, for a shift that goes on
+goes-on : (m E E' : ℕ → ℕ) → Sound m E → Later E E' → Alu.busy E' ≡ true
+    → shift (f3 (inst E')) (alt (inst E')) (Alu.part E') (Alu.left E') ≡ want E'
+goes-on m E E' s l h =
+    let b : Alu.busy' E ≡ true = sym (one-digit l.l_execute_LightShifterPlugin_isActive) ∙ h in
+    let r = Say.shift-more E s.clock.now b in
+    let v : ev E ≡ true = r.0 in let sh : Alu.shifts (inst E) ≡ true = r.1.0 in let nz : eqb (Alu.now-left E) 0 ≡ false = r.1.1.0 in
+    let pl : Alu.left' E ≡ (Alu.now-left E + 32 - 1) % 2 ^ 5 = r.1.1.1.0 in let pp : Alu.part' E ≡ Alu.once (inst E) (Alu.now-part E) = r.1.1.1.1.0 in
+    let pw : inst E' ≡ inst E = l.l_execute_INSTRUCTION ∙ r.1.1.1.1.1.0 in let nf : fire E ≡ false = r.1.1.1.1.1.1 in
+    let px : X E' ≡ X E = X-later E E' l ∙ no-write E s.clock.now (ap (λ f. cond f (on E Net.v_zz_lastStageRegFileWrite_valid) false) nf) in
+    ap (λ w. shift (f3 w) (alt w) (Alu.part E') (Alu.left E')) pw
+      ∙ ap (λ a. shift (f3 (inst E)) (alt (inst E)) a (Alu.left E')) (l.l_execute_LightShifterPlugin_shiftReg ∙ pp)
+      ∙ ap (shift (f3 (inst E)) (alt (inst E)) (Alu.once (inst E) (Alu.now-part E))) (l.l_execute_LightShifterPlugin_amplitudeReg ∙ pl ∙ less (Alu.now-left E) (left-32 E) nz)
+      ∙ placed (inst E) (Alu.now-part E) (Alu.now-left E) (part-32 E) sh nz
+      ∙ to-do m E s v (shifts-cls (inst E) sh) (Cond.inr b)
+      ∙ ap (λ x. shift (f3 (inst E)) (alt (inst E)) (x (rs1 (inst E))) (cond (bit (inst E) 5) (x (rs2 (inst E))) (core.Rv32.imm_i (inst E)) % 2 ^ 5)) (sym px)
+      ∙ ap (λ w. shift (f3 w) (alt w) (X E' (rs1 w)) (cond (bit w 5) (X E' (rs2 w)) (core.Rv32.imm_i w) % 2 ^ 5)) (sym pw)
+  where
+    less : (n : ℕ) → n < 32 → eqb n 0 ≡ false → (n + 32 - 1) % 2 ^ 5 ≡ n - 1
+    less n l z = grind
+    left-32 : (E : ℕ → ℕ) → Alu.now-left E < 32
+    left-32 E = lt (Alu.busy E) (E Net.v_execute_LightShifterPlugin_amplitudeReg) (Alu.s2 E / 1)
+      where
+        lt : (b : Bool) (p q : ℕ) → cond b (p % 2 ^ 5) (q % 2 ^ 5) < 32
+        lt true p q = omega
+        lt false p q = omega
+
+-- ---- exceptions: whose they are
+
+either : {a b : Bool} {P : Type 0} → cond a true b ≡ true → (a ≡ true → P) → (b ≡ true → P) → P
+either {a = true} h f g = f refl
+either {a = false} h f g = g h
+unl : (w : ℕ) (k' : ℕ) → cond (cond (Alu.lawful w) false true) (eqb k' (cond (eqb w 115) 11 (cond (eqb w 1048691) 3 2))) false ≡ true → unlawful w k' ≡ true
+unl w k h = sym (Cond.and-is {b = eqb k (cond (eqb w 115) 11 (cond (eqb w 1048691) 3 2))} (Cond.not-is (lawful-is w)) refl) ∙ h
+-- what decode holds waits with its cause, or raises it now
+at-decode : (m E : ℕ → ℕ) → Halves m → Sound m E → cond (cond (Alu.exd E) (eqb (Alu.code' E) (Alu.code E)) false) true
+      (cond (dv E) (cond (cond (Alu.lawful (dinst E)) false true) (eqb (Alu.code' E) (cond (eqb (dinst E) 115) 11 (cond (eqb (dinst E) 1048691) 3 2))) false) false) ≡ true
+    → reserved (m (dpc E / 2)) ≡ false → unlawful (fetch m (dpc E)).0 (Alu.code' E) ≡ true
+at-decode m E h s o n = either o
+    (λ a. ap (unlawful (fetch m (dpc E)).0) (Cond.same (Cond.snd {a = Alu.exd E} a)) ∙ s.waits-d (Cond.fst {b = eqb (Alu.code' E) (Alu.code E)} a) n)
+    (λ a. let v : dv E ≡ true = Cond.fst a in ap (λ w. unlawful w (Alu.code' E)) (sym (fine-word m (dpc E) (dinst E) (dshort E) (d-word m E h s.clock v) n)) ∙ unl (dinst E) (Alu.code' E) (Cond.snd {a = dv E} a))
+next-d : (m E E' : ℕ → ℕ) → Halves m → Sound m E → Later E E' → Alu.exd E' ≡ true → reserved (m (dpc E' / 2)) ≡ false → unlawful (fetch m (dpc E')).0 (Alu.code E') ≡ true
+next-d m E E' h s l e n =
+    let r = Say.exc-d E s.clock.now (sym (one-digit l.l_CsrPlugin_exceptionPendings_0) ∙ e) in
+    let p : dpc E' ≡ dpc E = l.l_IBusSimplePlugin_decodePc_pcReg ∙ r.0 in
+    ap (λ p. unlawful (fetch m p).0 (Alu.code E')) p ∙ ap (unlawful (fetch m (dpc E)).0) l.l_CsrPlugin_exceptionPortCtrl_exceptionContext_code
+      ∙ at-decode m E h s r.1 (ap (λ p. reserved (m (p / 2))) (sym p) ∙ n)
+pc-later : (E E' : ℕ → ℕ) → Later E E' → pc E' ≡ Alu.pc' E
+pc-later E E' l = pcs l.l_execute_arbitration_isValid l.l_CsrPlugin_hadException l.l_decode_to_execute_PC l.l_IBusSimplePlugin_decodePc_pcReg
+
+-- the address of a load or store, and whether it is aligned
+sign7 : (w : ℕ) → w < 2 ^ 32 → (cond (bit w 31) 1048575 0 * 2 ^ 7 + w / 2 ^ 25 % 2 ^ 7 % 2 ^ 7) * 2 ^ 5 + w / 2 ^ 7 % 2 ^ 5 % 2 ^ 5 ≡ core.Rv32.imm_s w
+unfolding core.Rv32.imm_s
+sign7 w l = grind
+pub addr-is : (E : ℕ → ℕ) → Alu.port E ≡ X E (rs1 (inst E)) → Alu.addr E ≡ core.Rv32.eaddr (look E) (inst E)
+unfolding look
+addr-is E p = let w : ℕ = inst E in ap (λ a. (a + cond (bit w 5) ((cond (bit w 31) 1048575 0 * 2 ^ 7 + w / 2 ^ 25 % 2 ^ 7 % 2 ^ 7) * 2 ^ 5 + dest E % 2 ^ 5) (cond (bit w 31) 1048575 0 * 2 ^ 12 + core.Rv32.csr w % 2 ^ 12)) % 2 ^ 32) p
+    ∙ ap (λ o. (X E (rs1 w) + o) % 2 ^ 32) (offs (bit w 5) w (d32 (E Net.v_execute_INSTRUCTION)))
+  where
+    offs : (b : Bool) (w : ℕ) → w < 2 ^ 32 → cond b ((cond (bit w 31) 1048575 0 * 2 ^ 7 + w / 2 ^ 25 % 2 ^ 7 % 2 ^ 7) * 2 ^ 5 + w / 2 ^ 7 % 2 ^ 5 % 2 ^ 5) (cond (bit w 31) 1048575 0 * 2 ^ 12 + core.Rv32.csr w % 2 ^ 12)
+        ≡ cond b (core.Rv32.imm_s w) (core.Rv32.imm_i w)
+    offs true w l = sign7 w l
+    offs false w l = Read.sign12 w l
+pub crook : (w a : ℕ) → cond (Alu.loads w) true (Alu.stores w) ≡ true
+    → cond (eqb (w / 2 ^ 12 % 2 ^ 2) 1) (bit a 0) (cond (eqb (w / 2 ^ 12 % 2 ^ 2) 2) (cond (eqb (a / 2 ^ 0 % 2 ^ 2) 0) false true) false) ≡ not (eqb (a % 2 ^ (f3 w % 4)) 0)
+crook w a h = at-low (low w) ∙ sizes (f3 w) (native.Nat.mod-lt (w / 2 ^ 12) (omega)) (no-37 w h)
+  where
+    at-low : {i j : ℕ} → i ≡ j → cond (eqb i 1) (bit a 0) (cond (eqb i 2) (cond (eqb (a / 2 ^ 0 % 2 ^ 2) 0) false true) false) ≡ cond (eqb j 1) (bit a 0) (cond (eqb j 2) (cond (eqb (a / 2 ^ 0 % 2 ^ 2) 0) false true) false)
+    at-low p = ap (λ i. cond (eqb i 1) (bit a 0) (cond (eqb i 2) (cond (eqb (a / 2 ^ 0 % 2 ^ 2) 0) false true) false)) p
+    low : (w : ℕ) → w / 2 ^ 12 % 2 ^ 2 ≡ w / 2 ^ 12 % 2 ^ 3 % 4
+    low w = omega
+    no-37 : (w : ℕ) → cond (Alu.loads w) true (Alu.stores w) ≡ true → eqb (f3 w % 4) 3 ≡ false
+    no-37 w h = grind
+    byte : (a : ℕ) → false ≡ not (eqb (a % 1) 0)
+    byte a = grind
+    half : (a : ℕ) → bit a 0 ≡ not (eqb (a % 2) 0)
+    half a = grind
+    word' : (a : ℕ) → cond (eqb (a / 2 ^ 0 % 2 ^ 2) 0) false true ≡ not (eqb (a % 4) 0)
+    word' a = grind
+    sizes : (k : ℕ) → k < 8 → eqb (k % 4) 3 ≡ false → cond (eqb (k % 4) 1) (bit a 0) (cond (eqb (k % 4) 2) (cond (eqb (a / 2 ^ 0 % 2 ^ 2) 0) false true) false) ≡ not (eqb (a % 2 ^ (k % 4)) 0)
+    sizes k l n = by k l n
+      where
+        G : ℕ → Type 0
+        G k = eqb (k % 4) 3 ≡ false → cond (eqb (k % 4) 1) (bit a 0) (cond (eqb (k % 4) 2) (cond (eqb (a / 2 ^ 0 % 2 ^ 2) 0) false true) false) ≡ not (eqb (a % 2 ^ (k % 4)) 0)
+        on-k : (k j : ℕ) → G j → k ≡ j → G k
+        on-k k j g p = std.Path.subst G (sym p) g
+        by : (k : ℕ) → k < 8 → G k
+        by k l = which k l (on-k k 0 (λ n. byte a)) (on-k k 1 (λ n. half a)) (on-k k 2 (λ n. word' a)) (on-k k 3 (λ n. absurd (sym n)))
+            (on-k k 4 (λ n. byte a)) (on-k k 5 (λ n. half a)) (on-k k 6 (λ n. word' a)) (on-k k 7 (λ n. absurd (sym n)))
+raised : (E : ℕ → ℕ) (k : ℕ) → Alu.port E ≡ X E (rs1 (inst E)) → cond (Alu.loads (inst E)) true (Alu.stores (inst E)) ≡ true → Alu.crooked E ≡ true
+    → k ≡ cond (Alu.loads (inst E)) 4 6 → due (look E) (inst E) k ≡ true
+unfolding due core.Rv32.misaligned
+raised E k p m c q = let w : ℕ = inst E in
+    right (unlawful w k) (ands (ands (sym (Cond.or-is (loads-is w) (stores-is w)) ∙ m) (sym (ap (λ a. not (eqb (a % 2 ^ (f3 w % 4)) 0)) (addr-is E p)) ∙ sym (crook w (Alu.addr E) m) ∙ c))
+      (is-k k (ap (λ b. cond b 4 6) (loads-is w)) q))
+  where
+    right : (a : Bool) {b : Bool} → b ≡ true → (a || b) ≡ true
+    right true h = refl
+    right false h = h
+    ands : {a b : Bool} → a ≡ true → b ≡ true → (a && b) ≡ true
+    ands {a = true} p q = q
+    ands {a = false} p q = p
+    is-k : (k : ℕ) {i j : ℕ} → i ≡ j → k ≡ i → eqb k j ≡ true
+    is-k k p q = grind
+-- a load or store that retires is aligned
+pub aligned : (m E : ℕ → ℕ) → Sound m E → fire E ≡ true → core.Rv32.is_load (inst E) || core.Rv32.is_store (inst E) ≡ true → core.Rv32.misaligned (look E) (inst E) ≡ false
+unfolding core.Rv32.misaligned
+aligned m E s r h = let w : ℕ = inst E in let v : ev E ≡ true = Say.fire-valid E s.clock.now r in
+    let i : cond (Alu.loads w) true (Alu.stores w) ≡ true = Cond.or-is (loads-is w) (stores-is w) ∙ h in
+    let p : Alu.port E ≡ X E (rs1 w) = Say.mem-port E s.clock.now v i (Cond.inl {a = fire E} r) ∙ X-rf E s.clock.i0 v (rs1 w) in
+    and-no (core.Rv32.is_load w || core.Rv32.is_store w)
+      (sym (ap (λ a. not (eqb (a % 2 ^ (f3 w % 4)) 0)) (addr-is E p)) ∙ sym (crook w (Alu.addr E) i) ∙ Say.fire-aligned E s.clock.now r i)
+  where
+    and-no : (a : Bool) {b : Bool} → b ≡ false → (a && b) ≡ false
+    and-no true p = p
+    and-no false p = refl
+-- `due` looks at nothing but the registers of the state
+other-state : (E E' : ℕ → ℕ) (w k : ℕ) → X E' ≡ X E → due (look E') w k ≡ due (look E) w k
+unfolding due core.Rv32.misaligned look
+other-state E E' w k p = ap (λ x. due (record (look E) { x = x }) w k) p
+next-e : (m E E' : ℕ → ℕ) → Halves m → Sound m E → Later E E' → cond (Alu.exe E') true (exc E') ≡ true → reserved (m (pc E' / 2)) ≡ false
+    → due (look E') (fetch m (pc E')).0 (Alu.code E') ≡ true
+next-e m E E' h s l e n =
+    either (Say.exc-e E s.clock.now (ors (one-digit l.l_CsrPlugin_exceptionPendings_1) (one-digit l.l_CsrPlugin_hadException) e))
+      (λ a. let a1 = Cond.snd {a = Alu.exe E} a in let a2 = Cond.snd {a = eqb (Alu.pc' E) (pc E)} a1 in let a3 = Cond.snd {a = cond (Alu.trapped E) false true} a2 in
+        let p : pc E' ≡ pc E = pc-later E E' l ∙ Cond.same (Cond.fst a1) in
+        to (pc E) p ∙ other-state E E' (fetch m (pc E)).0 (Alu.code E') (still (Cond.no (Cond.fst a3))) ∙ ap (due (look E) (fetch m (pc E)).0) (l.l_CsrPlugin_exceptionPortCtrl_exceptionContext_code ∙ Cond.same (Cond.snd {a = cond (fire E) false true} a3))
+          ∙ s.waits-e (Cond.inl {a = Alu.exe E} {b = exc E} (Cond.fst a)) (fine p))
+      (λ b. either b
+        (λ a. let p : pc E' ≡ dpc E = pc-later E E' l ∙ Cond.same (Cond.snd {b = eqb (Alu.pc' E) (dpc E)} a) in
+          to (dpc E) p ∙ left (look E') (fetch m (dpc E)).0 (Alu.code E') (ap (unlawful (fetch m (dpc E)).0) l.l_CsrPlugin_exceptionPortCtrl_exceptionContext_code ∙ at-decode m E h s (Cond.fst {b = eqb (Alu.pc' E) (dpc E)} a) (fine p)))
+        (λ a. let v : ev E ≡ true = Cond.fst a in let a1 = Cond.snd {a = ev E} a in let a2 = Cond.snd {a = eqb (Alu.pc' E) (epc E)} a1 in let a3 = Cond.snd {a = cond (Alu.trapped E) false true} a2 in
+          let a4 = Cond.snd {a = cond (fire E) false true} a3 in let p : pc E' ≡ epc E = pc-later E E' l ∙ Cond.same (Cond.fst a1) in
+          to (epc E) p ∙ other-state E E' (fetch m (epc E)).0 (Alu.code E') (still (Cond.no (Cond.fst a3))) ∙ ap (due (look E) (fetch m (epc E)).0) l.l_CsrPlugin_exceptionPortCtrl_exceptionContext_code
+            ∙ ap (λ w. due (look E) w (Alu.code' E)) (sym (fine-word m (epc E) (inst E) (short E) (e-word m E h s.clock v) (fine p)))
+            ∙ either a4 (λ u. left (look E) (inst E) (Alu.code' E) (unl (inst E) (Alu.code' E) u))
+                (λ u. let mem : cond (Alu.loads (inst E)) true (Alu.stores (inst E)) ≡ true = Cond.fst u in let u1 = Cond.snd {a = cond (Alu.loads (inst E)) true (Alu.stores (inst E))} u in
+                  raised E (Alu.code' E) (Say.mem-port E s.clock.now v mem (Cond.inr {a = fire E} (Cond.inl {a = cond (on E Net.n_CsrPlugin_exceptionPendings_1) true (on E Net.n_CsrPlugin_hadException)} waits)) ∙ X-rf E s.clock.i0 v (rs1 (inst E))) mem (Cond.fst u1) (Cond.same (Cond.snd {a = Alu.crooked E} u1)))))
+  where
+    ors : {a b c d : Bool} → a ≡ b → c ≡ d → cond a true c ≡ true → cond b true d ≡ true
+    ors p q r = grind
+    waits : cond (on E Net.n_CsrPlugin_exceptionPendings_1) true (on E Net.n_CsrPlugin_hadException) ≡ true
+    waits = ors (one-digit l.l_CsrPlugin_exceptionPendings_1) (one-digit l.l_CsrPlugin_hadException) e
+    to : (p : ℕ) → pc E' ≡ p → due (look E') (fetch m (pc E')).0 (Alu.code E') ≡ due (look E') (fetch m p).0 (Alu.code E')
+    to p q = ap (λ p. due (look E') (fetch m p).0 (Alu.code E')) q
+    fine : {p : ℕ} → pc E' ≡ p → reserved (m (p / 2)) ≡ false
+    fine q = ap (λ p. reserved (m (p / 2))) (sym q) ∙ n
+    still : fire E ≡ false → X E' ≡ X E
+    still nf = X-later E E' l ∙ no-write E s.clock.now (ap (λ f. cond f (on E Net.v_zz_lastStageRegFileWrite_valid) false) nf)
+    left : (c : Cpu) (w k : ℕ) → unlawful w k ≡ true → due c w k ≡ true
+    left c w k u = unfold due in ap (λ b. b || (core.Rv32.misaligned c w && eqb k (cond (core.Rv32.is_load w) 4 6))) u
+next-even : (E E' : ℕ → ℕ) → Later E E' → {m : ℕ → ℕ} → Sound m E → Alu.even-now E' ≡ true
+next-even E E' l s = moved (ors (one-digit l.l_execute_arbitration_isValid) (one-digit l.l_CsrPlugin_hadException)) l.l_IBusSimplePlugin_decodePc_pcReg l.l_decode_to_execute_PC (Say.even E s.clock.now s.even)
+  where
+    ors : {a b c d : Bool} → a ≡ b → c ≡ d → cond a true c ≡ cond b true d
+    ors p q = grind
+    moved : {v v' : Bool} {d d' e e' : ℕ} → v ≡ v' → d ≡ d' → e ≡ e' → Alu.evens v' d' e' ≡ true → Alu.evens v d e ≡ true
+    moved p q r h = grind only (p, q, r, h)
+pub sound-next : (m E E' : ℕ → ℕ) → Halves m → Sound m E → Clock m E' → Later E E' → Sound m E'
+sound-next m E E' h s c l = record { clock = c; shifting = goes-on m E E' s l; waits-d = next-d m E E' h s l; waits-e = next-e m E E' h s l; even = next-even E E' l s }
+
+-- ---- the value written
+
+add-form : (a b : ℕ) → a < 2 ^ 32 → b < 2 ^ 32 → (a + 2 ^ 32 - b) % 2 ^ 32 ≡ (a + (W - b)) % W
+add-form a b p q = let r : a + 2 ^ 32 - b ≡ a + (W - b) = omega in ap (λ v. v % 2 ^ 32) r
+alt-0 : (w : ℕ) → eqb (f3 w) 0 ≡ true → alt w ≡ cond (bit w 5) (bit w 30) false
+alt-0 w h = grind
+b-1 : (b : Bool) → cond b 1 0 ≡ b2n b
+b-1 true = refl
+b-1 false = refl
+
+-- not a shift: by the operands that execute sees
+plain : (E : ℕ → ℕ) → Facts E → writes E ≡ true → cls (inst E) ≡ true → Alu.shifts (inst E) ≡ false → value E ≡ alu (f3 (inst E)) (alt (inst E)) (Alu.s1 E) (Alu.s2 E)
+unfolding alu
+plain E f w c n =
+    let i : ℕ = inst E in let a : ℕ = Alu.s1 E in let b : ℕ = Alu.s2 E in
+    let on-k : (k : ℕ) → f3 i ≡ k → alu k (alt i) a b ≡ alu (f3 i) (alt i) a b = λ k p. ap (λ k. alu k (alt i) a b) (sym p) in
+    let is : (k : ℕ) → f3 i ≡ k → eqb (f3 i) k ≡ true = λ k p. grind in
+    let no-shift : (k : ℕ) → f3 i ≡ k → cond (eqb k 1) true (eqb k 5) ≡ true → false ≡ true = λ k p h. grind in
+    which (f3 i) (native.Nat.mod-lt (i / 2 ^ 12) (omega))
+      (λ p. add-or-sub (cond (bit i 5) (bit i 30) false) refl p ∙ on-k 0 p)
+      (λ p. absurd (no-shift 1 p refl))
+      (λ p. Say.alu-slt E f w c (is 2 p) ∙ b-1 (ltb (flip a) (flip b)) ∙ on-k 2 p)
+      (λ p. Say.alu-sltu E f w c (is 3 p) ∙ b-1 (ltb a b) ∙ on-k 3 p)
+      (λ p. Say.alu-xor E f w c (is 4 p) ∙ on-k 4 p)
+      (λ p. absurd (no-shift 5 p refl))
+      (λ p. Say.alu-or E f w c (is 6 p) ∙ on-k 6 p)
+      (λ p. Say.alu-and E f w c (is 7 p) ∙ on-k 7 p)
+  where
+    add-or-sub : (s : Bool) → cond (bit (inst E) 5) (bit (inst E) 30) false ≡ s → f3 (inst E) ≡ 0
+        → value E ≡ cond (alt (inst E)) ((Alu.s1 E + (W - Alu.s2 E)) % W) ((Alu.s1 E + Alu.s2 E) % W)
+    add-or-sub true e p = let z : eqb (f3 (inst E)) 0 ≡ true = grind in
+        Say.alu-sub E f w c z (Cond.fst e) (Cond.snd e) ∙ add-form (Alu.s1 E) (Alu.s2 E) (d32 (E Net.w_execute_SRC1)) (d32 (E Net.w_execute_SRC2))
+          ∙ ap (λ s. cond s ((Alu.s1 E + (W - Alu.s2 E)) % W) ((Alu.s1 E + Alu.s2 E) % W)) (sym (alt-0 (inst E) z ∙ e))
+    add-or-sub false e p = let z : eqb (f3 (inst E)) 0 ≡ true = grind in
+        Say.alu-add E f w c z e ∙ ap (λ s. cond s ((Alu.s1 E + (W - Alu.s2 E)) % W) ((Alu.s1 E + Alu.s2 E) % W)) (sym (alt-0 (inst E) z ∙ e))
+
+ap-lt : {a b : ℕ} → a ≡ b → b < 2 ^ 32 → a < 2 ^ 32
+ap-lt p q = grind
+zero-amount : (a b : ℕ) → a ≡ b → eqb (a / 1 % 2 ^ 5) 0 ≡ true → b % 2 ^ 5 ≡ 0
+zero-amount a b p q = grind
+as-alu : (k : ℕ) (d : Bool) (a b : ℕ) → cond (eqb k 1) true (eqb k 5) ≡ true → shift k d a (b % 2 ^ 5) ≡ alu k d a b
+unfolding alu
+as-alu k d a b h = grind
+shifted : (m E : ℕ → ℕ) → Sound m E → fire E ≡ true → writes E ≡ true → Alu.shifts (inst E) ≡ true
+    → value E ≡ alu (f3 (inst E)) (alt (inst E)) (X E (rs1 (inst E))) (operand E)
+shifted m E s h w n =
+    let v : ev E ≡ true = Say.fire-valid E s.clock.now h in let c : cls (inst E) ≡ true = shifts-cls (inst E) n in
+    result (eqb (Alu.s2 E / 1 % 2 ^ 5) 0) refl v c ∙ as-alu (f3 (inst E)) (alt (inst E)) (X E (rs1 (inst E))) (operand E) (Cond.snd {a = cls (inst E)} n)
+  where
+    result : (z : Bool) → eqb (Alu.s2 E / 1 % 2 ^ 5) 0 ≡ z → ev E ≡ true → cls (inst E) ≡ true → value E ≡ want E
+    result true e v c =
+        let o = operands m E s.clock v (Cond.inl c) (Cond.inl h) in
+        Say.shift-none E s.clock.now w n e ∙ o.0 ∙ sym (no-place (f3 (inst E)) (alt (inst E)) (X E (rs1 (inst E))) (ap-lt (sym o.0) (d32 (E Net.w_execute_SRC1))))
+          ∙ ap (shift (f3 (inst E)) (alt (inst E)) (X E (rs1 (inst E)))) (sym (zero-amount (Alu.s2 E) (operand E) o.1 e))
+    result false e v c =
+        let r = Say.shift-last E s.clock.now w n e in
+        let one : Alu.now-left E ≡ 1 = r.0 in
+        let nz : eqb (Alu.now-left E) 0 ≡ false = ap (λ v. eqb v 0) one in
+        r.1 ∙ sym (no-place (f3 (inst E)) (alt (inst E)) (Alu.once (inst E) (Alu.now-part E)) (once-32 (inst E) (Alu.now-part E)))
+          ∙ ap (λ v. shift (f3 (inst E)) (alt (inst E)) (Alu.once (inst E) (Alu.now-part E)) (v - 1)) (sym one)
+          ∙ placed (inst E) (Alu.now-part E) (Alu.now-left E) (part-32 E) n nz ∙ to-do m E s v c (Cond.inl h)
+      where
+        once-32 : (w x : ℕ) → Alu.once w x < 2 ^ 32
+        once-32 w x = grind
+
+-- ---- one clock is nothing, an arithmetic instruction, or an interrupt
+
+pub kept-csrs : (E : ℕ → ℕ) → Facts E → Alu.trapped E ≡ false → cond (cond (fire E) false true) true (cond (base (inst E)) true (cond (idle (inst E)) true (cond (cond (Alu.loads (inst E)) true (Alu.stores (inst E))) true (Alu.muls (inst E))))) ≡ true → {p : ℕ} {x : ℕ → ℕ}
+    → Alu.pc' E ≡ p → X' E ≡ x → look' E ≡ record (look E) { pc = p; x = x }
+unfolding look look'
+kept-csrs E f t c p q = let w = wide (cond (fire E) false true) (base (inst E)) (idle (inst E)) (cond (Alu.loads (inst E)) true (Alu.stores (inst E))) (Alu.muls (inst E)) (Alu.mret (inst E)) c in cpu p q (one-digit (Say.keep-mstatus-MIE E f t c)) (one-digit (Say.keep-mstatus-MPIE E f t c)) (one-digit (Say.keep-mie-MSIE E f t w))
+    (one-digit (Say.keep-mie-MTIE E f t w)) (one-digit (Say.keep-mie-MEIE E f t w)) (ap (λ v. v * 4) (Say.keep-mtvec-base E f t w)) (ap (λ v. v * 2) (Say.keep-mepc-base E f t w))
+    (cause (Say.keep-mcause-interrupt E f t w) (Say.keep-mcause-exceptionCode E f t w)) (Say.keep-mscratch E f t w)
+  where
+    wide : (a b c m k d : Bool) → cond a true (cond b true (cond c true (cond m true k))) ≡ true → cond a true (cond b true (cond c true (cond m true (cond k true d)))) ≡ true
+    wide true b c m k d h = refl
+    wide false true c m k d h = refl
+    wide false false true m k d h = refl
+    wide false false false true k d h = refl
+    wide false false false false true d h = refl
+    wide false false false false false d h = absurd h
+    cause : {a b c d : ℕ} → a % 2 ^ 1 ≡ b % 2 ^ 1 → c ≡ d → 2 ^ 31 * (a % 2) + c ≡ 2 ^ 31 * (b % 2) + d
+    cause p q = grind
+
+pub nothing : (E : ℕ → ℕ) → Facts E → fire E ≡ false → Alu.trapped E ≡ false → look' E ≡ look E
+nothing E f h t = kept-csrs E f t (Cond.inl (Cond.isnt h)) (Say.still-pc E f h t) (no-write E f (ap (λ b. cond b (on E Net.v_zz_lastStageRegFileWrite_valid) false) h)) ∙ (unfold look in refl)
+
+abbrev pub cause-of : (ℕ → ℕ) → ℕ
+cause-of E = E Net.w_CsrPlugin_interrupt_code % 2 ^ 4
+-- an exception or an interrupt is taken
+cause' : (ℕ → ℕ) → ℕ
+cause' E = 2 ^ 31 * (E Net.n_CsrPlugin_mcause_interrupt % 2) + E Net.n_CsrPlugin_mcause_exceptionCode % 2 ^ 4
+trap-taken : (E : ℕ → ℕ) → Facts E → Alu.trapped E ≡ true → look' E ≡ core.Rv32.trap (look E) (cause' E)
+unfolding look look' core.Rv32.trap cause'
+trap-taken E f tr =
+    let nf : fire E ≡ false = quiet (fire E) (Say.fire-no-trap E f) tr in
+    let m = Say.int-mie E f tr in
+    cpu (Say.trap-pc E f tr ∙ plus-0 (E Net.v_CsrPlugin_mtvec_base % 2 ^ 30 * 4)) (no-write E f (ap (λ b. cond b (on E Net.v_zz_lastStageRegFileWrite_valid) false) nf))
+      m.0 (ap (λ v. eqb v 1) m.1) (one-digit (Say.int-mie-MSIE E f tr))
+      (one-digit (Say.int-mie-MTIE E f tr)) (one-digit (Say.int-mie-MEIE E f tr)) (ap (λ v. v * 4) (Say.int-mtvec-base E f tr)) (even {c = pc E} (small (cond (ev E) true (exc E))) (Say.int-mepc E f tr))
+      refl (Say.int-mscratch E f tr)
+  where
+    small : (b : Bool) {x y : ℕ} → ltb (cond b (x % 2 ^ 32) (y % 2 ^ 32)) (2 ^ 32) ≡ true
+    small true = grind
+    small false = grind
+    even : {a c : ℕ} → ltb c (2 ^ 32) ≡ true → a * 2 + 0 ≡ c / 2 ^ 1 % 2 ^ 31 * 2 + 0 → a * 2 ≡ c / 2 * 2
+    even l q = grind
+    plus-0 : (a : ℕ) → a + 0 ≡ a
+    plus-0 a = omega
+    quiet : (b : Bool) → (b ≡ true → Alu.trapped E ≡ false) → Alu.trapped E ≡ true → b ≡ false
+    quiet false h t = refl
+    quiet true h t = absurd (sym (h refl) ∙ t)
+
+pub interrupted : (E : ℕ → ℕ) → Facts E → intr E ≡ true → look' E ≡ interrupt (look E) (cause-of E)
+unfolding core.Rv32.interrupt cause'
+interrupted E f t = let c = Say.int-cause E f t in trap-taken E f (Cond.inr {a = exc E} t) ∙ ap (core.Rv32.trap (look E)) (top c.0 c.1)
+  where
+    top : {a c d : ℕ} → eqb (a % 2) 1 ≡ true → c ≡ d → 2 ^ 31 * (a % 2) + c ≡ 2 ^ 31 + d
+    top p q = grind
+-- the exception that waited is the one the instruction at the pc raises
+pub excepted : (m E : ℕ → ℕ) → Sound m E → exc E ≡ true → intr E ≡ false → reserved (m (pc E / 2)) ≡ false → (ld : ℕ) → look' E ≡ step m (look E) ld
+unfolding cause'
+excepted m E s x n q ld = let c = Say.exc-cause E s.clock.now x n in trap-taken E s.clock.now (Cond.inl {b = intr E} x) ∙ ap (core.Rv32.trap (look E)) (bottom c.0 c.1)
+    ∙ sym (due-step m (look E) ld (Alu.code E) (unfold look in s.waits-e (Cond.inr {a = Alu.exe E} x) q))
+  where
+    bottom : {a c d : ℕ} → eqb (a % 2) 1 ≡ false → c ≡ d → 2 ^ 31 * (a % 2) + c ≡ d
+    bottom p q = grind
+
+-- ---- the value written, and the next pc, for the whole class
+
+right-value : (m E : ℕ → ℕ) → Sound m E → fire E ≡ true → cls (inst E) ≡ true → writes E ≡ true
+    → value E ≡ alu (f3 (inst E)) (alt (inst E)) (X E (rs1 (inst E))) (operand E)
+right-value m E s r c w = by (Alu.shifts (inst E)) refl
+  where
+    o : (Alu.s1 E ≡ X E (rs1 (inst E))) × (Alu.s2 E ≡ operand E)
+    o = operands m E s.clock (Say.fire-valid E s.clock.now r) (Cond.inl c) (Cond.inl r)
+    by : (b : Bool) → Alu.shifts (inst E) ≡ b → value E ≡ alu (f3 (inst E)) (alt (inst E)) (X E (rs1 (inst E))) (operand E)
+    by true e = shifted m E s r w e
+    by false e = plain E s.clock.now w c e ∙ ap (λ a. alu (f3 (inst E)) (alt (inst E)) a (Alu.s2 E)) o.0 ∙ ap (alu (f3 (inst E)) (alt (inst E)) (X E (rs1 (inst E)))) o.1
+
+abbrev pub len : (ℕ → ℕ) → ℕ
+len E = cond (short E) 2 4
+as-jalr : (w : ℕ) → is_jalr w ≡ true → jalr w ≡ true
+as-jalr w h = grind
+base-covered : (w : ℕ) → is_base w ≡ true → cover w ≡ true
+base-covered w h = Cond.inl {a = base w} (base-is w ∙ h)
+pub literal : (P : ℕ → Bool) (w k : ℕ) → P w ≡ true → P k ≡ false → eqb w k ≡ false
+literal P w k p q = by (eqb w k) refl
+  where
+    by : (b : Bool) → eqb w k ≡ b → b ≡ false
+    by false e = refl
+    by true e = sym p ∙ ap P (Cond.same e) ∙ q
+base-silent : (w : ℕ) → is_base w ≡ true → Alu.silent w ≡ is_branch w
+unfolding is_base is_alu
+base-silent w h = ap (λ c. cond (branch w) true (cond c true (Alu.idle w))) (literal is_base w 807403635 h refl) ∙ ap (λ c. cond (branch w) true (cond c true (cond (eqb (core.Rv32.opc w) 15) (ltb (f3 w) 2) false))) (literal is_base w 273678451 h refl)
+    ∙ ap (λ c. cond (branch w) true (cond c (ltb (f3 w) 2) false)) (no-fence w h) ∙ last (branch w) ∙ branch-is w
+  where
+    no-fence : (w : ℕ) → is_base w ≡ true → eqb (core.Rv32.opc w) 15 ≡ false
+    no-fence w h = grind
+    last : (b : Bool) → cond b true false ≡ b
+    last true = refl
+    last false = refl
+value-ok : (m E : ℕ → ℕ) → Sound m E → fire E ≡ true → is_base (inst E) ≡ true → writes E ≡ true → value E ≡ result (look E) (inst E) (len E)
+unfolding look result
+value-ok m E s r c w = let f : Facts E = s.clock.now in six (inst E) c
+    (λ k. right-value m E s r (cls-is (inst E) ∙ k.ka) w ∙ (grind only (k.ka)))
+    (λ k. Read.val-lui E f w k.kl ∙ (grind only (k.ka, k.kl)))
+    (λ k. Read.val-auipc E f w k.ku ∙ (grind only (k.ka, k.kl, k.ku)))
+    (λ k. Say.val-link E f w (Cond.inl k.kj) ∙ (grind only (k.ka, k.kl, k.ku)))
+    (λ k. Say.val-link E f w (Cond.inr {a = eqb (core.Rv32.opc (inst E)) 111} (as-jalr (inst E) k.kr)) ∙ (grind only (k.ka, k.kl, k.ku)))
+    (λ k. absurd (sym (Read.class-writes E f r (base-covered (inst E) c) ∙ ap (λ b. not (cond b true (eqb (dest E) 0))) (base-silent (inst E) c ∙ k.kb)) ∙ w))
+goes : (w : ℕ) → is_base w ≡ true → is_branch w ≡ false → is_jalr w ≡ false → eqb (core.Rv32.opc w) 111 ≡ false → onward w ≡ true
+goes w h b r j = grind (base-is w, branch-is w)
+same-choice : (k a b : ℕ) → k < 8 → eqb k 2 || eqb k 3 ≡ false → Read.takes k a b ≡ core.Rv32.taken k a b
+unfolding core.Rv32.taken
+same-choice k a b l n = by k l n
+  where
+    by : (k : ℕ) → k < 8 → eqb k 2 || eqb k 3 ≡ false → Read.takes k a b ≡ core.Rv32.taken k a b
+    by k l n = which k l (λ p. grind) (λ p. grind) (λ p. grind) (λ p. grind) (λ p. grind) (λ p. grind) (λ p. grind) (λ p. grind)
+even-pc : (v : Bool) (d e : ℕ) → Alu.evens v d e ≡ true → bit (cond v e d) 0 ≡ false
+even-pc true d e h = grind
+even-pc false d e h = grind
+pc-ok : (m E : ℕ → ℕ) → Sound m E → fire E ≡ true → is_base (inst E) ≡ true → Alu.pc' E ≡ target (look E) (inst E) (len E)
+unfolding look target
+pc-ok m E s r c =
+    let f : Facts E = s.clock.now in let v : ev E ≡ true = Say.fire-valid E f r in let i : ℕ = inst E in
+    let e : bit (pc E) 0 ≡ false = even-pc (cond (ev E) true (exc E)) (dpc E) (epc E) s.even in
+    six i c
+    (λ k. Say.pc-on E f r (goes i c k.kb k.kr k.kj) ∙ (grind only (k.kj, k.kr, k.kb)))
+    (λ k. Say.pc-on E f r (goes i c k.kb k.kr k.kj) ∙ (grind only (k.kj, k.kr, k.kb)))
+    (λ k. Say.pc-on E f r (goes i c k.kb k.kr k.kj) ∙ (grind only (k.kj, k.kr, k.kb)))
+    (λ k. Read.pc-jal E f r k.kj e ∙ (grind only (k.kj)))
+    (λ k. Read.pc-jalr E f r (as-jalr i k.kr) ∙ ap (λ a. (a + core.Rv32.imm_i i) % 2 ^ 32 / 2 * 2) (Say.jalr-rs1 E f r (as-jalr i k.kr) ∙ X-rf E s.clock.i0 v (rs1 i)) ∙ (grind only (k.kj, k.kr)))
+    (λ k. let b : branch i ≡ true = branch-is i ∙ k.kb in let o = operands m E s.clock v (Cond.inr {a = cls i} b) (Cond.inl r) in
+      Read.pc-branch E f r b e ∙ ap (λ t. cond t ((pc E + core.Rv32.imm_b i) % 2 ^ 32) (Read.behind E))
+          (ap (λ a. Read.takes (f3 i) a (Alu.s2 E)) o.0 ∙ ap (Read.takes (f3 i) (X E (rs1 i))) (o.1 ∙ second i (X E (rs2 i)) b)
+            ∙ same-choice (f3 i) (X E (rs1 i)) (X E (rs2 i)) (native.Nat.mod-lt (i / 2 ^ 12) (omega)) (kinds i b))
+        ∙ (grind only (k.kj, k.kr, k.kb)))
+  where
+    second : (w a : ℕ) → branch w ≡ true → cond (bit w 5) a (core.Rv32.imm_i w) ≡ a
+    second w a h = grind
+    kinds : (w : ℕ) → branch w ≡ true → eqb (f3 w) 2 || eqb (f3 w) 3 ≡ false
+    kinds w h = grind
+
+write-ok : (m E : ℕ → ℕ) → Sound m E → fire E ≡ true → is_base (inst E) ≡ true → X' E ≡ wrote (X E) (inst E) (result (look E) (inst E) (len E))
+unfolding wrote
+write-ok m E s r c =
+    let n : writes E ≡ not (cond (is_branch (inst E)) true (eqb (dest E) 0)) = Read.class-writes E s.clock.now r (base-covered (inst E) c) ∙ ap (λ b. not (cond b true (eqb (dest E) 0))) (base-silent (inst E) c) in
+    a-write E (is_branch (inst E)) s.clock.now n ∙ fun_ext (λ i. by (is_branch (inst E) || eqb (dest E) 0) refl i n)
+  where
+    v : ℕ
+    v = result (look E) (inst E) (len E)
+    by : (b : Bool) → is_branch (inst E) || eqb (dest E) 0 ≡ b → (i : ℕ) → writes E ≡ not (cond (is_branch (inst E)) true (eqb (dest E) 0))
+        → cond (eqb i (dest E) && not (is_branch (inst E) || eqb (dest E) 0)) (value E) (X E i) ≡ cond (eqb i (dest E) && not (is_branch (inst E) || eqb (dest E) 0)) v (X E i)
+    by true e i n = grind only (e)
+    by false e i n = ap (λ v. cond (eqb i (dest E) && not (is_branch (inst E) || eqb (dest E) 0)) v (X E i)) (value-ok m E s r c (n ∙ (grind only (e))))
+size : (m : ℕ → ℕ) (p : ℕ) (s : Bool) → s ≡ not (eqb (m (p / 2) % 4) 3) → cond s 2 4 ≡ (fetch m p).1
+unfolding fetch
+size m p s e = by (eqb (m (p / 2) % 4) 3) s e
+  where
+    by : (b s : Bool) → s ≡ not b → ◌≡◌ {A = ℕ} (cond s 2 4) ((cond {A = ℕ × ℕ} b (m (p / 2) + 2 ^ 16 * m ((p / 2 + 1) % 2 ^ 31), 4) (expand (m (p / 2)), 2)).1)
+    by true s e = ap (λ s. cond s 2 4) e
+    by false s e = ap (λ s. cond s 2 4) e
+
+-- the instruction that retires is the one at the pc, unless a reserved encoding stands there
+pub record Here (m E : ℕ → ℕ) : Type 0 where
+  pub valid : ev E ≡ true
+  pub it : inst E ≡ (fetch m (pc E)).0
+  pub long : len E ≡ (fetch m (pc E)).1
+pub here : (m E : ℕ → ℕ) → Halves m → Sound m E → fire E ≡ true → reserved (m (pc E / 2)) ≡ false → Here m E
+here m E h s r n =
+    let v : ev E ≡ true = Say.fire-valid E s.clock.now r in
+    let at : pc E ≡ epc E = ap (λ b. cond (cond b true (exc E)) (epc E) (dpc E)) v in
+    let i : Word m (epc E) (inst E) (short E) = e-word m E h s.clock v in record
+    { valid = v
+    ; it = fine-word m (epc E) (inst E) (short E) i (ap (λ p. reserved (m (p / 2))) (sym at) ∙ n) ∙ ap (λ p. (fetch m p).0) (sym at)
+    ; long = size m (epc E) (short E) i.len ∙ ap (λ p. (fetch m p).1) (sym at) }
+
+pub base-class : (m E : ℕ → ℕ) → Sound m E → fire E ≡ true → Here m E → (ld : ℕ) → is_base (inst E) ≡ true → look' E ≡ step m (look E) ld
+unfolding look
+base-class m E s r e ld c =
+    let f : Facts E = s.clock.now in
+    kept-csrs E f (Say.fire-no-trap E f r) (Cond.inr {a = cond (fire E) false true} (Cond.inl {a = base (inst E)} (base-is (inst E) ∙ c))) (pc-ok m E s r c) (write-ok m E s r c)
+      ∙ ap (λ w. does-base (look E) w (len E)) e.it ∙ ap (does-base (look E) (fetch m (pc E)).0) e.long ∙ sym (base-step m (look E) ld (ap is_base (sym e.it) ∙ c))

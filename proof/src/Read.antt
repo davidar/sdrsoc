@@ -1,0 +1,87 @@
+-- SPDX-License-Identifier: MIT
+-- The facts of one clock, read out one by one in the model's words. E gives the netlist's values on this clock; `new` ones are the registers'
+-- next values.
+from Prim.Native.Nat use bit_and, bit_or, bit_xor, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌, ◌<◌
+from native.Bool use eqb, ltb
+from std.Bool use Bool, cond, false, not, true
+from std.Path use ap, refl, ◌≡◌, ◌∙◌
+from core.Base use b2n, bit, field
+from core.Cond use both, fst, inl, inr, isnt, mp, no, same, snd
+from core.Alu use s1, s2, rf, opb, busy, left, part, busy', left', part', shifts, once, now-left, now-part, pc', trapped, base, branch, cover, silent, cls, dinst, dpc, dv, epc, ev, exc, fire, inst, intr, jalr, onward, pc, short
+use core.Clauses
+from core.Mean use reader, said-of
+use core.Net
+use core.Say
+from core.Regs use before, dest, on, table, value, writes
+from core.Rv32 use f3, imm_b, imm_i, imm_j, imm_u, opc, rd, rs1, rs2
+from core.Steps use Facts, Inv
+
+-- ---- the facts
+
+natmod : (a : ℕ) → a % 2 ^ 32 < 2 ^ 32
+natmod a = native.Nat.mod-lt a (omega)
+pub sign12 : (w : ℕ) → w < 2 ^ 32 → cond (bit w 31) 1048575 0 * 4096 + w / 1048576 % 4096 % 4096 ≡ imm_i w
+sign12 w l = grind
+operand : (c : Bool) (a w : ℕ) → w < 2 ^ 32 → cond c a (cond (bit w 31) 1048575 0 * 4096 + w / 1048576 % 4096 % 4096) ≡ cond c a (imm_i w)
+operand true a w l = refl
+operand false a w l = sign12 w l
+digit : (c z : Bool) (v : ℕ) → cond c (v % 2) 0 ≡ cond z 0 1 → cond c (eqb (v % 2) 1) false ≡ not z
+digit c z v h = grind
+
+abbrev pub reads : ℕ → Bool                -- what is read through the operands s1, s2
+reads w = cond (cls w) true (branch w)
+pub src2 : (E : ℕ → ℕ) → Facts E → reads (inst E) ≡ true → cond (fire E) true (busy' E) ≡ true → s2 E ≡ opb E
+src2 E f c u = Say.src2 E f c u ∙ operand (bit (inst E) 5) (rf E (rs2 (inst E))) (inst E) (natmod (E Net.v_execute_INSTRUCTION))
+-- does a retiring instruction write a register?
+pub class-writes : (E : ℕ → ℕ) → Facts E → fire E ≡ true → cover (inst E) ≡ true → writes E ≡ not (cond (silent (inst E)) true (eqb (dest E) 0))
+class-writes E f h c = digit (fire E) (cond (silent (inst E)) true (eqb (dest E) 0)) (E Net.v_zz_lastStageRegFileWrite_valid) (Say.class-writes E f h c)
+pub ld-writes : (E : ℕ → ℕ) → Facts E → fire E ≡ true → core.Alu.loads (inst E) ≡ true → writes E ≡ not (eqb (dest E) 0)
+ld-writes E f h l = digit (fire E) (eqb (dest E) 0) (E Net.v_zz_lastStageRegFileWrite_valid) (Say.ld-writes E f h l)
+pub md-writes : (E : ℕ → ℕ) → Facts E → fire E ≡ true → core.Alu.muls (inst E) ≡ true → writes E ≡ not (eqb (dest E) 0)
+md-writes E f h l = digit (fire E) (eqb (dest E) 0) (E Net.v_zz_lastStageRegFileWrite_valid) (Say.md-writes E f h l)
+
+-- lui, auipc, the jumps' links, and where the program goes on
+abbrev pub behind : (ℕ → ℕ) → ℕ
+behind E = (pc E + cond (short E) 2 4) % 2 ^ 32
+upper : (w : ℕ) → w / 2 ^ 12 % 2 ^ 20 * 2 ^ 12 + 0 ≡ imm_u w
+unfolding imm_u
+upper w = omega
+abbrev sign : ℕ → ℕ → ℕ
+sign w n = cond (bit w 31) n 0
+spread-j : (w : ℕ) → ((((sign w 2047 * 2 + w / 2 ^ 31 % 2 % 2) * 2 ^ 8 + w / 2 ^ 12 % 2 ^ 8 % 2 ^ 8) * 2 + w / 2 ^ 20 % 2 % 2) * 2 ^ 10 + w / 2 ^ 21 % 2 ^ 10 % 2 ^ 10) * 2 + 0 ≡ imm_j w
+unfolding imm_j
+spread-j w = grind
+spread-b : (w : ℕ) → ((((sign w 524287 * 2 + w / 2 ^ 31 % 2 % 2) * 2 + w / 2 ^ 7 % 2 % 2) * 2 ^ 6 + w / 2 ^ 25 % 2 ^ 6 % 2 ^ 6) * 2 ^ 4 + w / 2 ^ 8 % 2 ^ 4 % 2 ^ 4) * 2 + 0 ≡ imm_b w
+unfolding imm_b
+spread-b w = grind
+pub val-lui : (E : ℕ → ℕ) → Facts E → writes E ≡ true → eqb (opc (inst E)) 55 ≡ true → value E ≡ imm_u (inst E)
+val-lui E f w c = Say.val-lui E f w c ∙ upper (inst E)
+pub val-auipc : (E : ℕ → ℕ) → Facts E → writes E ≡ true → eqb (opc (inst E)) 23 ≡ true → value E ≡ (pc E + imm_u (inst E)) % 2 ^ 32
+val-auipc E f w c = Say.val-auipc E f w c ∙ ap (λ v. (pc E + v) % 2 ^ 32) (upper (inst E))
+pub pc-jal : (E : ℕ → ℕ) → Facts E → fire E ≡ true → eqb (opc (inst E)) 111 ≡ true → bit (pc E) 0 ≡ false → pc' E ≡ (pc E + imm_j (inst E)) % 2 ^ 32
+pc-jal E f h c e = Say.pc-jal E f h c e ∙ ap (λ v. (pc E + v) % 2 ^ 32) (spread-j (inst E))
+pub pc-jalr : (E : ℕ → ℕ) → Facts E → fire E ≡ true → jalr (inst E) ≡ true → pc' E ≡ (E Net.v_zz_RegFilePlugin_regFile_port0 % 2 ^ 32 + imm_i (inst E)) % 2 ^ 32 / 2 * 2
+pc-jalr E f h c = Say.pc-jalr E f h c
+    ∙ clear (E Net.v_zz_RegFilePlugin_regFile_port0 % 2 ^ 32 + (cond (bit (inst E) 31) 1048575 0 * 4096 + inst E / 1048576 % 4096 % 4096)) ∙ ap (λ v. (E Net.v_zz_RegFilePlugin_regFile_port0 % 2 ^ 32 + v) % 2 ^ 32 / 2 * 2) (sign12 (inst E) (natmod (E Net.v_execute_INSTRUCTION)))
+  where
+    clear : (a : ℕ) → a % 2 ^ 32 / 2 % 2 ^ 31 * 2 + 0 ≡ a % 2 ^ 32 / 2 * 2
+    clear a = omega
+abbrev pub takes : ℕ → ℕ → ℕ → Bool
+takes k a b =
+    let less = cond (cond (eqb k 4) true (eqb k 5)) (ltb ((a + 2 ^ 31) % 2 ^ 32) ((b + 2 ^ 31) % 2 ^ 32)) (ltb a b) in
+    cond (eqb k 0) (eqb a b) (cond (eqb k 1) (cond (eqb a b) false true) (cond (cond (eqb k 4) true (eqb k 6)) less (cond less false true)))
+pub pc-branch : (E : ℕ → ℕ) → Facts E → fire E ≡ true → branch (inst E) ≡ true → bit (pc E) 0 ≡ false → pc' E ≡ cond (takes (f3 (inst E)) (s1 E) (s2 E)) ((pc E + imm_b (inst E)) % 2 ^ 32) (behind E)
+pc-branch E f h c e = Say.pc-branch E f h c e
+    ∙ ap (λ v. cond (takes (f3 (inst E)) (s1 E) (s2 E)) ((pc E + v) % 2 ^ 32) (behind E)) (spread-b (inst E))
+
+-- ---- the invariants that are about more than the instruction words
+
+pub x0-is-0 : (E : ℕ → ℕ) → Inv E → ev E ≡ true → rf E 0 ≡ 0
+unfolding reader Clauses.c_x0 Clauses.c_boot Net.V table before
+x0-is-0 E i h = zero-of (on E Net.v_zz_5) (ev E) (dv E) (E Net.v_rf0 % 2 ^ 32) (said-of E (Clauses.now Clauses.c_x0) i.h_x0) (said-of E (Clauses.now Clauses.c_boot) i.h_boot) h
+  where
+    zero-of : (b e d : Bool) (v : ℕ) → cond b true (eqb v 0) ≡ true → cond b (cond (cond e true d) false true) true ≡ true → e ≡ true → v ≡ 0
+    zero-of b e d v p q r = grind
+pub trap-empty : (E : ℕ → ℕ) → Inv E → exc E ≡ true → ev E ≡ false
+unfolding reader Clauses.c_trap_empty Net.V
+trap-empty E i h = no (mp (said-of E (Clauses.now Clauses.c_trap_empty) i.h_trap_empty) (inl h))
