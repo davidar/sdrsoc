@@ -1,0 +1,21 @@
+name: What cores.py build needs
+description: A JDK, sbt, and sbt's downloads (Scala, SpinalHDL) from the cache
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-java@v6
+      with:
+        distribution: temurin
+        java-version: "11"
+    - uses: sbt/setup-sbt@v1        # the runner's image has no sbt
+      with:
+        sbt-runner-version: 1.9.7
+        disk-cache: false
+    - uses: actions/cache@v6
+      with:
+        path: |
+          ~/.ivy2
+          ~/.sbt
+          ~/.cache/coursier
+        key: sbt-${{ hashFiles('cores/manifest.json', 'cores/gen/**') }}
+        restore-keys: sbt-

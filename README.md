@@ -5,8 +5,13 @@ link layers a PC is too far away for. The gateware does the modulation, the exac
 runs Bluetooth LE's link layer (Apache NimBLE's controller) and OpenThread's radio co-processor in one firmware, and
 the PC runs the host stacks over HCI and Spinel.
 
-This repository holds the firmware (`firmware/`). The gateware of the SoC is to follow. The radio's own signal
-processing blocks are in [amaranth-sdr](https://github.com/davidar/amaranth-sdr).
+| path | what |
+|---|---|
+| `firmware/` | the firmware, its tests, and a simulated SoC and air to run it on a PC |
+| `cores/` | the RISC-V cores it runs on: four configurations of VexRiscv. Their Verilog is generated, not kept here; a manifest has its hashes |
+
+The rest of the SoC's gateware is to follow. The radio's own signal processing blocks are in
+[amaranth-sdr](https://github.com/davidar/amaranth-sdr).
 
 ## Building
 
@@ -23,6 +28,10 @@ host `gcc` / `g++`, and for Python `pyyaml`, `cryptography` and `bumble` (the la
 needed. `firmware/README.md` has the rest: the hardware contract, build options (board addresses among them: the tree
 carries none), tests, and what has run on air.
 
+The cores are not needed to build the firmware. `make cores` in the root generates the cores' Verilog into
+`cores/build` and compares it with `cores/manifest.json`; it needs a JDK and sbt, and takes about two minutes the first time.
+`cores/README.md` has the details.
+
 ## Submodules
 
 | path | what | licence |
@@ -36,4 +45,5 @@ carries none), tests, and what has run on air.
 The firmware began as a port inside a NimBLE tree, based on Apache NimBLE commit
 `aadc1b104ab97fce8cd12dfb9baa2f9553e8ebaa`. This repository starts from its state when it moved out of there.
 
-The files in this repository are MIT licensed (`LICENSE`); the submodules keep their own licences.
+The files in this repository are MIT licensed (`LICENSE`); the submodules keep their own licences. The cores' Verilog is
+generated from [VexRiscv](https://github.com/SpinalHDL/VexRiscv), which is MIT licensed too (`cores/LICENSE.VexRiscv`).

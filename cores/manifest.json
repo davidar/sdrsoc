@@ -1,0 +1,71 @@
+{
+  "vexriscv": "https://github.com/davidar/VexRiscv",
+  "tools": {
+    "java": "11",
+    "sbt": "1.9.7",
+    "scala": "2.11.12",
+    "spinalhdl": "1.9.4"
+  },
+  "cores": {
+    "stock": {
+      "module": "VexRiscv_IMACDebug",
+      "about": "LiteX's IMACDebug: five stages, caches, debug plugin",
+      "vexriscv": "b6118e5cc2a33323425df6455697139021d50c72",
+      "options": {},
+      "form": "rename",
+      "generated_sha256": "c910f3535aa3f179f1dd3c7719e5e1fd23e0d5ba05106ff44c39d8755141a79c",
+      "sha256": "1b525c61a0ffe2efe4b0b30589f7c813cfb74cbff649691cb9b461a9d46cae0c"
+    },
+    "s2_slow": {
+      "module": "VexRiscv_s2_slow",
+      "about": "two stages after fetch, no caches; keeps the debug plugin",
+      "vexriscv": "b6118e5cc2a33323425df6455697139021d50c72",
+      "options": {
+        "caches": false,
+        "stages": 2,
+        "bypass": false,
+        "barrel": false,
+        "fastMul": false,
+        "staticPrediction": false
+      },
+      "form": "rename",
+      "generated_sha256": "f2bcfe07f23dfc6b9699e6d6df6fc9642c3c7473c1180d76f8952c1b3b70572f",
+      "sha256": "b7ad48d391d0cf2a02d0078bc2163929387ce9664d0e3e6649dbe124ab53f9ce"
+    },
+    "min_traps": {
+      "module": "VexRiscv_min_traps",
+      "about": "s2_slow without the debug plugin and with the fewest CSRs",
+      "vexriscv": "b6118e5cc2a33323425df6455697139021d50c72",
+      "options": {
+        "caches": false,
+        "stages": 2,
+        "bypass": false,
+        "barrel": false,
+        "fastMul": false,
+        "staticPrediction": false,
+        "full": false
+      },
+      "form": "wrap",
+      "generated_sha256": "6582ee0fc1f85518bcbf0e2e573adb341532ffce83267208bffdfbee2edfcc91",
+      "sha256": "2ca7cfc2ae16ee677c2531ca89b42b94a574e4ade89596042ed6ad50d3650385"
+    },
+    "min_strict": {
+      "module": "VexRiscv_min_strict",
+      "about": "min_traps with the machine mode the manual asks for; the core that proof/ is about",
+      "vexriscv": "eaef67eb7f3e958368e076d745e18e33f585636a",
+      "options": {
+        "caches": false,
+        "stages": 2,
+        "bypass": false,
+        "barrel": false,
+        "fastMul": false,
+        "staticPrediction": false,
+        "full": false,
+        "strict": true
+      },
+      "form": "wrap",
+      "generated_sha256": "d2ce0c03054999d79a1e6ac41aa13e9973c1b3cc2411972b78f5bb8c3a1bb836",
+      "sha256": "5f3905d59c78a242f3adfd26e074560e01229ca7e806f3a12f204e17fd5d11d2"
+    }
+  }
+}

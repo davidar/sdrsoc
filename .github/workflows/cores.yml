@@ -1,0 +1,31 @@
+name: cores
+
+on:
+  push:
+    branches: [main]
+    paths: [cores/**, .github/workflows/cores.yml, .github/actions/core/**]
+  pull_request:
+    paths: [cores/**, .github/workflows/cores.yml, .github/actions/core/**]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  # every core generated from VexRiscv, and the hashes of the text compared with cores/manifest.json
+  generate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20          # 2 minutes with nothing cached on 4 threads of a PC; the rest is for slow downloads
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/core
+      - run: python3 cores/test_cores.py
+      - run: python3 cores/cores.py build --fresh --out verilog
+      - run: make check
+      - if: failure()
+        run: tail -n 200 cores/build/work/*/sbt.log || true
+      - uses: actions/upload-artifact@v7
+        with:
+          name: cores
+          path: verilog/*.v
+          if-no-files-found: error
