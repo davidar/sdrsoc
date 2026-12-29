@@ -1,0 +1,184 @@
+-- SPDX-License-Identifier: MIT
+-- Bluetooth Low Energy Link Layer specification (LE 1M), hand-written from the Bluetooth Core Specification v5.4,
+-- Volume 6, Part B (Link Layer Specification) and Part C (Sample Data).
+-- Section numbers stand beside each definition. Sample vectors from Vol 6, Part C are checked by computation (`refl`).
+from Prim.Native.Nat use bit_and, bit_or, bit_xor, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+from native.Bool use eqb
+from std.Bool use Bool, cond, not
+from std.List use List, [], ◌∷◌
+from std.Path use refl, ◌≡◌
+from core.Base use bit
+
+-- =============================================================================
+-- 1. Channel map helpers (Vol 6, Part B, §4.5.8.1)
+--    A 37-bit channel map `cm` uses bit i (0 <= i < 37) = 1 iff data channel i is used.
+-- =============================================================================
+
+-- Count of used data channels in [0, n) of channel map cm.
+unfoldable pub popcount-below : ℕ → ℕ → ℕ
+popcount-below cm zero = 0
+popcount-below cm (suc n) = popcount-below cm n + cond (bit cm n) 1 0
+
+abbrev pub num-used : ℕ → ℕ
+num-used cm = popcount-below cm 37
+
+-- Find the k-th used channel (0-indexed) starting at channel `ch` scanning upward through [ch, ch + rem).
+unfoldable pub remap-scan : ℕ → ℕ → ℕ → ℕ → ℕ
+remap-scan cm ch zero k = 0
+remap-scan cm ch (suc rem) k =
+  cond (bit cm ch)
+    (cond (eqb k 0) ch (remap-scan cm (suc ch) rem (k - 1)))
+    (remap-scan cm (suc ch) rem k)
+
+-- The remappingTable[idx] of Vol 6, Part B, §4.5.8.2: the idx-th used channel in ascending order.
+abbrev pub remap-table : ℕ → ℕ → ℕ
+remap-table cm idx = remap-scan cm 0 37 idx
+
+-- =============================================================================
+-- 2. Channel Selection Algorithm #1 (Vol 6, Part B, §4.5.8.2)
+--    Given lastUnmappedChannel (< 37), hopIncrement (5..16), and 37-bit channel map cm (num-used cm >= 2):
+--      unmappedChannel = (lastUnmappedChannel + hopIncrement) mod 37
+--      if channel unmappedChannel is used in cm:
+--          dataChannel = unmappedChannel
+--      else:
+--          remappingIndex = unmappedChannel mod numUsedChannels
+--          dataChannel = remappingTable[remappingIndex]
+-- =============================================================================
+
+pub record Csa1Out : Type 0 where
+  pub unmapped : ℕ
+  pub data-chan : ℕ
+
+unfoldable pub csa1-unmapped : ℕ → ℕ → ℕ
+csa1-unmapped last hop = (last + hop) % 37
+
+unfoldable pub csa1-chan : ℕ → ℕ → ℕ → ℕ
+csa1-chan last hop cm =
+  let u : ℕ = csa1-unmapped last hop in
+  cond (bit cm u) u (remap-table cm (u % num-used cm))
+
+unfoldable pub csa1 : ℕ → ℕ → ℕ → Csa1Out
+csa1 last hop cm = record { unmapped = csa1-unmapped last hop; data-chan = csa1-chan last hop cm }
+
+-- =============================================================================
+-- 3. Channel Selection Algorithm #2 (Vol 6, Part B, §4.5.8.3)
+--    channelIdentifier = (AA[31:16] XOR AA[15:0])
+--    prn_e(counter, channelIdentifier) via 3x (permute + MAM) + XOR
+-- =============================================================================
+
+-- Byte bit-reversal inside 16-bit word: perm(v) reverses bits of each byte (Vol 6, Part B, §4.5.8.3.2, Fig 4.46).
+unfoldable pub perm16 : ℕ → ℕ
+perm16 v =
+  let b1 : ℕ = bit_or (bit_and v 43690 / 2) (bit_and v 21845 * 2) in
+  let b2 : ℕ = bit_or (bit_and b1 52428 / 4) (bit_and b1 13107 * 4) in
+  bit_or (bit_and b2 61680 / 16) (bit_and b2 3855 * 16)
+
+-- Multiply-Add-Modulo: MAM(a, b) = (17 * a + b) mod 2^16 (Vol 6, Part B, §4.5.8.3.2).
+unfoldable pub mam : ℕ → ℕ → ℕ
+mam a b = (17 * a + b) % 65536
+
+unfoldable pub prn-e : ℕ → ℕ → ℕ
+prn-e counter cid =
+  let s0 : ℕ = bit_xor counter cid in
+  let s1 : ℕ = mam (perm16 s0) cid in
+  let s2 : ℕ = mam (perm16 s1) cid in
+  let s3 : ℕ = mam (perm16 s2) cid in
+  bit_xor s3 cid
+
+unfoldable pub csa2-chan : ℕ → ℕ → ℕ → ℕ
+csa2-chan counter cid cm =
+  let p : ℕ = prn-e counter cid in
+  let u : ℕ = p % 37 in
+  cond (bit cm u) u (remap-table cm (num-used cm * p / 65536))
+
+-- =============================================================================
+-- 4. CRC-24 (Vol 6, Part B, §3.1.1) and Whitening (Vol 6, Part B, §3.2)
+--    Polynomial: x^24 + x^10 + x^9 + x^6 + x^4 + x^3 + x + 1 (0x00065B in reflected / MSB-shift form).
+--    Bits enter LSB-first of each octet; state shifts left, XOR 0x00065B when (bit 23 XOR in_bit) = 1.
+-- =============================================================================
+
+unfoldable pub crc24-bit : ℕ → Bool → ℕ
+crc24-bit st b =
+  let top : Bool = bit st 23 in
+  let fb : Bool = cond top (not b) b in
+  let sh : ℕ = st * 2 % 2 ^ 24 in
+  cond fb (bit_xor sh 1627) sh
+
+unfoldable pub crc24-byte-go : ℕ → ℕ → ℕ → ℕ
+crc24-byte-go st byte zero = st
+crc24-byte-go st byte (suc k) = crc24-byte-go (crc24-bit st (eqb (byte % 2) 1)) (byte / 2) k
+
+unfoldable pub crc24-bytes : ℕ → List ℕ → ℕ
+crc24-bytes st [] = st
+crc24-bytes st (b ∷ bs) = crc24-bytes (crc24-byte-go st b 8) bs
+
+-- Whitening LFSR: x^7 + x^4 + 1. Initial state for channel ch (0..39): bit 6 = 1, bits 5..0 = ch (MSB in bit 0?
+-- Core Spec §3.2 Fig 3.4: position 0 = 1, positions 1..6 = ch[5..0]; output is position 6, taps at 0 and 4.
+-- Using standard bit-position convention st[0]=pos0 .. st[6]=pos6: init = 1 + 2*rev6(ch), or equivalently
+-- st[6]=pos0 .. st[0]=pos6: init = 64 + ch, shift right, output = st[0], feedback XORs bit 6 and bit 2 (0x44 = 68).
+unfoldable pub whiten-bit-st : ℕ → ℕ
+whiten-bit-st st =
+  let out : Bool = eqb (st % 2) 1 in
+  let sh : ℕ = st / 2 in
+  cond out (bit_xor sh 68) sh
+
+unfoldable pub whiten-byte-go : ℕ → ℕ → ℕ → ℕ → ℕ × ℕ
+whiten-byte-go st byte shift zero = (st, 0)
+whiten-byte-go st byte shift (suc k) =
+  let ob : ℕ = bit_xor (byte % 2) (st % 2) in
+  let r = whiten-byte-go (whiten-bit-st st) (byte / 2) (shift * 2) k in
+  (r.0, ob * shift + r.1)
+
+unfoldable pub whiten-bytes : ℕ → List ℕ → List ℕ
+whiten-bytes st [] = []
+whiten-bytes st (b ∷ bs) =
+  let r = whiten-byte-go st b 1 8 in
+  r.1 ∷ whiten-bytes r.0 bs
+
+-- =============================================================================
+-- 5. Official Bluetooth Core Spec Vol 6, Part C Sample Data checks (by `refl`!)
+-- =============================================================================
+
+-- Vol 6, Part C, §3.1: CSA #2 Sample Data 1 (channelIdentifier = 0x305F, all 37 channels used: 0x1FFFFFFFFF)
+-- Event 0 -> 25, Event 1 -> 20, Event 2 -> 6, Event 3 -> 21
+pub csa2-sample1-ev0 : csa2-chan 0 12383 137438953471 ≡ 25
+unfolding csa2-chan prn-e mam perm16 popcount-below remap-scan
+csa2-sample1-ev0 = refl
+
+pub csa2-sample1-ev1 : csa2-chan 1 12383 137438953471 ≡ 20
+unfolding csa2-chan prn-e mam perm16 popcount-below remap-scan
+csa2-sample1-ev1 = refl
+
+pub csa2-sample1-ev2 : csa2-chan 2 12383 137438953471 ≡ 6
+unfolding csa2-chan prn-e mam perm16 popcount-below remap-scan
+csa2-sample1-ev2 = refl
+
+pub csa2-sample1-ev3 : csa2-chan 3 12383 137438953471 ≡ 21
+unfolding csa2-chan prn-e mam perm16 popcount-below remap-scan
+csa2-sample1-ev3 = refl
+
+-- Vol 6, Part C, §3.2: CSA #2 Sample Data 2 (channelIdentifier = 0x305F, 9 channels used: {9,10,21,22,23,33,34,35,36} = 0x1E00E00600 = 128863700480)
+-- Event 6 -> 23, Event 7 -> 9, Event 8 -> 34
+pub csa2-sample2-ev6 : csa2-chan 6 12383 128863700480 ≡ 23
+unfolding csa2-chan prn-e mam perm16 popcount-below remap-scan
+csa2-sample2-ev6 = refl
+
+pub csa2-sample2-ev7 : csa2-chan 7 12383 128863700480 ≡ 9
+unfolding csa2-chan prn-e mam perm16 popcount-below remap-scan
+csa2-sample2-ev7 = refl
+
+pub csa2-sample2-ev8 : csa2-chan 8 12383 128863700480 ≡ 34
+unfolding csa2-chan prn-e mam perm16 popcount-below remap-scan
+csa2-sample2-ev8 = refl
+
+-- CSA #1 sanity check: last = 21, hop = 16 -> unmapped = (21 + 16) mod 37 = 0!
+-- On sdrsoc's 27-channel map (channels 0..26, mask = 2^27 - 1 = 134217727): channel 0 is used, so data-chan = 0.
+-- If channel 0 is NOT used (e.g. channels 1..26, mask = 134217726): remap_index = 0 mod 26 = 0 -> remappingTable[0] = 1!
+-- (Unpatched NimBLE left curchan = 37, so 37 mod 26 = 11 -> remappingTable[11] = 12 instead of 1!)
+pub csa1-check-37-used0 : csa1 21 16 134217727 ≡ record { unmapped = 0; data-chan = 0 }
+unfolding csa1 csa1-unmapped csa1-chan popcount-below remap-scan
+csa1-check-37-used0 = refl
+
+pub csa1-check-37-unused0 : csa1 21 16 134217726 ≡ record { unmapped = 0; data-chan = 1 }
+unfolding csa1 csa1-unmapped csa1-chan popcount-below remap-scan
+csa1-check-37-unused0 = refl

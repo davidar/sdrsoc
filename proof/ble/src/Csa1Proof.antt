@@ -1,0 +1,1323 @@
+-- SPDX-License-Identifier: MIT
+-- Machine-checked proof (axioms: none) that the actual compiled RV32IMC machine code of Apache NimBLE's
+-- `ble_ll_conn_calc_dci` + `ble_ll_utils_chan_map_remap` (from firmware/ext/nimble, compiled with GCC 14.2 -Os)
+-- running on `proof/src/Rv32.antt` (Rv32.step + Rv32.act, proved for VexRiscv_min_strict.v in proof/src/Theorem.antt)
+-- adheres to Bluetooth Core Specification v5.4, Vol 6, Part B, §4.5.8.2 (`Ble.csa1`) for ALL valid inputs
+-- (last < 37, 5 <= hop <= 16, cm < 2^37, 2 <= num-used cm), with Rv32.defined = true on every executed instruction.
+from Prim.Native.Nat use bit_and, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌, ◌^◌
+from native.Bits use bit_and_comm, bit_and-two-pow, bit_and-two-pow-sub-one, test_bit, test_bit_def, test_bit-div-two-pow, test_bit-mod-two-pow, two-pow-lt-two-pow, two-pow-pos, zero-test_bit
+from native.Bool use eqb, ltb
+from std.Bool use Bool, cond, false, not, true, ◌&&◌
+from std.Path use ap, refl, subst, sym, ◌≡◌, ◌∙◌
+from core.Base use bit
+from core.Cond use absurd
+from core.Ble use Csa1Out, csa1, csa1-chan, csa1-unmapped, num-used, popcount-below, remap-scan, remap-table
+from core.Csa1Code use code-fixed
+from core.Csa1Steps use at_000, at_002, at_004, at_006, at_008, at_00a, at_00c, at_00e, at_010, at_014, at_016, at_038, at_03c, at_03e, at_042, at_044, at_048, at_04a, at_04c, at_04e, at_050, at_052, at_054, at_056, at_058, at_05a, at_05e, at_062, at_064, at_068, at_06c, at_070, at_074, at_078, at_07c, at_080, at_082, at_086, at_08a, at_08e, at_090, at_092, at_096, at_09a, at_09c, at_09e, at_0a0, at_0a2, at_0a4, at_0a6, at_0a8, at_0aa, at_0ac, at_0ae, at_0b2, at_0b6, at_0ba, at_0bc, at_0be, at_0c2, at_0c6, at_0ca, at_0cc, at_0d0, at_0d2, at_0d4, at_0d8, at_0dc, at_0de, at_0f8, at_0fc, at_0fe, at_102, def_000, def_002, def_004, def_006, def_008, def_00a, def_00c, def_00e, def_010, def_014, def_016, def_038, def_03c, def_03e, def_042, def_044, def_048, def_04a, def_04c, def_04e, def_050, def_052, def_054, def_056, def_058, def_05a, def_05e, def_062, def_064, def_068, def_06c, def_070, def_074, def_078, def_07c, def_080, def_082, def_086, def_08a, def_08e, def_090, def_092, def_096, def_09a, def_09c, def_09e, def_0a0, def_0a2, def_0a4, def_0a6, def_0a8, def_0aa, def_0ac, def_0ae, def_0b2, def_0b6, def_0ba, def_0bc, def_0be, def_0c2, def_0c6, def_0ca, def_0cc, def_0d0, def_0d2, def_0d4, def_0d8, def_0dc, def_0de, def_0f8, def_0fc, def_0fe, def_102
+from core.Rv32 use W
+from core.Rv32Run use Mach, Reaches, exec1, read-after-sw, read-after-sw-other, read-word, reaches-bind, reaches-here, reaches-step, write-act
+from core.Rv32 use store
+
+-- ---- Channel-map memory contract at CONN = 4096, SP = 8192
+
+abbrev pub CONN : ℕ
+CONN = 4096
+abbrev pub SP : ℕ
+SP = 8192
+
+-- Byte i (0 <= i < 5) of 37-bit channel map cm.
+abbrev pub cm-byte : ℕ → ℕ → ℕ
+cm-byte cm i = cm / 2 ^ (8 * i) % 256
+
+-- Memory holds valid struct ble_ll_conn_sm at CONN=4096 (flags=0, chan_map=cm, hop=hop, last=last, used=num-used cm).
+pub record ConnMem (mem : ℕ → ℕ) (last hop cm : ℕ) : Type 0 where
+  pub flags0 : mem 4096 % 256 ≡ 0
+  pub flags1 : mem 4097 % 256 ≡ 0
+  pub flags2 : mem 4098 % 256 ≡ 0
+  pub flags3 : mem 4099 % 256 ≡ 0
+  pub map-b : (i : ℕ) → i < 5 → mem (4126 + i) % 256 ≡ cm-byte cm i
+  pub hop-b : mem 4140 % 256 ≡ hop
+  pub last-b : mem 4142 % 256 ≡ last
+  pub used-b : mem 4143 % 256 ≡ num-used cm
+
+-- Saved callee registers on stack at SP-32 .. SP-1 (8160..8191).
+pub record StackSaved (mem : ℕ → ℕ) (ra0 s00 s10 s20 s30 s40 : ℕ) : Type 0 where
+  pub sw-s4 : read-word mem 2042 ≡ s40
+  pub sw-s3 : read-word mem 2043 ≡ s30
+  pub sw-s2 : read-word mem 2044 ≡ s20
+  pub sw-s1 : read-word mem 2045 ≡ s10
+  pub sw-s0 : read-word mem 2046 ≡ s00
+  pub sw-ra : read-word mem 2047 ≡ ra0
+
+-- ---- Bit & popcount bridge lemmas between 37-bit cm and its 5 bytes
+
+bit-byte-eq : (cm i j : ℕ) → j < 8 → bit (cm-byte cm i) j ≡ bit cm (8 * i + j)
+bit-byte-eq cm i j lj =
+  let h1 : test_bit (cm / 2 ^ (8 * i) % 256) j ≡ test_bit cm (8 * i + j) =
+        test_bit-mod-two-pow 8 (cm / 2 ^ (8 * i)) j
+        ∙ ap (λ b. ltb j 8 && b) (test_bit-div-two-pow (8 * i) cm j)
+        ∙ grind only (lj) in
+  grind (test_bit_def (cm-byte cm i) j, test_bit_def cm (8 * i + j), h1)
+
+mask-nonzero-iff : (b j : ℕ) → j < 8 → eqb (bit_and b (2 ^ j)) 0 ≡ not (bit b j)
+mask-nonzero-iff b j lj =
+  grind (bit_and-two-pow j b, test_bit_def b j, two-pow-pos j)
+
+cm-hi-zero : (cm ch : ℕ) → cm < 2 ^ 37 → 37 ≤ ch → bit cm ch ≡ false
+cm-hi-zero cm ch lcm ge =
+  let m37 : cm ≡ cm % 2 ^ 37 = grind only (lcm) in
+  let h : test_bit cm ch ≡ false =
+        ap (λ v. test_bit v ch) m37 ∙ test_bit-mod-two-pow 37 cm ch ∙ grind only (ge) in
+  grind (test_bit_def cm ch, h)
+
+-- Popcount in [ch, ch + len)
+unfoldable pop-range : ℕ → ℕ → ℕ → ℕ
+pop-range cm ch zero = 0
+pop-range cm ch (suc len) = cond (bit cm ch) 1 0 + pop-range cm (suc ch) len
+
+pop-range-le : (cm ch n : ℕ) → pop-range cm ch n ≤ n
+unfolding pop-range
+pop-range-le cm ch zero = omega
+pop-range-le cm ch (suc n) = grind only (pop-range-le cm (suc ch) n)
+
+pop-range-add : (cm ch a b : ℕ) → pop-range cm ch (a + b) ≡ pop-range cm ch a + pop-range cm (ch + a) b
+unfolding pop-range
+pop-range-add cm ch zero b = grind
+pop-range-add cm ch (suc a) b =
+  let hs : suc a + b ≡ suc (a + b) = omega in
+  let h1 : pop-range cm ch (suc a + b) ≡ cond (bit cm ch) 1 0 + pop-range cm (suc ch) (a + b) =
+        ap (pop-range cm ch) hs in
+  let ih = pop-range-add cm (suc ch) a b in
+  let hp : suc ch + a ≡ ch + suc a = omega in
+  let h2 : pop-range cm (suc ch + a) b ≡ pop-range cm (ch + suc a) b =
+        ap (λ p. pop-range cm p b) hp in
+  grind only (h1, ih, h2)
+
+pop-range-eq-below : (cm n : ℕ) → pop-range cm 0 n ≡ popcount-below cm n
+unfolding pop-range popcount-below
+pop-range-eq-below cm zero = refl
+pop-range-eq-below cm (suc n) =
+  let hs : suc n ≡ n + 1 = omega in
+  let h1 : pop-range cm 0 (suc n) ≡ pop-range cm 0 (n + 1) = ap (pop-range cm 0) hs in
+  let h2 = pop-range-add cm 0 n 1 in
+  let ih = pop-range-eq-below cm n in
+  let h0 : 0 + n ≡ n = omega in
+  let h3 : pop-range cm (0 + n) 1 ≡ cond (bit cm n) 1 0 = ap (λ p. pop-range cm p 1) h0 ∙ grind in
+  grind only (h1, h2, ih, h3)
+
+num-used-le-37 : (cm : ℕ) → num-used cm ≤ 37
+num-used-le-37 cm =
+  subst (λ u. u ≤ 37) (pop-range-eq-below cm 37) (pop-range-le cm 0 37)
+
+pop-range-zero-byte : (cm i : ℕ) → cm-byte cm i ≡ 0 → pop-range cm (8 * i) 8 ≡ 0
+unfolding pop-range
+pop-range-zero-byte cm i hz =
+  let b0 : (j : ℕ) → j < 8 → bit cm (8 * i + j) ≡ false =
+        λ j lj. sym (bit-byte-eq cm i j lj) ∙ ap (λ v. bit v j) hz ∙ grind (test_bit_def 0 j, zero-test_bit j) in
+  let h0 = b0 0 (omega) in
+  let h1 = b0 1 (omega) in
+  let h2 = b0 2 (omega) in
+  let h3 = b0 3 (omega) in
+  let h4 = b0 4 (omega) in
+  let h5 = b0 5 (omega) in
+  let h6 = b0 6 (omega) in
+  let h7 = b0 7 (omega) in
+  grind only (h0, h1, h2, h3, h4, h5, h6, h7)
+
+pop-range-40 : (cm : ℕ) → cm < 2 ^ 37 → pop-range cm 0 40 ≡ num-used cm
+unfolding pop-range
+pop-range-40 cm lcm =
+  let h1 = pop-range-add cm 0 37 3 in
+  let h2 = pop-range-eq-below cm 37 in
+  let z37 = cm-hi-zero cm 37 lcm (omega) in
+  let z38 = cm-hi-zero cm 38 lcm (omega) in
+  let z39 = cm-hi-zero cm 39 lcm (omega) in
+  grind only (h1, h2, z37, z38, z39)
+
+remap-scan-split-miss : (cm ch a b k : ℕ) → pop-range cm ch a ≤ k
+    → remap-scan cm ch (a + b) k ≡ remap-scan cm (ch + a) b (k - pop-range cm ch a)
+unfolding remap-scan pop-range
+remap-scan-split-miss cm ch zero b k le = grind
+remap-scan-split-miss cm ch (suc a) b k le =
+  let hs : suc a + b ≡ suc (a + b) = omega in
+  let h1 : remap-scan cm ch (suc a + b) k ≡
+        cond (bit cm ch) (cond (eqb k 0) ch (remap-scan cm (suc ch) (a + b) (k - 1))) (remap-scan cm (suc ch) (a + b) k) =
+        ap (λ n. remap-scan cm ch n k) hs in
+  h1 ∙ by (bit cm ch) refl (λ le1. remap-scan-split-miss cm (suc ch) a b (k - 1) le1) (λ le0. remap-scan-split-miss cm (suc ch) a b k le0)
+  where
+    by : (c : Bool) → bit cm ch ≡ c
+        → (pop-range cm (suc ch) a ≤ k - 1 → remap-scan cm (suc ch) (a + b) (k - 1) ≡ remap-scan cm (suc ch + a) b (k - 1 - pop-range cm (suc ch) a))
+        → (pop-range cm (suc ch) a ≤ k → remap-scan cm (suc ch) (a + b) k ≡ remap-scan cm (suc ch + a) b (k - pop-range cm (suc ch) a))
+        → cond (bit cm ch) (cond (eqb k 0) ch (remap-scan cm (suc ch) (a + b) (k - 1))) (remap-scan cm (suc ch) (a + b) k)
+          ≡ remap-scan cm (ch + suc a) b (k - (cond (bit cm ch) 1 0 + pop-range cm (suc ch) a))
+    by true ec ih1 ih0 =
+      let knz : eqb k 0 ≡ false = grind only (ec, le) in
+      let h = ih1 (grind only (ec, le)) in
+      let hp : suc ch + a ≡ ch + suc a = omega in
+      let hk : k - 1 - pop-range cm (suc ch) a ≡ k - (cond (bit cm ch) 1 0 + pop-range cm (suc ch) a) = grind only (ec) in
+      grind only (ec, knz, h, hp, hk)
+    by false ec ih1 ih0 =
+      let h = ih0 (grind only (ec, le)) in
+      let hp : suc ch + a ≡ ch + suc a = omega in
+      let hk : k - pop-range cm (suc ch) a ≡ k - (cond (bit cm ch) 1 0 + pop-range cm (suc ch) a) = grind only (ec) in
+      grind only (ec, h, hp, hk)
+
+remap-scan-split-hit : (cm ch a b k : ℕ) → k < pop-range cm ch a
+    → remap-scan cm ch (a + b) k ≡ remap-scan cm ch a k
+unfolding remap-scan pop-range
+remap-scan-split-hit cm ch zero b k lt = absurd (grind only (lt))
+remap-scan-split-hit cm ch (suc a) b k lt =
+  let hs : suc a + b ≡ suc (a + b) = omega in
+  let h1 : remap-scan cm ch (suc a + b) k ≡
+        cond (bit cm ch) (cond (eqb k 0) ch (remap-scan cm (suc ch) (a + b) (k - 1))) (remap-scan cm (suc ch) (a + b) k) =
+        ap (λ n. remap-scan cm ch n k) hs in
+  h1 ∙ by (bit cm ch) (eqb k 0) refl refl
+          (λ lt1. remap-scan-split-hit cm (suc ch) a b (k - 1) lt1)
+          (λ lt0. remap-scan-split-hit cm (suc ch) a b k lt0)
+  where
+    by : (c z : Bool) → bit cm ch ≡ c → eqb k 0 ≡ z
+        → (k - 1 < pop-range cm (suc ch) a → remap-scan cm (suc ch) (a + b) (k - 1) ≡ remap-scan cm (suc ch) a (k - 1))
+        → (k < pop-range cm (suc ch) a → remap-scan cm (suc ch) (a + b) k ≡ remap-scan cm (suc ch) a k)
+        → cond (bit cm ch) (cond (eqb k 0) ch (remap-scan cm (suc ch) (a + b) (k - 1))) (remap-scan cm (suc ch) (a + b) k)
+          ≡ cond (bit cm ch) (cond (eqb k 0) ch (remap-scan cm (suc ch) a (k - 1))) (remap-scan cm (suc ch) a k)
+    by true true ec ez ih1 ih0 = grind only (ec, ez)
+    by true false ec ez ih1 ih0 = grind only (ec, ez, ih1 (grind only (ec, ez, lt)))
+    by false z ec ez ih1 ih0 = grind only (ec, ih0 (grind only (ec, lt)))
+
+remap-40-eq-37 : (cm k : ℕ) → k < num-used cm → remap-scan cm 0 40 k ≡ remap-table cm k
+remap-40-eq-37 cm k lt =
+  remap-scan-split-hit cm 0 37 3 k (subst (λ u. k < u) (sym (pop-range-eq-below cm 37)) lt)
+
+-- ---- Verification of ble_ll_utils_chan_map_remap (0xa6 .. 0x102) on Rv32.step!
+
+pub record RemapRet (st : Mach) (res ra-ret sp0 s1v : ℕ) (mem0 : ℕ → ℕ) : Type 0 where
+  pub rr-pc : st.cpu.pc ≡ ra-ret
+  pub rr-x0 : st.cpu.x 0 ≡ 0
+  pub rr-sp : st.cpu.x 2 ≡ sp0
+  pub rr-s1 : st.cpu.x 9 ≡ s1v
+  pub rr-a0 : st.cpu.x 10 ≡ res
+  pub rr-mem : st.mem ≡ mem0
+
+record InnerInv (st : Mach) (cm byte-idx bit-idx cnt target ra-ret sp0 s1v : ℕ) (mem0 : ℕ → ℕ) : Type 0 where
+  in-pc : st.cpu.pc ≡ 190          -- 0xbe
+  in-x0 : st.cpu.x 0 ≡ 0
+  in-ra : st.cpu.x 1 ≡ ra-ret
+  in-sp : st.cpu.x 2 ≡ sp0
+  in-s1 : st.cpu.x 9 ≡ s1v
+  in-a0 : st.cpu.x 10 ≡ 4126
+  in-a1 : st.cpu.x 11 ≡ target
+  in-a2 : st.cpu.x 12 ≡ bit-idx
+  in-a3 : st.cpu.x 13 ≡ 2 ^ bit-idx
+  in-a4 : st.cpu.x 14 ≡ cnt
+  in-a5 : st.cpu.x 15 ≡ byte-idx
+  in-a6 : st.cpu.x 16 ≡ cm-byte cm byte-idx
+  in-a7 : st.cpu.x 17 ≡ 5
+  in-t1 : st.cpu.x 6 ≡ 8
+  in-mem : st.mem ≡ mem0
+
+record InnerDone (st : Mach) (byte-idx cnt' target ra-ret sp0 s1v : ℕ) (mem0 : ℕ → ℕ) : Type 0 where
+  id-pc : st.cpu.pc ≡ 220          -- 0xdc
+  id-x0 : st.cpu.x 0 ≡ 0
+  id-ra : st.cpu.x 1 ≡ ra-ret
+  id-sp : st.cpu.x 2 ≡ sp0
+  id-s1 : st.cpu.x 9 ≡ s1v
+  id-a0 : st.cpu.x 10 ≡ 4126
+  id-a1 : st.cpu.x 11 ≡ target
+  id-a4 : st.cpu.x 14 ≡ cnt'
+  id-a5 : st.cpu.x 15 ≡ byte-idx
+  id-a7 : st.cpu.x 17 ≡ 5
+  id-t1 : st.cpu.x 6 ≡ 8
+  id-mem : st.mem ≡ mem0
+
+record OuterInv (st : Mach) (byte-idx cnt target ra-ret sp0 s1v : ℕ) (mem0 : ℕ → ℕ) : Type 0 where
+  ou-pc : st.cpu.pc ≡ 174          -- 0xae
+  ou-x0 : st.cpu.x 0 ≡ 0
+  ou-ra : st.cpu.x 1 ≡ ra-ret
+  ou-sp : st.cpu.x 2 ≡ sp0
+  ou-s1 : st.cpu.x 9 ≡ s1v
+  ou-a0 : st.cpu.x 10 ≡ 4126
+  ou-a1 : st.cpu.x 11 ≡ target
+  ou-a4 : st.cpu.x 14 ≡ cnt
+  ou-a5 : st.cpu.x 15 ≡ byte-idx
+  ou-a7 : st.cpu.x 17 ≡ 5
+  ou-t1 : st.cpu.x 6 ≡ 8
+  ou-mem : st.mem ≡ mem0
+
+-- Exit sequence 0xf8 -> 0xfc -> 0xfe -> 0x102 (slli 3; add; zext.b; ret)
+remap-exit : (st : Mach) (bi bj ra sp0 s1v : ℕ) (mem0 : ℕ → ℕ)
+    → bi < 5 → bj < 8 → ra < W → ra % 2 ≡ 0
+    → st.cpu.pc ≡ 248 → st.cpu.x 0 ≡ 0 → st.cpu.x 1 ≡ ra → st.cpu.x 2 ≡ sp0 → st.cpu.x 9 ≡ s1v
+    → st.cpu.x 15 ≡ bi → st.cpu.x 12 ≡ bj → st.mem ≡ mem0
+    → Reaches code-fixed st (λ s'. RemapRet s' (8 * bi + bj) ra sp0 s1v mem0)
+remap-exit st bi bj ra sp0 s1v mem0 lbi lbj lra era hpc hx0 hra hsp hs1 ha5 ha2 hmem =
+  let r1 = at_0f8 st hpc in
+  let s1 = exec1 code-fixed st in
+  let r2 = at_0fc s1 r1.rs-pc in
+  let s2 = exec1 code-fixed s1 in
+  let a0-2 : s2.cpu.x 10 ≡ 8 * bi + bj =
+        r2.rs-rd ∙ grind only (r1.rs-rd, ha5, r1.rs-other 12 refl, ha2, lbi, lbj) in
+  let r3 = at_0fe s2 r2.rs-pc (grind only (a0-2, lbi, lbj)) in
+  let s3 = exec1 code-fixed s2 in
+  let a0-3 : s3.cpu.x 10 ≡ 8 * bi + bj =
+        r3.rs-rd ∙ ap (λ x. bit_and x 255) a0-2 ∙ bit_and-two-pow-sub-one 8 (8 * bi + bj) ∙ grind only (lbi, lbj) in
+  let ra-3 : s3.cpu.x 1 ≡ ra = r3.rs-other 1 refl ∙ r2.rs-other 1 refl ∙ r1.rs-other 1 refl ∙ hra in
+  let r4 = at_102 s3 r3.rs-pc (grind only (ra-3, lra)) (grind only (ra-3, era)) in
+  reaches-step (def_0f8 st hpc)
+  (reaches-step (def_0fc s1 r1.rs-pc)
+  (reaches-step (def_0fe s2 r2.rs-pc)
+  (reaches-step (def_102 s3 r3.rs-pc)
+  (reaches-here (record
+    { rr-pc = r4.ps-pc ∙ ra-3
+    ; rr-x0 = r4.ps-x 0 ∙ r3.rs-other 0 refl ∙ r2.rs-other 0 refl ∙ r1.rs-other 0 refl ∙ hx0
+    ; rr-sp = r4.ps-x 2 ∙ r3.rs-other 2 refl ∙ r2.rs-other 2 refl ∙ r1.rs-other 2 refl ∙ hsp
+    ; rr-s1 = r4.ps-x 9 ∙ r3.rs-other 9 refl ∙ r2.rs-other 9 refl ∙ r1.rs-other 9 refl ∙ hs1
+    ; rr-a0 = r4.ps-x 10 ∙ a0-3
+    ; rr-mem = r4.ps-mem ∙ r3.rs-mem ∙ r2.rs-mem ∙ r1.rs-mem ∙ hmem })))))
+
+-- Inner loop 0xbe .. 0xd8: rem = 8 - bj remaining bit checks in byte bi.
+inner-loop : (rem : ℕ) (st : Mach) (cm bi bj cnt target ra sp0 s1v : ℕ) (mem0 : ℕ → ℕ)
+    → 0 < rem → bi < 5 → bj + rem ≡ 8 → cnt ≤ target → target < 37 → ra < W → ra % 2 ≡ 0
+    → InnerInv st cm bi bj cnt target ra sp0 s1v mem0
+    → Reaches code-fixed st (λ s'.
+        cond (ltb (target - cnt) (pop-range cm (8 * bi + bj) rem))
+          (RemapRet s' (remap-scan cm (8 * bi + bj) rem (target - cnt)) ra sp0 s1v mem0)
+          (InnerDone s' bi (cnt + pop-range cm (8 * bi + bj) rem) target ra sp0 s1v mem0))
+unfolding pop-range remap-scan
+inner-loop zero st cm bi bj cnt target ra sp0 s1v mem0 hpos lbi hsum hle hlt lra era inv = absurd (grind only (hpos))
+inner-loop (suc rem) st cm bi bj cnt target ra sp0 s1v mem0 hpos lbi hsum hle hlt lra era inv =
+  let r1 = at_0be st inv.in-pc (grind only (inv.in-a6)) in
+  let s1 = exec1 code-fixed st in
+  let r2 = at_0c2 s1 r1.rs-pc in
+  let s2 = exec1 code-fixed s1 in
+  let bit-is : bit (cm-byte cm bi) bj ≡ bit cm (8 * bi + bj) = bit-byte-eq cm bi bj (omega) in
+  let m-eq : eqb (bit_and (cm-byte cm bi) (2 ^ bj)) 0 ≡ not (bit cm (8 * bi + bj)) =
+        mask-nonzero-iff (cm-byte cm bi) bj (omega) ∙ ap not bit-is in
+  let t3-1 : s1.cpu.x 28 ≡ bit_and (cm-byte cm bi) (2 ^ bj) =
+        r1.rs-rd ∙ grind only (inv.in-a6, inv.in-a3) in
+  let x0-1 : s1.cpu.x 0 ≡ 0 = r1.rs-other 0 refl ∙ inv.in-x0 in
+  let ih-next : 0 < rem → (sn : Mach) (cnt' : ℕ) → cnt' ≤ target
+      → InnerInv sn cm bi (suc bj) cnt' target ra sp0 s1v mem0
+      → Reaches code-fixed sn (λ s'.
+          cond (ltb (target - cnt') (pop-range cm (8 * bi + suc bj) rem))
+            (RemapRet s' (remap-scan cm (8 * bi + suc bj) rem (target - cnt')) ra sp0 s1v mem0)
+            (InnerDone s' bi (cnt' + pop-range cm (8 * bi + suc bj) rem) target ra sp0 s1v mem0)) =
+        λ hpos' sn cnt' hle' inv'. inner-loop rem sn cm bi (suc bj) cnt' target ra sp0 s1v mem0 hpos' lbi (omega) hle' hlt lra era inv' in
+  by-bit (bit cm (8 * bi + bj)) refl r1 r2 m-eq t3-1 x0-1 ih-next
+  where
+    -- Advance from 0xd0 (slli a3,1; addi a2,1; zext.b a3; bne a2,t1,0xbe) to either 0xdc (rem=0) or 0xbe (rem>0).
+    from-d0 : (sd : Mach) (cnt' : ℕ)
+        → sd.cpu.pc ≡ 208 → sd.cpu.x 0 ≡ 0 → sd.cpu.x 1 ≡ ra → sd.cpu.x 2 ≡ sp0 → sd.cpu.x 9 ≡ s1v
+        → sd.cpu.x 10 ≡ 4126 → sd.cpu.x 11 ≡ target → sd.cpu.x 12 ≡ bj → sd.cpu.x 13 ≡ 2 ^ bj
+        → sd.cpu.x 14 ≡ cnt' → sd.cpu.x 15 ≡ bi → sd.cpu.x 16 ≡ cm-byte cm bi → sd.cpu.x 17 ≡ 5 → sd.cpu.x 6 ≡ 8
+        → sd.mem ≡ mem0 → cnt' ≤ target
+        → (0 < rem → (sn : Mach) (c' : ℕ) → c' ≤ target
+            → InnerInv sn cm bi (suc bj) c' target ra sp0 s1v mem0
+            → Reaches code-fixed sn (λ s'.
+                cond (ltb (target - c') (pop-range cm (8 * bi + suc bj) rem))
+                  (RemapRet s' (remap-scan cm (8 * bi + suc bj) rem (target - c')) ra sp0 s1v mem0)
+                  (InnerDone s' bi (c' + pop-range cm (8 * bi + suc bj) rem) target ra sp0 s1v mem0)))
+        → Reaches code-fixed sd (λ s'.
+            cond (ltb (target - cnt') (pop-range cm (suc (8 * bi + bj)) rem))
+              (RemapRet s' (remap-scan cm (suc (8 * bi + bj)) rem (target - cnt')) ra sp0 s1v mem0)
+              (InnerDone s' bi (cnt' + pop-range cm (suc (8 * bi + bj)) rem) target ra sp0 s1v mem0))
+    from-d0 sd cnt' dpc dx0 dra dsp ds1 da0 da1 da2 da3 da4 da5 da6 da7 dt1 dmem hle' rec =
+      let d1 = at_0d0 sd dpc in
+      let s1 = exec1 code-fixed sd in
+      let d2 = at_0d2 s1 d1.rs-pc in
+      let s2 = exec1 code-fixed s1 in
+      let a3-2 : s2.cpu.x 13 ≡ 2 ^ bj * 2 % W = d2.rs-other 13 refl ∙ d1.rs-rd ∙ ap (λ x. x * 2 % W) da3 in
+      let d3 = at_0d4 s2 d2.rs-pc (grind only (a3-2)) in
+      let s3 = exec1 code-fixed s2 in
+      let d4 = at_0d8 s3 d3.rs-pc in
+      let a2-3 : s3.cpu.x 12 ≡ suc bj =
+            d3.rs-other 12 refl ∙ d2.rs-rd ∙ grind only (d1.rs-other 12 refl, da2, hsum) in
+      let t1-3 : s3.cpu.x 6 ≡ 8 = d3.rs-other 6 refl ∙ d2.rs-other 6 refl ∙ d1.rs-other 6 refl ∙ dt1 in
+      go rem refl d1 d2 d3 d4 a3-2 a2-3 t1-3
+      where
+        go : (r : ℕ) → rem ≡ r
+            → (d1 : core.Rv32Run.RegStep sd (exec1 code-fixed sd) 210 13 (sd.cpu.x 13 * 2 ^ 1 % W))
+            → (d2 : core.Rv32Run.RegStep (exec1 code-fixed sd) (exec1 code-fixed (exec1 code-fixed sd)) 212 12 (((exec1 code-fixed sd).cpu.x 12 + 1) % W))
+            → (d3 : core.Rv32Run.RegStep (exec1 code-fixed (exec1 code-fixed sd)) (exec1 code-fixed (exec1 code-fixed (exec1 code-fixed sd))) 216 13 (bit_and ((exec1 code-fixed (exec1 code-fixed sd)).cpu.x 13) 255))
+            → (d4 : core.Rv32Run.PcStep (exec1 code-fixed (exec1 code-fixed (exec1 code-fixed sd))) (exec1 code-fixed (exec1 code-fixed (exec1 code-fixed (exec1 code-fixed sd)))) (cond (not (eqb ((exec1 code-fixed (exec1 code-fixed (exec1 code-fixed sd))).cpu.x 12) ((exec1 code-fixed (exec1 code-fixed (exec1 code-fixed sd))).cpu.x 6))) 190 220))
+            → (exec1 code-fixed (exec1 code-fixed sd)).cpu.x 13 ≡ 2 ^ bj * 2 % W
+            → (exec1 code-fixed (exec1 code-fixed (exec1 code-fixed sd))).cpu.x 12 ≡ suc bj
+            → (exec1 code-fixed (exec1 code-fixed (exec1 code-fixed sd))).cpu.x 6 ≡ 8
+            → Reaches code-fixed sd (λ s'.
+                cond (ltb (target - cnt') (pop-range cm (suc (8 * bi + bj)) rem))
+                  (RemapRet s' (remap-scan cm (suc (8 * bi + bj)) rem (target - cnt')) ra sp0 s1v mem0)
+                  (InnerDone s' bi (cnt' + pop-range cm (suc (8 * bi + bj)) rem) target ra sp0 s1v mem0))
+        go zero er d1 d2 d3 d4 a3-2 a2-3 t1-3 =
+          let s1 = exec1 code-fixed sd in
+          let s2 = exec1 code-fixed s1 in
+          let s3 = exec1 code-fixed s2 in
+          let hlt0 : ltb (target - cnt') 0 ≡ false = grind in
+          reaches-step (def_0d0 sd dpc)
+          (reaches-step (def_0d2 s1 d1.rs-pc)
+          (reaches-step (def_0d4 s2 d2.rs-pc)
+          (reaches-step (def_0d8 s3 d3.rs-pc)
+            (subst (λ r. Reaches code-fixed (exec1 code-fixed s3) (λ s'.
+                cond (ltb (target - cnt') (pop-range cm (suc (8 * bi + bj)) r))
+                  (RemapRet s' (remap-scan cm (suc (8 * bi + bj)) r (target - cnt')) ra sp0 s1v mem0)
+                  (InnerDone s' bi (cnt' + pop-range cm (suc (8 * bi + bj)) r) target ra sp0 s1v mem0)))
+              (sym er)
+              (subst (λ b. Reaches code-fixed (exec1 code-fixed s3) (λ s'.
+                  cond b
+                    (RemapRet s' 0 ra sp0 s1v mem0)
+                    (InnerDone s' bi (cnt' + 0) target ra sp0 s1v mem0)))
+                (sym hlt0)
+                (reaches-here (record
+                  { id-pc = d4.ps-pc ∙ grind only (a2-3, t1-3, hsum, er)
+                  ; id-x0 = d4.ps-x 0 ∙ d3.rs-other 0 refl ∙ d2.rs-other 0 refl ∙ d1.rs-other 0 refl ∙ dx0
+                  ; id-ra = d4.ps-x 1 ∙ d3.rs-other 1 refl ∙ d2.rs-other 1 refl ∙ d1.rs-other 1 refl ∙ dra
+                  ; id-sp = d4.ps-x 2 ∙ d3.rs-other 2 refl ∙ d2.rs-other 2 refl ∙ d1.rs-other 2 refl ∙ dsp
+                  ; id-s1 = d4.ps-x 9 ∙ d3.rs-other 9 refl ∙ d2.rs-other 9 refl ∙ d1.rs-other 9 refl ∙ ds1
+                  ; id-a0 = d4.ps-x 10 ∙ d3.rs-other 10 refl ∙ d2.rs-other 10 refl ∙ d1.rs-other 10 refl ∙ da0
+                  ; id-a1 = d4.ps-x 11 ∙ d3.rs-other 11 refl ∙ d2.rs-other 11 refl ∙ d1.rs-other 11 refl ∙ da1
+                  ; id-a4 = d4.ps-x 14 ∙ d3.rs-other 14 refl ∙ d2.rs-other 14 refl ∙ d1.rs-other 14 refl ∙ da4 ∙ grind
+                  ; id-a5 = d4.ps-x 15 ∙ d3.rs-other 15 refl ∙ d2.rs-other 15 refl ∙ d1.rs-other 15 refl ∙ da5
+                  ; id-a7 = d4.ps-x 17 ∙ d3.rs-other 17 refl ∙ d2.rs-other 17 refl ∙ d1.rs-other 17 refl ∙ da7
+                  ; id-t1 = d4.ps-x 6 ∙ t1-3
+                  ; id-mem = d4.ps-mem ∙ d3.rs-mem ∙ d2.rs-mem ∙ d1.rs-mem ∙ dmem })))))))
+        go (suc r') er d1 d2 d3 d4 a3-2 a2-3 t1-3 =
+          let s1 = exec1 code-fixed sd in
+          let s2 = exec1 code-fixed s1 in
+          let s3 = exec1 code-fixed s2 in
+          let s4 = exec1 code-fixed s3 in
+          let p2lt : 2 ^ suc bj < 256 = two-pow-lt-two-pow (suc bj) 8 (omega (hsum, er)) in
+          let p2mul : 2 ^ bj * 2 ≡ 2 ^ suc bj = grind in
+          let a3-3 : s3.cpu.x 13 ≡ 2 ^ suc bj =
+                d3.rs-rd ∙ ap (λ x. bit_and x 255) a3-2 ∙ bit_and-two-pow-sub-one 8 (2 ^ bj * 2 % W)
+                ∙ grind only (p2mul, p2lt) in
+          let inv4 : InnerInv s4 cm bi (suc bj) cnt' target ra sp0 s1v mem0 = record
+                { in-pc = d4.ps-pc ∙ grind only (a2-3, t1-3, hsum, er)
+                ; in-x0 = d4.ps-x 0 ∙ d3.rs-other 0 refl ∙ d2.rs-other 0 refl ∙ d1.rs-other 0 refl ∙ dx0
+                ; in-ra = d4.ps-x 1 ∙ d3.rs-other 1 refl ∙ d2.rs-other 1 refl ∙ d1.rs-other 1 refl ∙ dra
+                ; in-sp = d4.ps-x 2 ∙ d3.rs-other 2 refl ∙ d2.rs-other 2 refl ∙ d1.rs-other 2 refl ∙ dsp
+                ; in-s1 = d4.ps-x 9 ∙ d3.rs-other 9 refl ∙ d2.rs-other 9 refl ∙ d1.rs-other 9 refl ∙ ds1
+                ; in-a0 = d4.ps-x 10 ∙ d3.rs-other 10 refl ∙ d2.rs-other 10 refl ∙ d1.rs-other 10 refl ∙ da0
+                ; in-a1 = d4.ps-x 11 ∙ d3.rs-other 11 refl ∙ d2.rs-other 11 refl ∙ d1.rs-other 11 refl ∙ da1
+                ; in-a2 = d4.ps-x 12 ∙ a2-3
+                ; in-a3 = d4.ps-x 13 ∙ a3-3
+                ; in-a4 = d4.ps-x 14 ∙ d3.rs-other 14 refl ∙ d2.rs-other 14 refl ∙ d1.rs-other 14 refl ∙ da4
+                ; in-a5 = d4.ps-x 15 ∙ d3.rs-other 15 refl ∙ d2.rs-other 15 refl ∙ d1.rs-other 15 refl ∙ da5
+                ; in-a6 = d4.ps-x 16 ∙ d3.rs-other 16 refl ∙ d2.rs-other 16 refl ∙ d1.rs-other 16 refl ∙ da6
+                ; in-a7 = d4.ps-x 17 ∙ d3.rs-other 17 refl ∙ d2.rs-other 17 refl ∙ d1.rs-other 17 refl ∙ da7
+                ; in-t1 = d4.ps-x 6 ∙ t1-3
+                ; in-mem = d4.ps-mem ∙ d3.rs-mem ∙ d2.rs-mem ∙ d1.rs-mem ∙ dmem } in
+          let step-eq : 8 * bi + suc bj ≡ suc (8 * bi + bj) = omega in
+          reaches-step (def_0d0 sd dpc)
+          (reaches-step (def_0d2 s1 d1.rs-pc)
+          (reaches-step (def_0d4 s2 d2.rs-pc)
+          (reaches-step (def_0d8 s3 d3.rs-pc)
+            (subst (λ p. Reaches code-fixed s4 (λ s'.
+                cond (ltb (target - cnt') (pop-range cm p rem))
+                  (RemapRet s' (remap-scan cm p rem (target - cnt')) ra sp0 s1v mem0)
+                  (InnerDone s' bi (cnt' + pop-range cm p rem) target ra sp0 s1v mem0)))
+              step-eq (rec (omega (er)) s4 cnt' hle' inv4)))))
+    by-bit : (b : Bool) → bit cm (8 * bi + bj) ≡ b
+        → (r1 : core.Rv32Run.RegStep st (exec1 code-fixed st) 194 28 (bit_and (st.cpu.x 16) (st.cpu.x 13)))
+        → (r2 : core.Rv32Run.PcStep (exec1 code-fixed st) (exec1 code-fixed (exec1 code-fixed st)) (cond (eqb ((exec1 code-fixed st).cpu.x 28) ((exec1 code-fixed st).cpu.x 0)) 208 198))
+        → eqb (bit_and (cm-byte cm bi) (2 ^ bj)) 0 ≡ not (bit cm (8 * bi + bj))
+        → (exec1 code-fixed st).cpu.x 28 ≡ bit_and (cm-byte cm bi) (2 ^ bj)
+        → (exec1 code-fixed st).cpu.x 0 ≡ 0
+        → (0 < rem → (sn : Mach) (c' : ℕ) → c' ≤ target
+            → InnerInv sn cm bi (suc bj) c' target ra sp0 s1v mem0
+            → Reaches code-fixed sn (λ s'.
+                cond (ltb (target - c') (pop-range cm (8 * bi + suc bj) rem))
+                  (RemapRet s' (remap-scan cm (8 * bi + suc bj) rem (target - c')) ra sp0 s1v mem0)
+                  (InnerDone s' bi (c' + pop-range cm (8 * bi + suc bj) rem) target ra sp0 s1v mem0)))
+        → Reaches code-fixed st (λ s'.
+            cond (ltb (target - cnt) (cond (bit cm (8 * bi + bj)) 1 0 + pop-range cm (suc (8 * bi + bj)) rem))
+              (RemapRet s' (cond (bit cm (8 * bi + bj)) (cond (eqb (target - cnt) 0) (8 * bi + bj) (remap-scan cm (suc (8 * bi + bj)) rem (target - cnt - 1))) (remap-scan cm (suc (8 * bi + bj)) rem (target - cnt))) ra sp0 s1v mem0)
+              (InnerDone s' bi (cnt + (cond (bit cm (8 * bi + bj)) 1 0 + pop-range cm (suc (8 * bi + bj)) rem)) target ra sp0 s1v mem0))
+    by-bit false eb r1 r2 m-eq t3-1 x0-1 rec =
+      let s1 = exec1 code-fixed st in
+      let s2 = exec1 code-fixed s1 in
+      let pc2 : s2.cpu.pc ≡ 208 = r2.ps-pc ∙ grind only (t3-1, x0-1, m-eq, eb) in
+      let sub = from-d0 s2 cnt pc2 (r2.ps-x 0 ∙ x0-1)
+            (r2.ps-x 1 ∙ r1.rs-other 1 refl ∙ inv.in-ra)
+            (r2.ps-x 2 ∙ r1.rs-other 2 refl ∙ inv.in-sp)
+            (r2.ps-x 9 ∙ r1.rs-other 9 refl ∙ inv.in-s1)
+            (r2.ps-x 10 ∙ r1.rs-other 10 refl ∙ inv.in-a0)
+            (r2.ps-x 11 ∙ r1.rs-other 11 refl ∙ inv.in-a1)
+            (r2.ps-x 12 ∙ r1.rs-other 12 refl ∙ inv.in-a2)
+            (r2.ps-x 13 ∙ r1.rs-other 13 refl ∙ inv.in-a3)
+            (r2.ps-x 14 ∙ r1.rs-other 14 refl ∙ inv.in-a4)
+            (r2.ps-x 15 ∙ r1.rs-other 15 refl ∙ inv.in-a5)
+            (r2.ps-x 16 ∙ r1.rs-other 16 refl ∙ inv.in-a6)
+            (r2.ps-x 17 ∙ r1.rs-other 17 refl ∙ inv.in-a7)
+            (r2.ps-x 6 ∙ r1.rs-other 6 refl ∙ inv.in-t1)
+            (r2.ps-mem ∙ r1.rs-mem ∙ inv.in-mem) hle rec in
+      let z0 : pop-range cm (suc (8 * bi + bj)) rem ≡ 0 + pop-range cm (suc (8 * bi + bj)) rem = omega in
+      reaches-step (def_0be st inv.in-pc)
+      (reaches-step (def_0c2 s1 r1.rs-pc)
+        (subst (λ b. Reaches code-fixed s2 (λ s'.
+            cond (ltb (target - cnt) (cond b 1 0 + pop-range cm (suc (8 * bi + bj)) rem))
+              (RemapRet s' (cond b (cond (eqb (target - cnt) 0) (8 * bi + bj) (remap-scan cm (suc (8 * bi + bj)) rem (target - cnt - 1))) (remap-scan cm (suc (8 * bi + bj)) rem (target - cnt))) ra sp0 s1v mem0)
+              (InnerDone s' bi (cnt + (cond b 1 0 + pop-range cm (suc (8 * bi + bj)) rem)) target ra sp0 s1v mem0)))
+          (sym eb)
+          (subst (λ p. Reaches code-fixed s2 (λ s'.
+              cond (ltb (target - cnt) p)
+                (RemapRet s' (remap-scan cm (suc (8 * bi + bj)) rem (target - cnt)) ra sp0 s1v mem0)
+                (InnerDone s' bi (cnt + p) target ra sp0 s1v mem0)))
+            z0 sub)))
+    by-bit true eb r1 r2 m-eq t3-1 x0-1 rec =
+      let s1 = exec1 code-fixed st in
+      let s2 = exec1 code-fixed s1 in
+      let pc2 : s2.cpu.pc ≡ 198 = r2.ps-pc ∙ grind only (t3-1, x0-1, m-eq, eb) in
+      let r3 = at_0c6 s2 pc2 in
+      let s3 = exec1 code-fixed s2 in
+      let a1-2 : s2.cpu.x 11 ≡ target = r2.ps-x 11 ∙ r1.rs-other 11 refl ∙ inv.in-a1 in
+      let a4-2 : s2.cpu.x 14 ≡ cnt = r2.ps-x 14 ∙ r1.rs-other 14 refl ∙ inv.in-a4 in
+      by-eq (eqb target cnt) refl pc2 r3 a1-2 a4-2
+      where
+        by-eq : (e : Bool) → eqb target cnt ≡ e → (exec1 code-fixed (exec1 code-fixed st)).cpu.pc ≡ 198
+            → (r3 : core.Rv32Run.PcStep (exec1 code-fixed (exec1 code-fixed st)) (exec1 code-fixed (exec1 code-fixed (exec1 code-fixed st))) (cond (eqb ((exec1 code-fixed (exec1 code-fixed st)).cpu.x 11) ((exec1 code-fixed (exec1 code-fixed st)).cpu.x 14)) 248 202))
+            → (exec1 code-fixed (exec1 code-fixed st)).cpu.x 11 ≡ target
+            → (exec1 code-fixed (exec1 code-fixed st)).cpu.x 14 ≡ cnt
+            → Reaches code-fixed st (λ s'.
+                cond (ltb (target - cnt) (cond (bit cm (8 * bi + bj)) 1 0 + pop-range cm (suc (8 * bi + bj)) rem))
+                  (RemapRet s' (cond (bit cm (8 * bi + bj)) (cond (eqb (target - cnt) 0) (8 * bi + bj) (remap-scan cm (suc (8 * bi + bj)) rem (target - cnt - 1))) (remap-scan cm (suc (8 * bi + bj)) rem (target - cnt))) ra sp0 s1v mem0)
+                  (InnerDone s' bi (cnt + (cond (bit cm (8 * bi + bj)) 1 0 + pop-range cm (suc (8 * bi + bj)) rem)) target ra sp0 s1v mem0))
+        by-eq true heq pc2 r3 a1-2 a4-2 =
+          let s1 = exec1 code-fixed st in
+          let s2 = exec1 code-fixed s1 in
+          let s3 = exec1 code-fixed s2 in
+          let pc3 : s3.cpu.pc ≡ 248 = r3.ps-pc ∙ grind only (a1-2, a4-2, heq) in
+          let ex = remap-exit s3 bi bj ra sp0 s1v mem0 lbi (omega) lra era pc3
+                (r3.ps-x 0 ∙ r2.ps-x 0 ∙ x0-1)
+                (r3.ps-x 1 ∙ r2.ps-x 1 ∙ r1.rs-other 1 refl ∙ inv.in-ra)
+                (r3.ps-x 2 ∙ r2.ps-x 2 ∙ r1.rs-other 2 refl ∙ inv.in-sp)
+                (r3.ps-x 9 ∙ r2.ps-x 9 ∙ r1.rs-other 9 refl ∙ inv.in-s1)
+                (r3.ps-x 15 ∙ r2.ps-x 15 ∙ r1.rs-other 15 refl ∙ inv.in-a5)
+                (r3.ps-x 12 ∙ r2.ps-x 12 ∙ r1.rs-other 12 refl ∙ inv.in-a2)
+                (r3.ps-mem ∙ r2.ps-mem ∙ r1.rs-mem ∙ inv.in-mem) in
+          let hlt-t : ltb (target - cnt) (1 + pop-range cm (suc (8 * bi + bj)) rem) ≡ true = grind only (heq) in
+          let h0-t : eqb (target - cnt) 0 ≡ true = grind only (heq) in
+          reaches-step (def_0be st inv.in-pc)
+          (reaches-step (def_0c2 s1 r1.rs-pc)
+          (reaches-step (def_0c6 s2 pc2)
+            (subst (λ b. Reaches code-fixed s3 (λ s'.
+                cond (ltb (target - cnt) (cond b 1 0 + pop-range cm (suc (8 * bi + bj)) rem))
+                  (RemapRet s' (cond b (cond (eqb (target - cnt) 0) (8 * bi + bj) (remap-scan cm (suc (8 * bi + bj)) rem (target - cnt - 1))) (remap-scan cm (suc (8 * bi + bj)) rem (target - cnt))) ra sp0 s1v mem0)
+                  (InnerDone s' bi (cnt + (cond b 1 0 + pop-range cm (suc (8 * bi + bj)) rem)) target ra sp0 s1v mem0)))
+              (sym eb)
+              (subst (λ p. Reaches code-fixed s3 (λ s'. cond p (RemapRet s' (cond (eqb (target - cnt) 0) (8 * bi + bj) (remap-scan cm (suc (8 * bi + bj)) rem (target - cnt - 1))) ra sp0 s1v mem0) (InnerDone s' bi (cnt + (1 + pop-range cm (suc (8 * bi + bj)) rem)) target ra sp0 s1v mem0)))
+                (sym hlt-t)
+                (subst (λ q. Reaches code-fixed s3 (λ s'. RemapRet s' (cond q (8 * bi + bj) (remap-scan cm (suc (8 * bi + bj)) rem (target - cnt - 1))) ra sp0 s1v mem0))
+                  (sym h0-t) ex)))))
+        by-eq false heq pc2 r3 a1-2 a4-2 =
+          let s1 = exec1 code-fixed st in
+          let s2 = exec1 code-fixed s1 in
+          let s3 = exec1 code-fixed s2 in
+          let pc3 : s3.cpu.pc ≡ 202 = r3.ps-pc ∙ grind only (a1-2, a4-2, heq) in
+          let r4 = at_0ca s3 pc3 in
+          let s4 = exec1 code-fixed s3 in
+          let a4-4 : s4.cpu.x 14 ≡ suc cnt = r4.rs-rd ∙ grind only (r3.ps-x 14, a4-2, hle, hlt) in
+          let r5 = at_0cc s4 r4.rs-pc (grind only (a4-4, hle, hlt)) in
+          let s5 = exec1 code-fixed s4 in
+          let a4-5 : s5.cpu.x 14 ≡ suc cnt =
+                r5.rs-rd ∙ ap (λ x. bit_and x 255) a4-4 ∙ bit_and-two-pow-sub-one 8 (suc cnt) ∙ grind only (hle, hlt) in
+          let sub = from-d0 s5 (suc cnt) r5.rs-pc
+                (r5.rs-other 0 refl ∙ r4.rs-other 0 refl ∙ r3.ps-x 0 ∙ r2.ps-x 0 ∙ x0-1)
+                (r5.rs-other 1 refl ∙ r4.rs-other 1 refl ∙ r3.ps-x 1 ∙ r2.ps-x 1 ∙ r1.rs-other 1 refl ∙ inv.in-ra)
+                (r5.rs-other 2 refl ∙ r4.rs-other 2 refl ∙ r3.ps-x 2 ∙ r2.ps-x 2 ∙ r1.rs-other 2 refl ∙ inv.in-sp)
+                (r5.rs-other 9 refl ∙ r4.rs-other 9 refl ∙ r3.ps-x 9 ∙ r2.ps-x 9 ∙ r1.rs-other 9 refl ∙ inv.in-s1)
+                (r5.rs-other 10 refl ∙ r4.rs-other 10 refl ∙ r3.ps-x 10 ∙ r2.ps-x 10 ∙ r1.rs-other 10 refl ∙ inv.in-a0)
+                (r5.rs-other 11 refl ∙ r4.rs-other 11 refl ∙ r3.ps-x 11 ∙ a1-2)
+                (r5.rs-other 12 refl ∙ r4.rs-other 12 refl ∙ r3.ps-x 12 ∙ r2.ps-x 12 ∙ r1.rs-other 12 refl ∙ inv.in-a2)
+                (r5.rs-other 13 refl ∙ r4.rs-other 13 refl ∙ r3.ps-x 13 ∙ r2.ps-x 13 ∙ r1.rs-other 13 refl ∙ inv.in-a3)
+                a4-5
+                (r5.rs-other 15 refl ∙ r4.rs-other 15 refl ∙ r3.ps-x 15 ∙ r2.ps-x 15 ∙ r1.rs-other 15 refl ∙ inv.in-a5)
+                (r5.rs-other 16 refl ∙ r4.rs-other 16 refl ∙ r3.ps-x 16 ∙ r2.ps-x 16 ∙ r1.rs-other 16 refl ∙ inv.in-a6)
+                (r5.rs-other 17 refl ∙ r4.rs-other 17 refl ∙ r3.ps-x 17 ∙ r2.ps-x 17 ∙ r1.rs-other 17 refl ∙ inv.in-a7)
+                (r5.rs-other 6 refl ∙ r4.rs-other 6 refl ∙ r3.ps-x 6 ∙ r2.ps-x 6 ∙ r1.rs-other 6 refl ∙ inv.in-t1)
+                (r5.rs-mem ∙ r4.rs-mem ∙ r3.ps-mem ∙ r2.ps-mem ∙ r1.rs-mem ∙ inv.in-mem)
+                (grind only (hle, heq)) rec in
+          let hlt-eq : ltb (target - suc cnt) (pop-range cm (suc (8 * bi + bj)) rem)
+                     ≡ ltb (target - cnt) (1 + pop-range cm (suc (8 * bi + bj)) rem) = grind only (hle, heq) in
+          let hsub-eq : target - suc cnt ≡ target - cnt - 1 = omega in
+          let hadd-eq : suc cnt + pop-range cm (suc (8 * bi + bj)) rem ≡ cnt + (1 + pop-range cm (suc (8 * bi + bj)) rem) = omega in
+          let h0-f : eqb (target - cnt) 0 ≡ false = grind only (hle, heq) in
+          reaches-step (def_0be st inv.in-pc)
+          (reaches-step (def_0c2 s1 r1.rs-pc)
+          (reaches-step (def_0c6 s2 pc2)
+          (reaches-step (def_0ca s3 pc3)
+          (reaches-step (def_0cc s4 r4.rs-pc)
+            (subst (λ b. Reaches code-fixed s5 (λ s'.
+                cond (ltb (target - cnt) (cond b 1 0 + pop-range cm (suc (8 * bi + bj)) rem))
+                  (RemapRet s' (cond b (cond (eqb (target - cnt) 0) (8 * bi + bj) (remap-scan cm (suc (8 * bi + bj)) rem (target - cnt - 1))) (remap-scan cm (suc (8 * bi + bj)) rem (target - cnt))) ra sp0 s1v mem0)
+                  (InnerDone s' bi (cnt + (cond b 1 0 + pop-range cm (suc (8 * bi + bj)) rem)) target ra sp0 s1v mem0)))
+              (sym eb)
+              (subst (λ q. Reaches code-fixed s5 (λ s'.
+                  cond (ltb (target - cnt) (1 + pop-range cm (suc (8 * bi + bj)) rem))
+                    (RemapRet s' (cond q (8 * bi + bj) (remap-scan cm (suc (8 * bi + bj)) rem (target - cnt - 1))) ra sp0 s1v mem0)
+                    (InnerDone s' bi (cnt + (1 + pop-range cm (suc (8 * bi + bj)) rem)) target ra sp0 s1v mem0)))
+                (sym h0-f)
+                (subst (λ b. Reaches code-fixed s5 (λ s'.
+                    cond b (RemapRet s' (remap-scan cm (suc (8 * bi + bj)) rem (target - cnt - 1)) ra sp0 s1v mem0)
+                           (InnerDone s' bi (cnt + (1 + pop-range cm (suc (8 * bi + bj)) rem)) target ra sp0 s1v mem0)))
+                  hlt-eq
+                  (subst (λ d. Reaches code-fixed s5 (λ s'.
+                      cond (ltb (target - suc cnt) (pop-range cm (suc (8 * bi + bj)) rem))
+                        (RemapRet s' (remap-scan cm (suc (8 * bi + bj)) rem d) ra sp0 s1v mem0)
+                        (InnerDone s' bi (cnt + (1 + pop-range cm (suc (8 * bi + bj)) rem)) target ra sp0 s1v mem0)))
+                    hsub-eq
+                    (subst (λ sm. Reaches code-fixed s5 (λ s'.
+                        cond (ltb (target - suc cnt) (pop-range cm (suc (8 * bi + bj)) rem))
+                          (RemapRet s' (remap-scan cm (suc (8 * bi + bj)) rem (target - suc cnt)) ra sp0 s1v mem0)
+                          (InnerDone s' bi sm target ra sp0 s1v mem0)))
+                      hadd-eq sub)))))))))
+
+-- Outer loop 0xae .. 0xde: rb remaining bytes (bi + rb = 5), guaranteed hit: target - cnt < pop-range cm (8*bi) (8*rb).
+outer-loop : (rb : ℕ) (st : Mach) (cm bi cnt target ra sp0 s1v : ℕ) (mem0 : ℕ → ℕ)
+    → bi + rb ≡ 5 → cnt ≤ target → target < 37 → target - cnt < pop-range cm (8 * bi) (8 * rb)
+    → ra < W → ra % 2 ≡ 0
+    → ((i : ℕ) → i < 5 → mem0 (4126 + i) % 256 ≡ cm-byte cm i)
+    → OuterInv st bi cnt target ra sp0 s1v mem0
+    → Reaches code-fixed st (λ s'. RemapRet s' (remap-scan cm (8 * bi) (8 * rb) (target - cnt)) ra sp0 s1v mem0)
+outer-loop zero st cm bi cnt target ra sp0 s1v mem0 hsum hle hlt hrem lra era hmap inv =
+  absurd (grind only (hrem, pop-range-le cm (8 * bi) 0))
+outer-loop (suc rb) st cm bi cnt target ra sp0 s1v mem0 hsum hle hlt hrem lra era hmap inv =
+  let r1 = at_0ae st inv.ou-pc in
+  let s1 = exec1 code-fixed st in
+  let a3-1 : s1.cpu.x 13 ≡ 4126 + bi = r1.rs-rd ∙ grind only (inv.ou-a0, inv.ou-a5, hsum) in
+  let r2 = at_0b2 s1 r1.rs-pc in
+  let s2 = exec1 code-fixed s1 in
+  let a6-2 : s2.cpu.x 16 ≡ cm-byte cm bi =
+        r2.rs-rd ∙ ap (λ a. s1.mem a % 256) (grind only (a3-1, hsum))
+        ∙ ap (λ m. m (4126 + bi) % 256) (r1.rs-mem ∙ inv.ou-mem)
+        ∙ hmap bi (omega) in
+  let r3 = at_0b6 s2 r2.rs-pc in
+  let s3 = exec1 code-fixed s2 in
+  let x0-2 : s2.cpu.x 0 ≡ 0 = r2.rs-other 0 refl ∙ r1.rs-other 0 refl ∙ inv.ou-x0 in
+  let ih-next : (sn : Mach) (cnt' : ℕ) → cnt' ≤ target → target - cnt' < pop-range cm (8 * suc bi) (8 * rb)
+      → OuterInv sn (suc bi) cnt' target ra sp0 s1v mem0
+      → Reaches code-fixed sn (λ s'. RemapRet s' (remap-scan cm (8 * suc bi) (8 * rb) (target - cnt')) ra sp0 s1v mem0) =
+        λ sn cnt' hle' hrem' inv'. outer-loop rb sn cm (suc bi) cnt' target ra sp0 s1v mem0 (omega) hle' hlt hrem' lra era hmap inv' in
+  by-zero (eqb (cm-byte cm bi) 0) refl r1 r2 r3 a6-2 x0-2 ih-next
+  where
+    -- From 0xdc (addi a5, 1; bne a5, a7, 0xae), advance to next byte (suc bi) when pop-range cm (8*bi) 8 <= target - cnt.
+    from-dc : (sd : Mach) (cnt' : ℕ)
+        → InnerDone sd bi cnt' target ra sp0 s1v mem0
+        → cnt' ≡ cnt + pop-range cm (8 * bi) 8
+        → pop-range cm (8 * bi) 8 ≤ target - cnt
+        → ((sn : Mach) (c' : ℕ) → c' ≤ target → target - c' < pop-range cm (8 * suc bi) (8 * rb)
+            → OuterInv sn (suc bi) c' target ra sp0 s1v mem0
+            → Reaches code-fixed sn (λ s'. RemapRet s' (remap-scan cm (8 * suc bi) (8 * rb) (target - c')) ra sp0 s1v mem0))
+        → Reaches code-fixed sd (λ s'. RemapRet s' (remap-scan cm (8 * bi) (8 * suc rb) (target - cnt)) ra sp0 s1v mem0)
+    from-dc sd cnt' id hcnt hmiss rec =
+      let split-p : pop-range cm (8 * bi) (8 * suc rb) ≡ pop-range cm (8 * bi) 8 + pop-range cm (8 * suc bi) (8 * rb) =
+            ap (pop-range cm (8 * bi)) (omega)
+            ∙ pop-range-add cm (8 * bi) 8 (8 * rb)
+            ∙ ap (λ p. pop-range cm (8 * bi) 8 + pop-range cm p (8 * rb)) (omega) in
+      let hrem' : target - cnt' < pop-range cm (8 * suc bi) (8 * rb) =
+            omega (subst (λ u. target - cnt < u) split-p hrem, hcnt, hmiss) in
+      let hle' : cnt' ≤ target = omega (hle, hcnt, hmiss) in
+      let rb-pos : 0 < rb = omega (hrem', pop-range-le cm (8 * suc bi) (8 * rb)) in
+      let d1 = at_0dc sd id.id-pc in
+      let s1 = exec1 code-fixed sd in
+      let a5-1 : s1.cpu.x 15 ≡ suc bi = d1.rs-rd ∙ grind only (id.id-a5, hsum) in
+      let a7-1 : s1.cpu.x 17 ≡ 5 = d1.rs-other 17 refl ∙ id.id-a7 in
+      let d2 = at_0de s1 d1.rs-pc in
+      let s2 = exec1 code-fixed s1 in
+      let inv2 : OuterInv s2 (suc bi) cnt' target ra sp0 s1v mem0 = record
+            { ou-pc = d2.ps-pc ∙ grind only (a5-1, a7-1, hsum, rb-pos)
+            ; ou-x0 = d2.ps-x 0 ∙ d1.rs-other 0 refl ∙ id.id-x0
+            ; ou-ra = d2.ps-x 1 ∙ d1.rs-other 1 refl ∙ id.id-ra
+            ; ou-sp = d2.ps-x 2 ∙ d1.rs-other 2 refl ∙ id.id-sp
+            ; ou-s1 = d2.ps-x 9 ∙ d1.rs-other 9 refl ∙ id.id-s1
+            ; ou-a0 = d2.ps-x 10 ∙ d1.rs-other 10 refl ∙ id.id-a0
+            ; ou-a1 = d2.ps-x 11 ∙ d1.rs-other 11 refl ∙ id.id-a1
+            ; ou-a4 = d2.ps-x 14 ∙ d1.rs-other 14 refl ∙ id.id-a4
+            ; ou-a5 = d2.ps-x 15 ∙ a5-1
+            ; ou-a7 = d2.ps-x 17 ∙ a7-1
+            ; ou-t1 = d2.ps-x 6 ∙ d1.rs-other 6 refl ∙ id.id-t1
+            ; ou-mem = d2.ps-mem ∙ d1.rs-mem ∙ id.id-mem } in
+      let scan-eq : remap-scan cm (8 * suc bi) (8 * rb) (target - cnt') ≡ remap-scan cm (8 * bi) (8 * suc rb) (target - cnt) =
+            sym (ap (λ n. remap-scan cm (8 * bi) n (target - cnt)) (omega)
+                 ∙ remap-scan-split-miss cm (8 * bi) 8 (8 * rb) (target - cnt) hmiss
+                 ∙ ap (λ p. remap-scan cm p (8 * rb) (target - cnt - pop-range cm (8 * bi) 8)) (omega)
+                 ∙ ap (remap-scan cm (8 * suc bi) (8 * rb)) (omega (hcnt, hle, hmiss))) in
+      reaches-step (def_0dc sd id.id-pc)
+      (reaches-step (def_0de s1 d1.rs-pc)
+        (subst (λ res. Reaches code-fixed s2 (λ s'. RemapRet s' res ra sp0 s1v mem0)) scan-eq (rec s2 cnt' hle' hrem' inv2)))
+    by-zero : (z : Bool) → eqb (cm-byte cm bi) 0 ≡ z
+        → (r1 : core.Rv32Run.RegStep st (exec1 code-fixed st) 178 13 ((st.cpu.x 10 + st.cpu.x 15) % W))
+        → (r2 : core.Rv32Run.RegStep (exec1 code-fixed st) (exec1 code-fixed (exec1 code-fixed st)) 182 16 ((exec1 code-fixed st).mem (((exec1 code-fixed st).cpu.x 13 + 0) % W) % 256))
+        → (r3 : core.Rv32Run.PcStep (exec1 code-fixed (exec1 code-fixed st)) (exec1 code-fixed (exec1 code-fixed (exec1 code-fixed st))) (cond (eqb ((exec1 code-fixed (exec1 code-fixed st)).cpu.x 16) ((exec1 code-fixed (exec1 code-fixed st)).cpu.x 0)) 220 186))
+        → (exec1 code-fixed (exec1 code-fixed st)).cpu.x 16 ≡ cm-byte cm bi
+        → (exec1 code-fixed (exec1 code-fixed st)).cpu.x 0 ≡ 0
+        → ((sn : Mach) (c' : ℕ) → c' ≤ target → target - c' < pop-range cm (8 * suc bi) (8 * rb)
+            → OuterInv sn (suc bi) c' target ra sp0 s1v mem0
+            → Reaches code-fixed sn (λ s'. RemapRet s' (remap-scan cm (8 * suc bi) (8 * rb) (target - c')) ra sp0 s1v mem0))
+        → Reaches code-fixed st (λ s'. RemapRet s' (remap-scan cm (8 * bi) (8 * suc rb) (target - cnt)) ra sp0 s1v mem0)
+    by-zero true ez r1 r2 r3 a6-2 x0-2 rec =
+      let s1 = exec1 code-fixed st in
+      let s2 = exec1 code-fixed s1 in
+      let s3 = exec1 code-fixed s2 in
+      let pz : pop-range cm (8 * bi) 8 ≡ 0 = pop-range-zero-byte cm bi (grind only (ez)) in
+      let id3 : InnerDone s3 bi cnt target ra sp0 s1v mem0 = record
+            { id-pc = r3.ps-pc ∙ grind only (a6-2, x0-2, ez)
+            ; id-x0 = r3.ps-x 0 ∙ x0-2
+            ; id-ra = r3.ps-x 1 ∙ r2.rs-other 1 refl ∙ r1.rs-other 1 refl ∙ inv.ou-ra
+            ; id-sp = r3.ps-x 2 ∙ r2.rs-other 2 refl ∙ r1.rs-other 2 refl ∙ inv.ou-sp
+            ; id-s1 = r3.ps-x 9 ∙ r2.rs-other 9 refl ∙ r1.rs-other 9 refl ∙ inv.ou-s1
+            ; id-a0 = r3.ps-x 10 ∙ r2.rs-other 10 refl ∙ r1.rs-other 10 refl ∙ inv.ou-a0
+            ; id-a1 = r3.ps-x 11 ∙ r2.rs-other 11 refl ∙ r1.rs-other 11 refl ∙ inv.ou-a1
+            ; id-a4 = r3.ps-x 14 ∙ r2.rs-other 14 refl ∙ r1.rs-other 14 refl ∙ inv.ou-a4
+            ; id-a5 = r3.ps-x 15 ∙ r2.rs-other 15 refl ∙ r1.rs-other 15 refl ∙ inv.ou-a5
+            ; id-a7 = r3.ps-x 17 ∙ r2.rs-other 17 refl ∙ r1.rs-other 17 refl ∙ inv.ou-a7
+            ; id-t1 = r3.ps-x 6 ∙ r2.rs-other 6 refl ∙ r1.rs-other 6 refl ∙ inv.ou-t1
+            ; id-mem = r3.ps-mem ∙ r2.rs-mem ∙ r1.rs-mem ∙ inv.ou-mem } in
+      reaches-step (def_0ae st inv.ou-pc)
+      (reaches-step (def_0b2 s1 r1.rs-pc)
+      (reaches-step (def_0b6 s2 r2.rs-pc)
+        (from-dc s3 cnt id3 (omega (pz)) (omega (pz)) rec)))
+    by-zero false ez r1 r2 r3 a6-2 x0-2 rec =
+      let s1 = exec1 code-fixed st in
+      let s2 = exec1 code-fixed s1 in
+      let s3 = exec1 code-fixed s2 in
+      let pc3 : s3.cpu.pc ≡ 186 = r3.ps-pc ∙ grind only (a6-2, x0-2, ez) in
+      let x0-3 : s3.cpu.x 0 ≡ 0 = r3.ps-x 0 ∙ x0-2 in
+      let r4 = at_0ba s3 pc3 x0-3 in
+      let s4 = exec1 code-fixed s3 in
+      let x0-4 : s4.cpu.x 0 ≡ 0 = r4.rs-other 0 refl ∙ x0-3 in
+      let r5 = at_0bc s4 r4.rs-pc x0-4 in
+      let s5 = exec1 code-fixed s4 in
+      let inv5 : InnerInv s5 cm bi 0 cnt target ra sp0 s1v mem0 = record
+            { in-pc = r5.rs-pc
+            ; in-x0 = r5.rs-other 0 refl ∙ x0-4
+            ; in-ra = r5.rs-other 1 refl ∙ r4.rs-other 1 refl ∙ r3.ps-x 1 ∙ r2.rs-other 1 refl ∙ r1.rs-other 1 refl ∙ inv.ou-ra
+            ; in-sp = r5.rs-other 2 refl ∙ r4.rs-other 2 refl ∙ r3.ps-x 2 ∙ r2.rs-other 2 refl ∙ r1.rs-other 2 refl ∙ inv.ou-sp
+            ; in-s1 = r5.rs-other 9 refl ∙ r4.rs-other 9 refl ∙ r3.ps-x 9 ∙ r2.rs-other 9 refl ∙ r1.rs-other 9 refl ∙ inv.ou-s1
+            ; in-a0 = r5.rs-other 10 refl ∙ r4.rs-other 10 refl ∙ r3.ps-x 10 ∙ r2.rs-other 10 refl ∙ r1.rs-other 10 refl ∙ inv.ou-a0
+            ; in-a1 = r5.rs-other 11 refl ∙ r4.rs-other 11 refl ∙ r3.ps-x 11 ∙ r2.rs-other 11 refl ∙ r1.rs-other 11 refl ∙ inv.ou-a1
+            ; in-a2 = r5.rs-other 12 refl ∙ r4.rs-rd
+            ; in-a3 = r5.rs-rd
+            ; in-a4 = r5.rs-other 14 refl ∙ r4.rs-other 14 refl ∙ r3.ps-x 14 ∙ r2.rs-other 14 refl ∙ r1.rs-other 14 refl ∙ inv.ou-a4
+            ; in-a5 = r5.rs-other 15 refl ∙ r4.rs-other 15 refl ∙ r3.ps-x 15 ∙ r2.rs-other 15 refl ∙ r1.rs-other 15 refl ∙ inv.ou-a5
+            ; in-a6 = r5.rs-other 16 refl ∙ r4.rs-other 16 refl ∙ r3.ps-x 16 ∙ a6-2
+            ; in-a7 = r5.rs-other 17 refl ∙ r4.rs-other 17 refl ∙ r3.ps-x 17 ∙ r2.rs-other 17 refl ∙ r1.rs-other 17 refl ∙ inv.ou-a7
+            ; in-t1 = r5.rs-other 6 refl ∙ r4.rs-other 6 refl ∙ r3.ps-x 6 ∙ r2.rs-other 6 refl ∙ r1.rs-other 6 refl ∙ inv.ou-t1
+            ; in-mem = r5.rs-mem ∙ r4.rs-mem ∙ r3.ps-mem ∙ r2.rs-mem ∙ r1.rs-mem ∙ inv.ou-mem } in
+      let run-in = inner-loop 8 s5 cm bi 0 cnt target ra sp0 s1v mem0 (omega) (omega) (omega) hle hlt lra era inv5 in
+      let z0 : 8 * bi + 0 ≡ 8 * bi = omega in
+      let run-in' = subst (λ p. Reaches code-fixed s5 (λ s'.
+            cond (ltb (target - cnt) (pop-range cm p 8))
+              (RemapRet s' (remap-scan cm p 8 (target - cnt)) ra sp0 s1v mem0)
+              (InnerDone s' bi (cnt + pop-range cm p 8) target ra sp0 s1v mem0))) z0 run-in in
+      reaches-step (def_0ae st inv.ou-pc)
+      (reaches-step (def_0b2 s1 r1.rs-pc)
+      (reaches-step (def_0b6 s2 r2.rs-pc)
+      (reaches-step (def_0ba s3 pc3)
+      (reaches-step (def_0bc s4 r4.rs-pc)
+        (reaches-bind run-in' (λ s' h'. finish (ltb (target - cnt) (pop-range cm (8 * bi) 8)) refl s' h'))))))
+      where
+        finish : (hit : Bool) → ltb (target - cnt) (pop-range cm (8 * bi) 8) ≡ hit → (s' : Mach)
+            → cond (ltb (target - cnt) (pop-range cm (8 * bi) 8))
+                (RemapRet s' (remap-scan cm (8 * bi) 8 (target - cnt)) ra sp0 s1v mem0)
+                (InnerDone s' bi (cnt + pop-range cm (8 * bi) 8) target ra sp0 s1v mem0)
+            → Reaches code-fixed s' (λ sf. RemapRet sf (remap-scan cm (8 * bi) (8 * suc rb) (target - cnt)) ra sp0 s1v mem0)
+        finish true ehit s' h' =
+          let rr : RemapRet s' (remap-scan cm (8 * bi) 8 (target - cnt)) ra sp0 s1v mem0 =
+                subst (λ b. cond b (RemapRet s' (remap-scan cm (8 * bi) 8 (target - cnt)) ra sp0 s1v mem0) (InnerDone s' bi (cnt + pop-range cm (8 * bi) 8) target ra sp0 s1v mem0)) ehit h' in
+          let hit-eq : remap-scan cm (8 * bi) 8 (target - cnt) ≡ remap-scan cm (8 * bi) (8 * suc rb) (target - cnt) =
+                sym (ap (λ n. remap-scan cm (8 * bi) n (target - cnt)) (omega)
+                     ∙ remap-scan-split-hit cm (8 * bi) 8 (8 * rb) (target - cnt) (grind only (ehit))) in
+          reaches-here (subst (λ res. RemapRet s' res ra sp0 s1v mem0) hit-eq rr)
+        finish false ehit s' h' =
+          let id' : InnerDone s' bi (cnt + pop-range cm (8 * bi) 8) target ra sp0 s1v mem0 =
+                subst (λ b. cond b (RemapRet s' (remap-scan cm (8 * bi) 8 (target - cnt)) ra sp0 s1v mem0) (InnerDone s' bi (cnt + pop-range cm (8 * bi) 8) target ra sp0 s1v mem0)) ehit h' in
+          from-dc s' (cnt + pop-range cm (8 * bi) 8) id' refl (grind only (ehit)) rec
+
+-- Full specification of ble_ll_utils_chan_map_remap (entry 0xa6 = 166):
+pub remap-call : (st : Mach) (cm target ra sp0 s1v : ℕ) (mem0 : ℕ → ℕ)
+    → cm < 2 ^ 37 → target < num-used cm → ra < W → ra % 2 ≡ 0
+    → ((i : ℕ) → i < 5 → mem0 (4126 + i) % 256 ≡ cm-byte cm i)
+    → st.cpu.pc ≡ 166 → st.cpu.x 0 ≡ 0 → st.cpu.x 1 ≡ ra → st.cpu.x 2 ≡ sp0 → st.cpu.x 9 ≡ s1v
+    → st.cpu.x 10 ≡ 4126 → st.cpu.x 11 ≡ target → st.mem ≡ mem0
+    → Reaches code-fixed st (λ s'. RemapRet s' (remap-table cm target) ra sp0 s1v mem0)
+remap-call st cm target ra sp0 s1v mem0 lcm hlt lra era hmap hpc hx0 hra hsp hs1 ha0 ha1 hmem =
+  let r1 = at_0a6 st hpc hx0 in
+  let s1 = exec1 code-fixed st in
+  let x0-1 = r1.rs-other 0 refl ∙ hx0 in
+  let r2 = at_0a8 s1 r1.rs-pc x0-1 in
+  let s2 = exec1 code-fixed s1 in
+  let x0-2 = r2.rs-other 0 refl ∙ x0-1 in
+  let r3 = at_0aa s2 r2.rs-pc x0-2 in
+  let s3 = exec1 code-fixed s2 in
+  let x0-3 = r3.rs-other 0 refl ∙ x0-2 in
+  let r4 = at_0ac s3 r3.rs-pc x0-3 in
+  let s4 = exec1 code-fixed s3 in
+  let inv4 : OuterInv s4 0 0 target ra sp0 s1v mem0 = record
+        { ou-pc = r4.rs-pc
+        ; ou-x0 = r4.rs-other 0 refl ∙ x0-3
+        ; ou-ra = r4.rs-other 1 refl ∙ r3.rs-other 1 refl ∙ r2.rs-other 1 refl ∙ r1.rs-other 1 refl ∙ hra
+        ; ou-sp = r4.rs-other 2 refl ∙ r3.rs-other 2 refl ∙ r2.rs-other 2 refl ∙ r1.rs-other 2 refl ∙ hsp
+        ; ou-s1 = r4.rs-other 9 refl ∙ r3.rs-other 9 refl ∙ r2.rs-other 9 refl ∙ r1.rs-other 9 refl ∙ hs1
+        ; ou-a0 = r4.rs-other 10 refl ∙ r3.rs-other 10 refl ∙ r2.rs-other 10 refl ∙ r1.rs-other 10 refl ∙ ha0
+        ; ou-a1 = r4.rs-other 11 refl ∙ r3.rs-other 11 refl ∙ r2.rs-other 11 refl ∙ r1.rs-other 11 refl ∙ ha1
+        ; ou-a4 = r4.rs-other 14 refl ∙ r3.rs-other 14 refl ∙ r2.rs-rd
+        ; ou-a5 = r4.rs-other 15 refl ∙ r3.rs-other 15 refl ∙ r2.rs-other 15 refl ∙ r1.rs-rd
+        ; ou-a7 = r4.rs-rd
+        ; ou-t1 = r4.rs-other 6 refl ∙ r3.rs-rd
+        ; ou-mem = r4.rs-mem ∙ r3.rs-mem ∙ r2.rs-mem ∙ r1.rs-mem ∙ hmem } in
+  let hrem : target - 0 < pop-range cm 0 40 =
+        subst (λ u. target - 0 < u) (sym (pop-range-40 cm lcm)) (omega (hlt)) in
+  let run = outer-loop 5 s4 cm 0 0 target ra sp0 s1v mem0 (omega) (omega) (omega (hlt, num-used-le-37 cm)) hrem lra era hmap inv4 in
+  let eq-res : remap-scan cm 0 40 (target - 0) ≡ remap-table cm target =
+        ap (remap-scan cm 0 40) (omega) ∙ remap-40-eq-37 cm target hlt in
+  reaches-step (def_0a6 st hpc)
+  (reaches-step (def_0a8 s1 r1.rs-pc)
+  (reaches-step (def_0aa s2 r2.rs-pc)
+  (reaches-step (def_0ac s3 r3.rs-pc)
+    (subst (λ res. Reaches code-fixed s4 (λ s'. RemapRet s' res ra sp0 s1v mem0)) eq-res run))))
+
+-- ---- Memory preservation helpers for stack stores (8168..8191) and conn->last_unmapped_chan store (4142)
+
+mem-after-sw-below : (mem : ℕ → ℕ) (w v a : ℕ) → a < 4 * w → write-act mem (store (4 * w) 4 v) a ≡ mem a
+unfolding write-act
+mem-after-sw-below mem w v a lt = grind only (lt)
+
+read-word-after-sb-above : (mem : ℕ → ℕ) (a v w : ℕ) → a < 4 * w
+    → read-word (write-act mem (store a 1 v)) w ≡ read-word mem w
+unfolding read-word write-act
+read-word-after-sb-above mem a v w lt = grind only (lt)
+
+mem-after-sb-same : (mem : ℕ → ℕ) (a v : ℕ) → write-act mem (store a 1 v) a % 256 ≡ v % 256
+unfolding write-act
+mem-after-sb-same mem a v = grind
+
+mem-after-sb-other : (mem : ℕ → ℕ) (a1 a2 v : ℕ) → eqb a1 a2 ≡ false → write-act mem (store a1 1 v) a2 ≡ mem a2
+unfolding write-act
+mem-after-sb-other mem a1 a2 v ne = grind only (ne)
+
+conn-mem-after-sw : (mem : ℕ → ℕ) (last hop cm w v : ℕ) → 2000 ≤ w → ConnMem mem last hop cm
+    → ConnMem (write-act mem (store (4 * w) 4 v)) last hop cm
+conn-mem-after-sw mem last hop cm w v hw cm0 = record
+  { flags0 = ap (λ x. x % 256) (mem-after-sw-below mem w v 4096 (omega (hw))) ∙ cm0.flags0
+  ; flags1 = ap (λ x. x % 256) (mem-after-sw-below mem w v 4097 (omega (hw))) ∙ cm0.flags1
+  ; flags2 = ap (λ x. x % 256) (mem-after-sw-below mem w v 4098 (omega (hw))) ∙ cm0.flags2
+  ; flags3 = ap (λ x. x % 256) (mem-after-sw-below mem w v 4099 (omega (hw))) ∙ cm0.flags3
+  ; map-b = λ i li. ap (λ x. x % 256) (mem-after-sw-below mem w v (4126 + i) (omega (hw, li))) ∙ cm0.map-b i li
+  ; hop-b = ap (λ x. x % 256) (mem-after-sw-below mem w v 4140 (omega (hw))) ∙ cm0.hop-b
+  ; last-b = ap (λ x. x % 256) (mem-after-sw-below mem w v 4142 (omega (hw))) ∙ cm0.last-b
+  ; used-b = ap (λ x. x % 256) (mem-after-sw-below mem w v 4143 (omega (hw))) ∙ cm0.used-b }
+
+stack-after-sb-4142 : (mem : ℕ → ℕ) (v ra0 s00 s10 s20 s30 s40 : ℕ)
+    → StackSaved mem ra0 s00 s10 s20 s30 s40
+    → StackSaved (write-act mem (store 4142 1 v)) ra0 s00 s10 s20 s30 s40
+stack-after-sb-4142 mem v ra0 s00 s10 s20 s30 s40 ss = record
+  { sw-s4 = read-word-after-sb-above mem 4142 v 2042 (omega) ∙ ss.sw-s4
+  ; sw-s3 = read-word-after-sb-above mem 4142 v 2043 (omega) ∙ ss.sw-s3
+  ; sw-s2 = read-word-after-sb-above mem 4142 v 2044 (omega) ∙ ss.sw-s2
+  ; sw-s1 = read-word-after-sb-above mem 4142 v 2045 (omega) ∙ ss.sw-s1
+  ; sw-s0 = read-word-after-sb-above mem 4142 v 2046 (omega) ∙ ss.sw-s0
+  ; sw-ra = read-word-after-sb-above mem 4142 v 2047 (omega) ∙ ss.sw-ra }
+
+-- ---- Postcondition of ble_ll_conn_calc_dci (CSA #1)
+
+pub record Csa1Post (st : Mach) (out : Csa1Out) (ra0 s00 s10 s20 s30 s40 : ℕ) : Type 0 where
+  pub cp-pc : st.cpu.pc ≡ ra0
+  pub cp-chan : st.cpu.x 10 ≡ out.data-chan
+  pub cp-unm : st.mem 4142 % 256 ≡ out.unmapped
+  pub cp-sp : st.cpu.x 2 ≡ SP
+  pub cp-s0 : st.cpu.x 8 ≡ s00
+  pub cp-s1 : st.cpu.x 9 ≡ s10
+  pub cp-s2 : st.cpu.x 18 ≡ s20
+  pub cp-s3 : st.cpu.x 19 ≡ s30
+  pub cp-s4 : st.cpu.x 20 ≡ s40
+
+-- ---- Epilogue: 0x9e -> 0xa0 -> 0xa2 -> 0xa4 -> 0x48 -> 0x4a..0x58
+
+csa1-epilogue : (st : Mach) (out : Csa1Out) (ra0 s00 s10 s20 s30 s40 : ℕ)
+    → ra0 < W → ra0 % 2 ≡ 0
+    → st.cpu.pc ≡ 158 → st.cpu.x 0 ≡ 0 → st.cpu.x 2 ≡ 8160 → st.cpu.x 9 ≡ 1 → st.cpu.x 10 ≡ out.data-chan
+    → st.mem 4142 % 256 ≡ out.unmapped
+    → StackSaved st.mem ra0 s00 s10 s20 s30 s40
+    → Reaches code-fixed st (λ s'. Csa1Post s' out ra0 s00 s10 s20 s30 s40)
+csa1-epilogue st out ra0 s00 s10 s20 s30 s40 lra era hpc hx0 hsp hs1 ha0 hunm ss =
+  let r1 = at_09e st hpc in
+  let s1 = exec1 code-fixed st in
+  let s1-1 : s1.cpu.x 9 ≡ 0 = r1.rs-rd ∙ grind only (hs1) in
+  let r2 = at_0a0 s1 r1.rs-pc in
+  let s2 = exec1 code-fixed s1 in
+  let s1-2 : s2.cpu.x 9 ≡ 0 = r2.rs-rd ∙ grind only (s1-1) in
+  let r3 = at_0a2 s2 r2.rs-pc (grind only (s1-2)) in
+  let s3 = exec1 code-fixed s2 in
+  let s1-3 : s3.cpu.x 9 ≡ 0 = r3.rs-rd ∙ grind only (s1-2) in
+  let r4 = at_0a4 s3 r3.rs-pc in
+  let s4 = exec1 code-fixed s3 in
+  let r5 = at_048 s4 r4.ps-pc in
+  let s5 = exec1 code-fixed s4 in
+  let x0-4 : s4.cpu.x 0 ≡ 0 = r4.ps-x 0 ∙ r3.rs-other 0 refl ∙ r2.rs-other 0 refl ∙ r1.rs-other 0 refl ∙ hx0 in
+  let pc5 : s5.cpu.pc ≡ 74 = r5.ps-pc ∙ grind only (r4.ps-x 9, s1-3, x0-4) in
+  let sp5 : s5.cpu.x 2 ≡ 8160 = r5.ps-x 2 ∙ r4.ps-x 2 ∙ r3.rs-other 2 refl ∙ r2.rs-other 2 refl ∙ r1.rs-other 2 refl ∙ hsp in
+  let m5 : s5.mem ≡ st.mem = r5.ps-mem ∙ r4.ps-mem ∙ r3.rs-mem ∙ r2.rs-mem ∙ r1.rs-mem in
+  let r6 = at_04a s5 pc5 (grind only (sp5)) in
+  let s6 = exec1 code-fixed s5 in
+  let ra6 : s6.cpu.x 1 ≡ ra0 = r6.rs-rd ∙ ap (λ w. read-word s5.mem w) (grind only (sp5)) ∙ ap (λ m. read-word m 2047) m5 ∙ ss.sw-ra in
+  let sp6 : s6.cpu.x 2 ≡ 8160 = r6.rs-other 2 refl ∙ sp5 in
+  let m6 : s6.mem ≡ st.mem = r6.rs-mem ∙ m5 in
+  let r7 = at_04c s6 r6.rs-pc (grind only (sp6)) in
+  let s7 = exec1 code-fixed s6 in
+  let s0-7 : s7.cpu.x 8 ≡ s00 = r7.rs-rd ∙ ap (λ w. read-word s6.mem w) (grind only (sp6)) ∙ ap (λ m. read-word m 2046) m6 ∙ ss.sw-s0 in
+  let sp7 : s7.cpu.x 2 ≡ 8160 = r7.rs-other 2 refl ∙ sp6 in
+  let m7 : s7.mem ≡ st.mem = r7.rs-mem ∙ m6 in
+  let r8 = at_04e s7 r7.rs-pc (grind only (sp7)) in
+  let s8 = exec1 code-fixed s7 in
+  let s1-8 : s8.cpu.x 9 ≡ s10 = r8.rs-rd ∙ ap (λ w. read-word s7.mem w) (grind only (sp7)) ∙ ap (λ m. read-word m 2045) m7 ∙ ss.sw-s1 in
+  let sp8 : s8.cpu.x 2 ≡ 8160 = r8.rs-other 2 refl ∙ sp7 in
+  let m8 : s8.mem ≡ st.mem = r8.rs-mem ∙ m7 in
+  let r9 = at_050 s8 r8.rs-pc (grind only (sp8)) in
+  let s9 = exec1 code-fixed s8 in
+  let s2-9 : s9.cpu.x 18 ≡ s20 = r9.rs-rd ∙ ap (λ w. read-word s8.mem w) (grind only (sp8)) ∙ ap (λ m. read-word m 2044) m8 ∙ ss.sw-s2 in
+  let sp9 : s9.cpu.x 2 ≡ 8160 = r9.rs-other 2 refl ∙ sp8 in
+  let m9 : s9.mem ≡ st.mem = r9.rs-mem ∙ m8 in
+  let r10 = at_052 s9 r9.rs-pc (grind only (sp9)) in
+  let s10s = exec1 code-fixed s9 in
+  let s3-10 : s10s.cpu.x 19 ≡ s30 = r10.rs-rd ∙ ap (λ w. read-word s9.mem w) (grind only (sp9)) ∙ ap (λ m. read-word m 2043) m9 ∙ ss.sw-s3 in
+  let sp10 : s10s.cpu.x 2 ≡ 8160 = r10.rs-other 2 refl ∙ sp9 in
+  let m10 : s10s.mem ≡ st.mem = r10.rs-mem ∙ m9 in
+  let r11 = at_054 s10s r10.rs-pc (grind only (sp10)) in
+  let s11 = exec1 code-fixed s10s in
+  let s4-11 : s11.cpu.x 20 ≡ s40 = r11.rs-rd ∙ ap (λ w. read-word s10s.mem w) (grind only (sp10)) ∙ ap (λ m. read-word m 2042) m10 ∙ ss.sw-s4 in
+  let sp11 : s11.cpu.x 2 ≡ 8160 = r11.rs-other 2 refl ∙ sp10 in
+  let m11 : s11.mem ≡ st.mem = r11.rs-mem ∙ m10 in
+  let r12 = at_056 s11 r11.rs-pc in
+  let s12 = exec1 code-fixed s11 in
+  let ra12 : s12.cpu.x 1 ≡ ra0 =
+        r12.rs-other 1 refl ∙ r11.rs-other 1 refl ∙ r10.rs-other 1 refl ∙ r9.rs-other 1 refl ∙ r8.rs-other 1 refl ∙ r7.rs-other 1 refl ∙ ra6 in
+  let r13 = at_058 s12 r12.rs-pc (grind only (ra12, lra)) (grind only (ra12, era)) in
+  let m13 : (exec1 code-fixed s12).mem ≡ st.mem = r13.ps-mem ∙ r12.rs-mem ∙ m11 in
+  reaches-step (def_09e st hpc)
+  (reaches-step (def_0a0 s1 r1.rs-pc)
+  (reaches-step (def_0a2 s2 r2.rs-pc)
+  (reaches-step (def_0a4 s3 r3.rs-pc)
+  (reaches-step (def_048 s4 r4.ps-pc)
+  (reaches-step (def_04a s5 pc5)
+  (reaches-step (def_04c s6 r6.rs-pc)
+  (reaches-step (def_04e s7 r7.rs-pc)
+  (reaches-step (def_050 s8 r8.rs-pc)
+  (reaches-step (def_052 s9 r9.rs-pc)
+  (reaches-step (def_054 s10s r10.rs-pc)
+  (reaches-step (def_056 s11 r11.rs-pc)
+  (reaches-step (def_058 s12 r12.rs-pc)
+  (reaches-here (record
+    { cp-pc = r13.ps-pc ∙ ra12
+    ; cp-chan = r13.ps-x 10 ∙ r12.rs-other 10 refl ∙ r11.rs-other 10 refl ∙ r10.rs-other 10 refl ∙ r9.rs-other 10 refl
+                ∙ r8.rs-other 10 refl ∙ r7.rs-other 10 refl ∙ r6.rs-other 10 refl ∙ r5.ps-x 10 ∙ r4.ps-x 10
+                ∙ r3.rs-other 10 refl ∙ r2.rs-other 10 refl ∙ r1.rs-other 10 refl ∙ ha0
+    ; cp-unm = ap (λ m. m 4142 % 256) m13 ∙ hunm
+    ; cp-sp = r13.ps-x 2 ∙ r12.rs-rd ∙ grind only (sp11)
+    ; cp-s0 = r13.ps-x 8 ∙ r12.rs-other 8 refl ∙ r11.rs-other 8 refl ∙ r10.rs-other 8 refl ∙ r9.rs-other 8 refl ∙ r8.rs-other 8 refl ∙ s0-7
+    ; cp-s1 = r13.ps-x 9 ∙ r12.rs-other 9 refl ∙ r11.rs-other 9 refl ∙ r10.rs-other 9 refl ∙ r9.rs-other 9 refl ∙ s1-8
+    ; cp-s2 = r13.ps-x 18 ∙ r12.rs-other 18 refl ∙ r11.rs-other 18 refl ∙ r10.rs-other 18 refl ∙ s2-9
+    ; cp-s3 = r13.ps-x 19 ∙ r12.rs-other 19 refl ∙ r11.rs-other 19 refl ∙ s3-10
+    ; cp-s4 = r13.ps-x 20 ∙ r12.rs-other 20 refl ∙ s4-11 }))))))))))))))
+
+-- ---- CSA #1 channel-map check & optional remap from PC = 0x74 (116) with a0 = unm = (last + hop) % 37
+
+csa1-from-74 : (st : Mach) (last hop cm ra0 s00 s10 s20 s30 s40 : ℕ)
+    → last < 37 → 5 ≤ hop → hop ≤ 16 → cm < 2 ^ 37 → 2 ≤ num-used cm → ra0 < W → ra0 % 2 ≡ 0
+    → st.cpu.pc ≡ 116 → st.cpu.x 0 ≡ 0 → st.cpu.x 2 ≡ 8160 → st.cpu.x 8 ≡ 4096 → st.cpu.x 9 ≡ 1
+    → st.cpu.x 10 ≡ csa1-unmapped last hop → st.cpu.x 18 ≡ 4126 → st.cpu.x 20 ≡ 1
+    → ConnMem st.mem last hop cm → StackSaved st.mem ra0 s00 s10 s20 s30 s40
+    → Reaches code-fixed st (λ s'. Csa1Post s' (csa1 last hop cm) ra0 s00 s10 s20 s30 s40)
+unfolding csa1 csa1-chan csa1-unmapped
+csa1-from-74 st last hop cm ra0 s00 s10 s20 s30 s40 llast hlo hhi lcm hused lra era hpc hx0 hsp hs0 hs1 ha0 hs2 hs4 cmem ss =
+  let unm = (last + hop) % 37 in
+  let lunm : unm < 37 = omega in
+  let r1 = at_074 st hpc (grind only (ha0, lunm)) in
+  let s1 = exec1 code-fixed st in
+  let a4-1 : s1.cpu.x 14 ≡ unm / 8 = r1.rs-rd ∙ ap (λ x. x / 8) ha0 in
+  let r2 = at_078 s1 r1.rs-pc (grind only (a4-1, lunm)) in
+  let s2 = exec1 code-fixed s1 in
+  let a4-2 : s2.cpu.x 14 ≡ unm / 8 =
+        r2.rs-rd ∙ ap (λ x. bit_and x 255) a4-1 ∙ bit_and-two-pow-sub-one 8 (unm / 8) ∙ grind only (lunm) in
+  let s0-2 : s2.cpu.x 8 ≡ 4096 = r2.rs-other 8 refl ∙ r1.rs-other 8 refl ∙ hs0 in
+  let a0-2 : s2.cpu.x 10 ≡ unm = r2.rs-other 10 refl ∙ r1.rs-other 10 refl ∙ ha0 in
+  let m2 : s2.mem ≡ st.mem = r2.rs-mem ∙ r1.rs-mem in
+  let r3 = at_07c s2 r2.rs-pc in
+  let s3 = exec1 code-fixed s2 in
+  let mem3-eq : s3.mem ≡ write-act st.mem (store 4142 1 (unm % 256)) =
+        r3.ss-mem ∙ ap (λ m. write-act m (store ((s2.cpu.x 8 + 46) % W) 1 (s2.cpu.x 10 % 256))) m2
+        ∙ grind only (s0-2, a0-2) in
+  let hunm3 : s3.mem 4142 % 256 ≡ unm =
+        ap (λ m. m 4142 % 256) mem3-eq ∙ mem-after-sb-same st.mem 4142 (unm % 256) ∙ grind only (lunm) in
+  let ss3 : StackSaved s3.mem ra0 s00 s10 s20 s30 s40 =
+        subst (λ m. StackSaved m ra0 s00 s10 s20 s30 s40) (sym mem3-eq) (stack-after-sb-4142 st.mem (unm % 256) ra0 s00 s10 s20 s30 s40 ss) in
+  let hmap3 : (i : ℕ) → i < 5 → s3.mem (4126 + i) % 256 ≡ cm-byte cm i =
+        λ i li. ap (λ m. m (4126 + i) % 256) mem3-eq
+                ∙ ap (λ x. x % 256) (mem-after-sb-other st.mem 4142 (4126 + i) (unm % 256) (grind only (li)))
+                ∙ cmem.map-b i li in
+  let hused3 : s3.mem 4143 % 256 ≡ num-used cm =
+        ap (λ m. m 4143 % 256) mem3-eq
+        ∙ ap (λ x. x % 256) (mem-after-sb-other st.mem 4142 4143 (unm % 256) refl)
+        ∙ cmem.used-b in
+  let r4 = at_080 s3 r3.ss-pc in
+  let s4 = exec1 code-fixed s3 in
+  let a4-4 : s4.cpu.x 14 ≡ unm / 8 + 4096 = r4.rs-rd ∙ grind only (r3.ss-x 14, a4-2, r3.ss-x 8, s0-2, lunm) in
+  let r5 = at_082 s4 r4.rs-pc in
+  let s5 = exec1 code-fixed s4 in
+  let a4-5 : s5.cpu.x 14 ≡ cm-byte cm (unm / 8) =
+        r5.rs-rd ∙ ap (λ a. s4.mem a % 256) (grind only (a4-4, lunm))
+        ∙ ap (λ m. m (4126 + unm / 8) % 256) r4.rs-mem ∙ hmap3 (unm / 8) (omega (lunm)) in
+  let a0-5 : s5.cpu.x 10 ≡ unm = r5.rs-other 10 refl ∙ r4.rs-other 10 refl ∙ r3.ss-x 10 ∙ a0-2 in
+  let r6 = at_086 s5 r5.rs-pc (grind only (a0-5, lunm)) in
+  let s6 = exec1 code-fixed s5 in
+  let a5-6 : s6.cpu.x 15 ≡ unm % 8 =
+        r6.rs-rd ∙ ap (λ x. bit_and x 7) a0-5 ∙ bit_and-two-pow-sub-one 3 unm in
+  let s4-6 : s6.cpu.x 20 ≡ 1 =
+        r6.rs-other 20 refl ∙ r5.rs-other 20 refl ∙ r4.rs-other 20 refl ∙ r3.ss-x 20 ∙ r2.rs-other 20 refl ∙ r1.rs-other 20 refl ∙ hs4 in
+  let r7 = at_08a s6 r6.rs-pc in
+  let s7 = exec1 code-fixed s6 in
+  let p2lt : 2 ^ (unm % 8) < 256 = two-pow-lt-two-pow (unm % 8) 8 (omega) in
+  let a5-7 : s7.cpu.x 15 ≡ 2 ^ (unm % 8) =
+        r7.rs-rd ∙ grind only (s4-6, a5-6, p2lt) in
+  let a4-7 : s7.cpu.x 14 ≡ cm-byte cm (unm / 8) = r7.rs-other 14 refl ∙ r6.rs-other 14 refl ∙ a4-5 in
+  let r8 = at_08e s7 r7.rs-pc (grind only (a5-7, p2lt)) in
+  let s8 = exec1 code-fixed s7 in
+  let a5-8 : s8.cpu.x 15 ≡ bit_and (cm-byte cm (unm / 8)) (2 ^ (unm % 8)) =
+        r8.rs-rd ∙ ap (λ x. bit_and x (s7.cpu.x 14)) a5-7 ∙ ap (bit_and (2 ^ (unm % 8))) a4-7
+        ∙ bit_and_comm (2 ^ (unm % 8)) (cm-byte cm (unm / 8)) in
+  let x0-8 : s8.cpu.x 0 ≡ 0 =
+        r8.rs-other 0 refl ∙ r7.rs-other 0 refl ∙ r6.rs-other 0 refl ∙ r5.rs-other 0 refl ∙ r4.rs-other 0 refl
+        ∙ r3.ss-x 0 ∙ r2.rs-other 0 refl ∙ r1.rs-other 0 refl ∙ hx0 in
+  let sp8 : s8.cpu.x 2 ≡ 8160 =
+        r8.rs-other 2 refl ∙ r7.rs-other 2 refl ∙ r6.rs-other 2 refl ∙ r5.rs-other 2 refl ∙ r4.rs-other 2 refl
+        ∙ r3.ss-x 2 ∙ r2.rs-other 2 refl ∙ r1.rs-other 2 refl ∙ hsp in
+  let s0-8 : s8.cpu.x 8 ≡ 4096 =
+        r8.rs-other 8 refl ∙ r7.rs-other 8 refl ∙ r6.rs-other 8 refl ∙ r5.rs-other 8 refl ∙ r4.rs-other 8 refl
+        ∙ r3.ss-x 8 ∙ s0-2 in
+  let s1-8 : s8.cpu.x 9 ≡ 1 =
+        r8.rs-other 9 refl ∙ r7.rs-other 9 refl ∙ r6.rs-other 9 refl ∙ r5.rs-other 9 refl ∙ r4.rs-other 9 refl
+        ∙ r3.ss-x 9 ∙ r2.rs-other 9 refl ∙ r1.rs-other 9 refl ∙ hs1 in
+  let a0-8 : s8.cpu.x 10 ≡ unm =
+        r8.rs-other 10 refl ∙ r7.rs-other 10 refl ∙ r6.rs-other 10 refl ∙ a0-5 in
+  let s2-8 : s8.cpu.x 18 ≡ 4126 =
+        r8.rs-other 18 refl ∙ r7.rs-other 18 refl ∙ r6.rs-other 18 refl ∙ r5.rs-other 18 refl ∙ r4.rs-other 18 refl
+        ∙ r3.ss-x 18 ∙ r2.rs-other 18 refl ∙ r1.rs-other 18 refl ∙ hs2 in
+  let m8 : s8.mem ≡ s3.mem =
+        r8.rs-mem ∙ r7.rs-mem ∙ r6.rs-mem ∙ r5.rs-mem ∙ r4.rs-mem in
+  let r9 = at_090 s8 r8.rs-pc in
+  let s9 = exec1 code-fixed s8 in
+  let divmod : 8 * (unm / 8) + unm % 8 ≡ unm = omega in
+  let bit-is : bit (cm-byte cm (unm / 8)) (unm % 8) ≡ bit cm unm =
+        bit-byte-eq cm (unm / 8) (unm % 8) (omega) ∙ ap (bit cm) divmod in
+  let m-eq : eqb (bit_and (cm-byte cm (unm / 8)) (2 ^ (unm % 8))) 0 ≡ not (bit cm unm) =
+        mask-nonzero-iff (cm-byte cm (unm / 8)) (unm % 8) (omega) ∙ ap not bit-is in
+  reaches-step (def_074 st hpc)
+  (reaches-step (def_078 s1 r1.rs-pc)
+  (reaches-step (def_07c s2 r2.rs-pc)
+  (reaches-step (def_080 s3 r3.ss-pc)
+  (reaches-step (def_082 s4 r4.rs-pc)
+  (reaches-step (def_086 s5 r5.rs-pc)
+  (reaches-step (def_08a s6 r6.rs-pc)
+  (reaches-step (def_08e s7 r7.rs-pc)
+  (reaches-step (def_090 s8 r8.rs-pc)
+    (by-used (bit cm unm) refl s8 s9 s3.mem r9 a5-8 x0-8 sp8 s0-8 s1-8 a0-8 s2-8 m8 hunm3 ss3 hmap3 hused3 m-eq)))))))))
+  where
+    by-used : (u : Bool) → bit cm ((last + hop) % 37) ≡ u → (s8 s9 : Mach) (mem3 : ℕ → ℕ)
+        → core.Rv32Run.PcStep s8 s9 (cond (not (eqb (s8.cpu.x 15) (s8.cpu.x 0))) 158 146)
+        → s8.cpu.x 15 ≡ bit_and (cm-byte cm ((last + hop) % 37 / 8)) (2 ^ ((last + hop) % 37 % 8))
+        → s8.cpu.x 0 ≡ 0 → s8.cpu.x 2 ≡ 8160 → s8.cpu.x 8 ≡ 4096 → s8.cpu.x 9 ≡ 1
+        → s8.cpu.x 10 ≡ (last + hop) % 37 → s8.cpu.x 18 ≡ 4126 → s8.mem ≡ mem3
+        → mem3 4142 % 256 ≡ (last + hop) % 37
+        → StackSaved mem3 ra0 s00 s10 s20 s30 s40
+        → ((i : ℕ) → i < 5 → mem3 (4126 + i) % 256 ≡ cm-byte cm i)
+        → mem3 4143 % 256 ≡ num-used cm
+        → eqb (bit_and (cm-byte cm ((last + hop) % 37 / 8)) (2 ^ ((last + hop) % 37 % 8))) 0 ≡ not (bit cm ((last + hop) % 37))
+        → Reaches code-fixed s9 (λ s'. Csa1Post s' (record { unmapped = (last + hop) % 37; data-chan = cond (bit cm ((last + hop) % 37)) ((last + hop) % 37) (remap-table cm ((last + hop) % 37 % num-used cm)) }) ra0 s00 s10 s20 s30 s40)
+    by-used true eu s8 s9 mem3 r9 a5-8 x0-8 sp8 s0-8 s1-8 a0-8 s2-8 m8 hunm3 ss3 hmap3 hused3 m-eq =
+      let m9 = r9.ps-mem ∙ m8 in
+      let ep = csa1-epilogue s9 (record { unmapped = (last + hop) % 37; data-chan = (last + hop) % 37 }) ra0 s00 s10 s20 s30 s40 lra era
+            (r9.ps-pc ∙ grind only (a5-8, x0-8, m-eq, eu))
+            (r9.ps-x 0 ∙ x0-8) (r9.ps-x 2 ∙ sp8) (r9.ps-x 9 ∙ s1-8) (r9.ps-x 10 ∙ a0-8)
+            (ap (λ m. m 4142 % 256) m9 ∙ hunm3)
+            (subst (λ m. StackSaved m ra0 s00 s10 s20 s30 s40) (sym m9) ss3) in
+      subst (λ b. Reaches code-fixed s9 (λ s'. Csa1Post s' (record { unmapped = (last + hop) % 37; data-chan = cond b ((last + hop) % 37) (remap-table cm ((last + hop) % 37 % num-used cm)) }) ra0 s00 s10 s20 s30 s40))
+        (sym eu) ep
+    by-used false eu s8 s9 mem3 r9 a5-8 x0-8 sp8 s0-8 s1-8 a0-8 s2-8 m8 hunm3 ss3 hmap3 hused3 m-eq =
+      let m9 = r9.ps-mem ∙ m8 in
+      let pc9 : s9.cpu.pc ≡ 146 = r9.ps-pc ∙ grind only (a5-8, x0-8, m-eq, eu) in
+      let r10 = at_092 s9 pc9 in
+      let s10s = exec1 code-fixed s9 in
+      let a1-10 : s10s.cpu.x 11 ≡ num-used cm =
+            r10.rs-rd ∙ ap (λ a. s9.mem a % 256) (grind only (r9.ps-x 8, s0-8))
+            ∙ ap (λ m. m 4143 % 256) m9 ∙ hused3 in
+      let a0-10 : s10s.cpu.x 10 ≡ (last + hop) % 37 = r10.rs-other 10 refl ∙ r9.ps-x 10 ∙ a0-8 in
+      let r11 = at_096 s10s r10.rs-pc (omega (a1-10, hused)) (grind only (a0-10)) in
+      let s11 = exec1 code-fixed s10s in
+      let a1-11 : s11.cpu.x 11 ≡ (last + hop) % 37 % num-used cm =
+            r11.rs-rd ∙ ap (λ x. x % s10s.cpu.x 11) a0-10 ∙ ap (λ y. (last + hop) % 37 % y) a1-10 in
+      let x0-11 : s11.cpu.x 0 ≡ 0 = r11.rs-other 0 refl ∙ r10.rs-other 0 refl ∙ r9.ps-x 0 ∙ x0-8 in
+      let s2-11 : s11.cpu.x 18 ≡ 4126 = r11.rs-other 18 refl ∙ r10.rs-other 18 refl ∙ r9.ps-x 18 ∙ s2-8 in
+      let r12 = at_09a s11 r11.rs-pc x0-11 (grind only (s2-11)) in
+      let s12 = exec1 code-fixed s11 in
+      let r13 = at_09c s12 r12.rs-pc in
+      let s13 = exec1 code-fixed s12 in
+      let m13 = r13.rs-mem ∙ r12.rs-mem ∙ r11.rs-mem ∙ r10.rs-mem ∙ m9 in
+      let rem-lt : (last + hop) % 37 % num-used cm < num-used cm = grind only (hused) in
+      let call-r = remap-call s13 cm ((last + hop) % 37 % num-used cm) 158 8160 1 mem3 lcm rem-lt (omega) refl hmap3
+            r13.rs-pc
+            (r13.rs-other 0 refl ∙ r12.rs-other 0 refl ∙ x0-11)
+            r13.rs-rd
+            (r13.rs-other 2 refl ∙ r12.rs-other 2 refl ∙ r11.rs-other 2 refl ∙ r10.rs-other 2 refl ∙ r9.ps-x 2 ∙ sp8)
+            (r13.rs-other 9 refl ∙ r12.rs-other 9 refl ∙ r11.rs-other 9 refl ∙ r10.rs-other 9 refl ∙ r9.ps-x 9 ∙ s1-8)
+            (r13.rs-other 10 refl ∙ r12.rs-rd ∙ s2-11)
+            (r13.rs-other 11 refl ∙ r12.rs-other 11 refl ∙ a1-11)
+            m13 in
+      let out-f : Csa1Out = record { unmapped = (last + hop) % 37; data-chan = remap-table cm ((last + hop) % 37 % num-used cm) } in
+      let full = reaches-step (def_092 s9 pc9)
+            (reaches-step (def_096 s10s r10.rs-pc)
+            (reaches-step (def_09a s11 r11.rs-pc)
+            (reaches-step (def_09c s12 r12.rs-pc)
+              (reaches-bind call-r (λ sf rr.
+                csa1-epilogue sf out-f ra0 s00 s10 s20 s30 s40 lra era rr.rr-pc rr.rr-x0 rr.rr-sp rr.rr-s1 rr.rr-a0
+                  (ap (λ m. m 4142 % 256) rr.rr-mem ∙ hunm3)
+                  (subst (λ m. StackSaved m ra0 s00 s10 s20 s30 s40) (sym rr.rr-mem) ss3)))))) in
+      subst (λ b. Reaches code-fixed s9 (λ s'. Csa1Post s' (record { unmapped = (last + hop) % 37; data-chan = cond b ((last + hop) % 37) (remap-table cm ((last + hop) % 37 % num-used cm)) }) ra0 s00 s10 s20 s30 s40))
+        (sym eu) full
+
+-- ---- CSA #1 unmapped channel calculation: 0x5a .. 0x74 (where NimBLE's `s3 = 36` fixes the `curchan == 37` bug!)
+
+csa1-body : (st : Mach) (last hop cm ra0 s00 s10 s20 s30 s40 : ℕ)
+    → last < 37 → 5 ≤ hop → hop ≤ 16 → cm < 2 ^ 37 → 2 ≤ num-used cm → ra0 < W → ra0 % 2 ≡ 0
+    → st.cpu.pc ≡ 90 → st.cpu.x 0 ≡ 0 → st.cpu.x 2 ≡ 8160 → st.cpu.x 8 ≡ 4096 → st.cpu.x 9 ≡ 1
+    → st.cpu.x 18 ≡ 4126 → st.cpu.x 19 ≡ 36 → st.cpu.x 20 ≡ 1
+    → ConnMem st.mem last hop cm → StackSaved st.mem ra0 s00 s10 s20 s30 s40
+    → Reaches code-fixed st (λ s'. Csa1Post s' (csa1 last hop cm) ra0 s00 s10 s20 s30 s40)
+unfolding csa1-unmapped
+csa1-body st last hop cm ra0 s00 s10 s20 s30 s40 llast hlo hhi lcm hused lra era hpc hx0 hsp hs0 hs1 hs2 hs3 hs4 cmem ss =
+  let r1 = at_05a st hpc in
+  let s1 = exec1 code-fixed st in
+  let a5-1 : s1.cpu.x 15 ≡ last = r1.rs-rd ∙ ap (λ a. st.mem a % 256) (grind only (hs0)) ∙ cmem.last-b in
+  let r2 = at_05e s1 r1.rs-pc in
+  let s2 = exec1 code-fixed s1 in
+  let a4-2 : s2.cpu.x 14 ≡ hop =
+        r2.rs-rd ∙ ap (λ a. s1.mem a % 256) (grind only (r1.rs-other 8 refl, hs0))
+        ∙ ap (λ m. m 4140 % 256) r1.rs-mem ∙ cmem.hop-b in
+  let r3 = at_062 s2 r2.rs-pc in
+  let s3 = exec1 code-fixed s2 in
+  let a5-3 : s3.cpu.x 15 ≡ last + hop = r3.rs-rd ∙ grind only (r2.rs-other 15 refl, a5-1, a4-2, llast, hhi) in
+  let r4 = at_064 s3 r3.rs-pc (grind only (a5-3, llast, hhi)) in
+  let s4 = exec1 code-fixed s3 in
+  let a0-4 : s4.cpu.x 10 ≡ last + hop =
+        r4.rs-rd ∙ ap (λ x. bit_and x 255) a5-3 ∙ bit_and-two-pow-sub-one 8 (last + hop) ∙ grind only (llast, hhi) in
+  let s3-4 : s4.cpu.x 19 ≡ 36 =
+        r4.rs-other 19 refl ∙ r3.rs-other 19 refl ∙ r2.rs-other 19 refl ∙ r1.rs-other 19 refl ∙ hs3 in
+  let r5 = at_068 s4 r4.rs-pc in
+  let s5 = exec1 code-fixed s4 in
+  let x0-5 : s5.cpu.x 0 ≡ 0 = r5.ps-x 0 ∙ r4.rs-other 0 refl ∙ r3.rs-other 0 refl ∙ r2.rs-other 0 refl ∙ r1.rs-other 0 refl ∙ hx0 in
+  let sp5 : s5.cpu.x 2 ≡ 8160 = r5.ps-x 2 ∙ r4.rs-other 2 refl ∙ r3.rs-other 2 refl ∙ r2.rs-other 2 refl ∙ r1.rs-other 2 refl ∙ hsp in
+  let s0-5 : s5.cpu.x 8 ≡ 4096 = r5.ps-x 8 ∙ r4.rs-other 8 refl ∙ r3.rs-other 8 refl ∙ r2.rs-other 8 refl ∙ r1.rs-other 8 refl ∙ hs0 in
+  let s1-5 : s5.cpu.x 9 ≡ 1 = r5.ps-x 9 ∙ r4.rs-other 9 refl ∙ r3.rs-other 9 refl ∙ r2.rs-other 9 refl ∙ r1.rs-other 9 refl ∙ hs1 in
+  let s2-5 : s5.cpu.x 18 ≡ 4126 = r5.ps-x 18 ∙ r4.rs-other 18 refl ∙ r3.rs-other 18 refl ∙ r2.rs-other 18 refl ∙ r1.rs-other 18 refl ∙ hs2 in
+  let s4-5 : s5.cpu.x 20 ≡ 1 = r5.ps-x 20 ∙ r4.rs-other 20 refl ∙ r3.rs-other 20 refl ∙ r2.rs-other 20 refl ∙ r1.rs-other 20 refl ∙ hs4 in
+  let m5 : s5.mem ≡ st.mem = r5.ps-mem ∙ r4.rs-mem ∙ r3.rs-mem ∙ r2.rs-mem ∙ r1.rs-mem in
+  let cmem5 : ConnMem s5.mem last hop cm = subst (λ m. ConnMem m last hop cm) (sym m5) cmem in
+  let ss5 : StackSaved s5.mem ra0 s00 s10 s20 s30 s40 = subst (λ m. StackSaved m ra0 s00 s10 s20 s30 s40) (sym m5) ss in
+  reaches-step (def_05a st hpc)
+  (reaches-step (def_05e s1 r1.rs-pc)
+  (reaches-step (def_062 s2 r2.rs-pc)
+  (reaches-step (def_064 s3 r3.rs-pc)
+  (reaches-step (def_068 s4 r4.rs-pc)
+    (by-wrap (ltb 36 (last + hop)) refl s4 s5 r5 a0-4 s3-4 x0-5 sp5 s0-5 s1-5 s2-5 s4-5 cmem5 ss5)))))
+  where
+    by-wrap : (w : Bool) → ltb 36 (last + hop) ≡ w → (s4 s5 : Mach)
+        → core.Rv32Run.PcStep s4 s5 (cond (not (ltb (s4.cpu.x 19) (s4.cpu.x 10))) 116 108)
+        → s4.cpu.x 10 ≡ last + hop → s4.cpu.x 19 ≡ 36
+        → s5.cpu.x 0 ≡ 0 → s5.cpu.x 2 ≡ 8160 → s5.cpu.x 8 ≡ 4096 → s5.cpu.x 9 ≡ 1 → s5.cpu.x 18 ≡ 4126 → s5.cpu.x 20 ≡ 1
+        → ConnMem s5.mem last hop cm → StackSaved s5.mem ra0 s00 s10 s20 s30 s40
+        → Reaches code-fixed s5 (λ s'. Csa1Post s' (csa1 last hop cm) ra0 s00 s10 s20 s30 s40)
+    by-wrap false ew s4 s5 r5 a0-4 s3-4 x0-5 sp5 s0-5 s1-5 s2-5 s4-5 cmem5 ss5 =
+      -- last + hop <= 36 < 37: bgeu TAKEN -> pc = 0x74 (116) with a0 = last + hop = (last + hop) % 37!
+      csa1-from-74 s5 last hop cm ra0 s00 s10 s20 s30 s40 llast hlo hhi lcm hused lra era
+        (r5.ps-pc ∙ grind only (s3-4, a0-4, ew)) x0-5 sp5 s0-5 s1-5
+        (r5.ps-x 10 ∙ a0-4 ∙ grind only (ew)) s2-5 s4-5 cmem5 ss5
+    by-wrap true ew s4 s5 r5 a0-4 s3-4 x0-5 sp5 s0-5 s1-5 s2-5 s4-5 cmem5 ss5 =
+      -- 37 <= last + hop <= 52: bgeu NOT taken -> 0x6c (addi a0, -37) -> 0x70 (zext.b a0) -> 0x74 with a0 = last + hop - 37 = (last + hop) % 37!
+      let pc5 : s5.cpu.pc ≡ 108 = r5.ps-pc ∙ grind only (s3-4, a0-4, ew) in
+      let r6 = at_06c s5 pc5 in
+      let s6 = exec1 code-fixed s5 in
+      let a0-6 : s6.cpu.x 10 ≡ (last + hop) % 37 =
+            r6.rs-rd ∙ grind only (r5.ps-x 10, a0-4, ew, llast, hhi) in
+      let r7 = at_070 s6 r6.rs-pc (grind only (a0-6)) in
+      let s7 = exec1 code-fixed s6 in
+      let a0-7 : s7.cpu.x 10 ≡ (last + hop) % 37 =
+            r7.rs-rd ∙ ap (λ x. bit_and x 255) a0-6 ∙ bit_and-two-pow-sub-one 8 ((last + hop) % 37) ∙ grind in
+      let m7 : s7.mem ≡ s5.mem = r7.rs-mem ∙ r6.rs-mem in
+      reaches-step (def_06c s5 pc5)
+      (reaches-step (def_070 s6 r6.rs-pc)
+        (csa1-from-74 s7 last hop cm ra0 s00 s10 s20 s30 s40 llast hlo hhi lcm hused lra era
+          r7.rs-pc
+          (r7.rs-other 0 refl ∙ r6.rs-other 0 refl ∙ x0-5)
+          (r7.rs-other 2 refl ∙ r6.rs-other 2 refl ∙ sp5)
+          (r7.rs-other 8 refl ∙ r6.rs-other 8 refl ∙ s0-5)
+          (r7.rs-other 9 refl ∙ r6.rs-other 9 refl ∙ s1-5)
+          a0-7
+          (r7.rs-other 18 refl ∙ r6.rs-other 18 refl ∙ s2-5)
+          (r7.rs-other 20 refl ∙ r6.rs-other 20 refl ∙ s4-5)
+          (subst (λ m. ConnMem m last hop cm) (sym m7) cmem5)
+          (subst (λ m. StackSaved m ra0 s00 s10 s20 s30 s40) (sym m7) ss5)))
+
+-- ---- TOP-LEVEL THEOREM: Compiled Apache NimBLE `ble_ll_conn_calc_dci` + `ble_ll_utils_chan_map_remap`
+--      on `proof/src/Rv32.antt` adheres to Bluetooth Core Specification v5.4, Vol 6, Part B, §4.5.8.2 (`Ble.csa1`)
+--      for ALL valid inputs (last < 37, 5 <= hop <= 16, cm < 2^37, 2 <= num-used cm)!
+
+pub csa1-binary-adheres-to-ble-spec : (st : Mach) (last hop cm ra0 s00 s10 s20 s30 s40 : ℕ)
+    → last < 37 → 5 ≤ hop → hop ≤ 16 → cm < 2 ^ 37 → 2 ≤ num-used cm
+    → ra0 < W → ra0 % 2 ≡ 0 → s00 < W → s10 < W → s20 < W → s30 < W → s40 < W
+    → st.cpu.pc ≡ 0 → st.cpu.x 0 ≡ 0 → st.cpu.x 1 ≡ ra0 → st.cpu.x 2 ≡ SP
+    → st.cpu.x 10 ≡ CONN → st.cpu.x 11 ≡ 1
+    → st.cpu.x 8 ≡ s00 → st.cpu.x 9 ≡ s10 → st.cpu.x 18 ≡ s20 → st.cpu.x 19 ≡ s30 → st.cpu.x 20 ≡ s40
+    → ConnMem st.mem last hop cm
+    → Reaches code-fixed st (λ s'. Csa1Post s' (csa1 last hop cm) ra0 s00 s10 s20 s30 s40)
+unfolding read-word
+csa1-binary-adheres-to-ble-spec st last hop cm ra0 s00 s10 s20 s30 s40 llast hlo hhi lcm hused lra era ls0 ls1 ls2 ls3 ls4 hpc hx0 hra hsp ha0 ha1 hs0 hs1 hs2 hs3 hs4 cmem =
+  -- 0x00: lw a5, 0(a0)  [flags = 0]
+  let r0 = at_000 st hpc (grind only (ha0)) in
+  let s1 = exec1 code-fixed st in
+  let w0 : (st.cpu.x 10 + 0) % W / 4 ≡ 1024 = grind only (ha0) in
+  let a5-1 : s1.cpu.x 15 ≡ 0 =
+        r0.rs-rd ∙ ap (read-word st.mem) w0
+        ∙ grind only (cmem.flags0, cmem.flags1, cmem.flags2, cmem.flags3) in
+  -- 0x02: addi sp, sp, -32  [sp = 8160]
+  let r1 = at_002 s1 r0.rs-pc in
+  let s2 = exec1 code-fixed s1 in
+  let sp2 : s2.cpu.x 2 ≡ 8160 = r1.rs-rd ∙ grind only (r0.rs-other 2 refl, hsp) in
+  let m2 : s2.mem ≡ st.mem = r1.rs-mem ∙ r0.rs-mem in
+  -- 0x04..0x0e: save s0, ra, s1, s2, s3, s4 at sp + 24, 28, 20, 16, 12, 8 (words 2046, 2047, 2045, 2044, 2043, 2042)
+  let r2 = at_004 s2 r1.rs-pc (grind only (sp2)) in
+  let s3 = exec1 code-fixed s2 in
+  let s0-2 : s2.cpu.x 8 ≡ s00 = r1.rs-other 8 refl ∙ r0.rs-other 8 refl ∙ hs0 in
+  let m3-eq : s3.mem ≡ write-act st.mem (store (4 * 2046) 4 s00) =
+        r2.ss-mem ∙ ap (λ m. write-act m (store ((s2.cpu.x 2 + 24) % W) 4 (s2.cpu.x 8 % W))) m2 ∙ grind only (sp2, s0-2, ls0) in
+  let r3 = at_006 s3 r2.ss-pc (grind only (r2.ss-x 2, sp2)) in
+  let s4 = exec1 code-fixed s3 in
+  let ra3 : s3.cpu.x 1 ≡ ra0 = r2.ss-x 1 ∙ r1.rs-other 1 refl ∙ r0.rs-other 1 refl ∙ hra in
+  let m4-eq : s4.mem ≡ write-act s3.mem (store (4 * 2047) 4 ra0) =
+        r3.ss-mem ∙ grind only (r2.ss-x 2, sp2, ra3, lra) in
+  let r4 = at_008 s4 r3.ss-pc (grind only (r3.ss-x 2, r2.ss-x 2, sp2)) in
+  let s5 = exec1 code-fixed s4 in
+  let s1-4 : s4.cpu.x 9 ≡ s10 = r3.ss-x 9 ∙ r2.ss-x 9 ∙ r1.rs-other 9 refl ∙ r0.rs-other 9 refl ∙ hs1 in
+  let m5-eq : s5.mem ≡ write-act s4.mem (store (4 * 2045) 4 s10) =
+        r4.ss-mem ∙ grind only (r3.ss-x 2, r2.ss-x 2, sp2, s1-4, ls1) in
+  let r5 = at_00a s5 r4.ss-pc (grind only (r4.ss-x 2, r3.ss-x 2, r2.ss-x 2, sp2)) in
+  let s6 = exec1 code-fixed s5 in
+  let s2-5 : s5.cpu.x 18 ≡ s20 = r4.ss-x 18 ∙ r3.ss-x 18 ∙ r2.ss-x 18 ∙ r1.rs-other 18 refl ∙ r0.rs-other 18 refl ∙ hs2 in
+  let m6-eq : s6.mem ≡ write-act s5.mem (store (4 * 2044) 4 s20) =
+        r5.ss-mem ∙ grind only (r4.ss-x 2, r3.ss-x 2, r2.ss-x 2, sp2, s2-5, ls2) in
+  let r6 = at_00c s6 r5.ss-pc (grind only (r5.ss-x 2, r4.ss-x 2, r3.ss-x 2, r2.ss-x 2, sp2)) in
+  let s7 = exec1 code-fixed s6 in
+  let s3-6 : s6.cpu.x 19 ≡ s30 = r5.ss-x 19 ∙ r4.ss-x 19 ∙ r3.ss-x 19 ∙ r2.ss-x 19 ∙ r1.rs-other 19 refl ∙ r0.rs-other 19 refl ∙ hs3 in
+  let m7-eq : s7.mem ≡ write-act s6.mem (store (4 * 2043) 4 s30) =
+        r6.ss-mem ∙ grind only (r5.ss-x 2, r4.ss-x 2, r3.ss-x 2, r2.ss-x 2, sp2, s3-6, ls3) in
+  let r7 = at_00e s7 r6.ss-pc (grind only (r6.ss-x 2, r5.ss-x 2, r4.ss-x 2, r3.ss-x 2, r2.ss-x 2, sp2)) in
+  let s8 = exec1 code-fixed s7 in
+  let s4-7 : s7.cpu.x 20 ≡ s40 = r6.ss-x 20 ∙ r5.ss-x 20 ∙ r4.ss-x 20 ∙ r3.ss-x 20 ∙ r2.ss-x 20 ∙ r1.rs-other 20 refl ∙ r0.rs-other 20 refl ∙ hs4 in
+  let m8-eq : s8.mem ≡ write-act s7.mem (store (4 * 2042) 4 s40) =
+        r7.ss-mem ∙ grind only (r6.ss-x 2, r5.ss-x 2, r4.ss-x 2, r3.ss-x 2, r2.ss-x 2, sp2, s4-7, ls4) in
+  -- StackSaved + ConnMem hold on s8.mem!
+  let cmem3 = subst (λ m. ConnMem m last hop cm) (sym m3-eq) (conn-mem-after-sw st.mem last hop cm 2046 s00 (omega) cmem) in
+  let cmem4 = subst (λ m. ConnMem m last hop cm) (sym m4-eq) (conn-mem-after-sw s3.mem last hop cm 2047 ra0 (omega) cmem3) in
+  let cmem5 = subst (λ m. ConnMem m last hop cm) (sym m5-eq) (conn-mem-after-sw s4.mem last hop cm 2045 s10 (omega) cmem4) in
+  let cmem6 = subst (λ m. ConnMem m last hop cm) (sym m6-eq) (conn-mem-after-sw s5.mem last hop cm 2044 s20 (omega) cmem5) in
+  let cmem7 = subst (λ m. ConnMem m last hop cm) (sym m7-eq) (conn-mem-after-sw s6.mem last hop cm 2043 s30 (omega) cmem6) in
+  let cmem8 = subst (λ m. ConnMem m last hop cm) (sym m8-eq) (conn-mem-after-sw s7.mem last hop cm 2042 s40 (omega) cmem7) in
+  let ss8 : StackSaved s8.mem ra0 s00 s10 s20 s30 s40 = record
+        { sw-s4 = ap (λ m. read-word m 2042) m8-eq ∙ read-after-sw s7.mem 2042 s40 ls4
+        ; sw-s3 = ap (λ m. read-word m 2043) m8-eq ∙ read-after-sw-other s7.mem 2042 2043 s40 refl
+                  ∙ ap (λ m. read-word m 2043) m7-eq ∙ read-after-sw s6.mem 2043 s30 ls3
+        ; sw-s2 = ap (λ m. read-word m 2044) m8-eq ∙ read-after-sw-other s7.mem 2042 2044 s40 refl
+                  ∙ ap (λ m. read-word m 2044) m7-eq ∙ read-after-sw-other s6.mem 2043 2044 s30 refl
+                  ∙ ap (λ m. read-word m 2044) m6-eq ∙ read-after-sw s5.mem 2044 s20 ls2
+        ; sw-s1 = ap (λ m. read-word m 2045) m8-eq ∙ read-after-sw-other s7.mem 2042 2045 s40 refl
+                  ∙ ap (λ m. read-word m 2045) m7-eq ∙ read-after-sw-other s6.mem 2043 2045 s30 refl
+                  ∙ ap (λ m. read-word m 2045) m6-eq ∙ read-after-sw-other s5.mem 2044 2045 s20 refl
+                  ∙ ap (λ m. read-word m 2045) m5-eq ∙ read-after-sw s4.mem 2045 s10 ls1
+        ; sw-s0 = ap (λ m. read-word m 2046) m8-eq ∙ read-after-sw-other s7.mem 2042 2046 s40 refl
+                  ∙ ap (λ m. read-word m 2046) m7-eq ∙ read-after-sw-other s6.mem 2043 2046 s30 refl
+                  ∙ ap (λ m. read-word m 2046) m6-eq ∙ read-after-sw-other s5.mem 2044 2046 s20 refl
+                  ∙ ap (λ m. read-word m 2046) m5-eq ∙ read-after-sw-other s4.mem 2045 2046 s10 refl
+                  ∙ ap (λ m. read-word m 2046) m4-eq ∙ read-after-sw-other s3.mem 2047 2046 ra0 refl
+                  ∙ ap (λ m. read-word m 2046) m3-eq ∙ read-after-sw st.mem 2046 s00 ls0
+        ; sw-ra = ap (λ m. read-word m 2047) m8-eq ∙ read-after-sw-other s7.mem 2042 2047 s40 refl
+                  ∙ ap (λ m. read-word m 2047) m7-eq ∙ read-after-sw-other s6.mem 2043 2047 s30 refl
+                  ∙ ap (λ m. read-word m 2047) m6-eq ∙ read-after-sw-other s5.mem 2044 2047 s20 refl
+                  ∙ ap (λ m. read-word m 2047) m5-eq ∙ read-after-sw-other s4.mem 2045 2047 s10 refl
+                  ∙ ap (λ m. read-word m 2047) m4-eq ∙ read-after-sw s3.mem 2047 ra0 lra } in
+  -- 0x10: andi a5, a5, 32  [0]; 0x14: mv s0, a0 [4096]; 0x16: beqz a5, 0x38 [taken!]
+  let a5-8 : s8.cpu.x 15 ≡ 0 =
+        r7.ss-x 15 ∙ r6.ss-x 15 ∙ r5.ss-x 15 ∙ r4.ss-x 15 ∙ r3.ss-x 15 ∙ r2.ss-x 15 ∙ r1.rs-other 15 refl ∙ a5-1 in
+  let x0-8 : s8.cpu.x 0 ≡ 0 =
+        r7.ss-x 0 ∙ r6.ss-x 0 ∙ r5.ss-x 0 ∙ r4.ss-x 0 ∙ r3.ss-x 0 ∙ r2.ss-x 0 ∙ r1.rs-other 0 refl ∙ r0.rs-other 0 refl ∙ hx0 in
+  let sp8 : s8.cpu.x 2 ≡ 8160 = r7.ss-x 2 ∙ r6.ss-x 2 ∙ r5.ss-x 2 ∙ r4.ss-x 2 ∙ r3.ss-x 2 ∙ r2.ss-x 2 ∙ sp2 in
+  let a0-8 : s8.cpu.x 10 ≡ 4096 =
+        r7.ss-x 10 ∙ r6.ss-x 10 ∙ r5.ss-x 10 ∙ r4.ss-x 10 ∙ r3.ss-x 10 ∙ r2.ss-x 10 ∙ r1.rs-other 10 refl ∙ r0.rs-other 10 refl ∙ ha0 in
+  let a1-8 : s8.cpu.x 11 ≡ 1 =
+        r7.ss-x 11 ∙ r6.ss-x 11 ∙ r5.ss-x 11 ∙ r4.ss-x 11 ∙ r3.ss-x 11 ∙ r2.ss-x 11 ∙ r1.rs-other 11 refl ∙ r0.rs-other 11 refl ∙ ha1 in
+  let r8 = at_010 s8 r7.ss-pc (grind only (a5-8)) in
+  let s9 = exec1 code-fixed s8 in
+  let a5-9 : s9.cpu.x 15 ≡ 0 = r8.rs-rd ∙ ap (λ x. bit_and x 32) a5-8 in
+  let x0-9 : s9.cpu.x 0 ≡ 0 = r8.rs-other 0 refl ∙ x0-8 in
+  let a0-9 : s9.cpu.x 10 ≡ 4096 = r8.rs-other 10 refl ∙ a0-8 in
+  let r9 = at_014 s9 r8.rs-pc x0-9 (grind only (a0-9)) in
+  let s10s = exec1 code-fixed s9 in
+  let r10 = at_016 s10s r9.rs-pc in
+  let s11 = exec1 code-fixed s10s in
+  let pc11 : s11.cpu.pc ≡ 56 = r10.ps-pc ∙ grind only (r9.rs-other 15 refl, a5-9, r9.rs-other 0 refl, x0-9) in
+  -- 0x38: lbu a0, 45(a0); 0x3c: mv s1, a1 [1]; 0x3e: li s3, 36; 0x42: li s4, 1; 0x44: addi s2, s0, 30 [4126]; 0x48: bnez s1, 0x5a [taken!]
+  let r11 = at_038 s11 pc11 in
+  let s12 = exec1 code-fixed s11 in
+  let x0-12 : s12.cpu.x 0 ≡ 0 = r11.rs-other 0 refl ∙ r10.ps-x 0 ∙ r9.rs-other 0 refl ∙ x0-9 in
+  let a1-12 : s12.cpu.x 11 ≡ 1 = r11.rs-other 11 refl ∙ r10.ps-x 11 ∙ r9.rs-other 11 refl ∙ r8.rs-other 11 refl ∙ a1-8 in
+  let r12 = at_03c s12 r11.rs-pc x0-12 (grind only (a1-12)) in
+  let s13 = exec1 code-fixed s12 in
+  let x0-13 : s13.cpu.x 0 ≡ 0 = r12.rs-other 0 refl ∙ x0-12 in
+  let r13 = at_03e s13 r12.rs-pc x0-13 in
+  let s14 = exec1 code-fixed s13 in
+  let x0-14 : s14.cpu.x 0 ≡ 0 = r13.rs-other 0 refl ∙ x0-13 in
+  let r14 = at_042 s14 r13.rs-pc x0-14 in
+  let s15 = exec1 code-fixed s14 in
+  let r15 = at_044 s15 r14.rs-pc in
+  let s16 = exec1 code-fixed s15 in
+  let s0-15 : s15.cpu.x 8 ≡ 4096 =
+        r14.rs-other 8 refl ∙ r13.rs-other 8 refl ∙ r12.rs-other 8 refl ∙ r11.rs-other 8 refl ∙ r10.ps-x 8 ∙ r9.rs-rd ∙ a0-9 in
+  let s1-16 : s16.cpu.x 9 ≡ 1 =
+        r15.rs-other 9 refl ∙ r14.rs-other 9 refl ∙ r13.rs-other 9 refl ∙ r12.rs-rd ∙ a1-12 in
+  let x0-16 : s16.cpu.x 0 ≡ 0 = r15.rs-other 0 refl ∙ r14.rs-other 0 refl ∙ x0-14 in
+  let r16 = at_048 s16 r15.rs-pc in
+  let s17 = exec1 code-fixed s16 in
+  let m17 : s17.mem ≡ s8.mem =
+        r16.ps-mem ∙ r15.rs-mem ∙ r14.rs-mem ∙ r13.rs-mem ∙ r12.rs-mem ∙ r11.rs-mem ∙ r10.ps-mem ∙ r9.rs-mem ∙ r8.rs-mem in
+  reaches-step (def_000 st hpc)
+  (reaches-step (def_002 s1 r0.rs-pc)
+  (reaches-step (def_004 s2 r1.rs-pc)
+  (reaches-step (def_006 s3 r2.ss-pc)
+  (reaches-step (def_008 s4 r3.ss-pc)
+  (reaches-step (def_00a s5 r4.ss-pc)
+  (reaches-step (def_00c s6 r5.ss-pc)
+  (reaches-step (def_00e s7 r6.ss-pc)
+  (reaches-step (def_010 s8 r7.ss-pc)
+  (reaches-step (def_014 s9 r8.rs-pc)
+  (reaches-step (def_016 s10s r9.rs-pc)
+  (reaches-step (def_038 s11 pc11)
+  (reaches-step (def_03c s12 r11.rs-pc)
+  (reaches-step (def_03e s13 r12.rs-pc)
+  (reaches-step (def_042 s14 r13.rs-pc)
+  (reaches-step (def_044 s15 r14.rs-pc)
+  (reaches-step (def_048 s16 r15.rs-pc)
+    (csa1-body s17 last hop cm ra0 s00 s10 s20 s30 s40 llast hlo hhi lcm hused lra era
+      (r16.ps-pc ∙ grind only (s1-16, x0-16))
+      (r16.ps-x 0 ∙ x0-16)
+      (r16.ps-x 2 ∙ r15.rs-other 2 refl ∙ r14.rs-other 2 refl ∙ r13.rs-other 2 refl ∙ r12.rs-other 2 refl ∙ r11.rs-other 2 refl ∙ r10.ps-x 2 ∙ r9.rs-other 2 refl ∙ r8.rs-other 2 refl ∙ sp8)
+      (r16.ps-x 8 ∙ r15.rs-other 8 refl ∙ s0-15)
+      (r16.ps-x 9 ∙ s1-16)
+      (r16.ps-x 18 ∙ r15.rs-rd ∙ grind only (s0-15))
+      (r16.ps-x 19 ∙ r15.rs-other 19 refl ∙ r14.rs-other 19 refl ∙ r13.rs-rd)
+      (r16.ps-x 20 ∙ r15.rs-other 20 refl ∙ r14.rs-rd)
+      (subst (λ m. ConnMem m last hop cm) (sym m17) cmem8)
+      (subst (λ m. StackSaved m ra0 s00 s10 s20 s30 s40) (sym m17) ss8))))))))))))))))))

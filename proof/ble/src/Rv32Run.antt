@@ -1,0 +1,253 @@
+-- SPDX-License-Identifier: MIT
+-- Memory-coupled RV32IMC machine execution and single-instruction stepping lemmas built directly on
+-- proof/src/Rv32.antt (proved for VexRiscv_min_strict.v in proof/src/Theorem.antt).
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, not, true, ◌&&◌
+from std.Path use ap, refl, subst, sym, ◌≡◌, ◌∙◌
+from core.Rv32 use Act, Cpu, W, act, defined, exec, fetch, load, none, step, store
+
+pub record Mach : Type 0 where
+  pub cpu : Cpu
+  pub mem : ℕ → ℕ   -- byte-addressable RAM (each byte < 256)
+
+-- Read 32-bit little-endian word at word address w (byte address 4*w), matching Bus.antt.
+unfoldable pub read-word : (ℕ → ℕ) → ℕ → ℕ
+read-word mem w =
+  mem (4 * w) % 256
+  + 256 * (mem (4 * w + 1) % 256)
+  + 65536 * (mem (4 * w + 2) % 256)
+  + 16777216 * (mem (4 * w + 3) % 256)
+
+unfoldable pub read-act : (ℕ → ℕ) → Act → ℕ
+read-act mem none = 0
+read-act mem (load a n) = read-word mem (a / 4)
+read-act mem (store a n v) = 0
+
+unfoldable pub write-act : (ℕ → ℕ) → Act → ℕ → ℕ
+write-act mem none a = mem a
+write-act mem (load _ _) a = mem a
+write-act mem (store addr sz v) a =
+  cond (eqb sz 1) (cond (eqb a addr) (v % 256) (mem a))
+  (cond (eqb sz 2) (cond (eqb a addr) (v % 256) (cond (eqb a (addr + 1)) (v / 256 % 256) (mem a)))
+    (cond (eqb a addr) (v % 256)
+    (cond (eqb a (addr + 1)) (v / 256 % 256)
+    (cond (eqb a (addr + 2)) (v / 65536 % 256)
+    (cond (eqb a (addr + 3)) (v / 16777216 % 256) (mem a))))))
+
+-- Execute one instruction of code memory m on Rv32.step + Rv32.act.
+unfoldable pub exec1 : (ℕ → ℕ) → Mach → Mach
+exec1 m st =
+  let w : ℕ = (fetch m st.cpu.pc).0 in
+  let a : Act = act st.cpu w in
+  record { cpu = step m st.cpu (read-act st.mem a); mem = write-act st.mem a }
+
+unfoldable pub exec-n : (ℕ → ℕ) → Mach → ℕ → Mach
+exec-n m st zero = st
+exec-n m st (suc n) = exec-n m (exec1 m st) n
+
+-- Every instruction executed in n steps is defined in Rv32 (discharging Theorem.implements).
+unfoldable pub all-defined : (ℕ → ℕ) → Mach → ℕ → Bool
+all-defined m st zero = true
+all-defined m st (suc n) = defined m st.cpu && all-defined m (exec1 m st) n
+
+pub unfolding rv32-eval = (exec1, read-act, read-word, write-act,
+  core.Rv32.step, core.Rv32.fetch, core.Rv32.expand, core.Rv32.r_type, core.Rv32.i_type, core.Rv32.sw_type, core.Rv32.j_type, core.Rv32.b_type,
+  core.Rv32.legal, core.Rv32.misaligned, core.Rv32.exec, core.Rv32.act, core.Rv32.defined, core.Rv32.unspecified, core.Rv32.counter,
+  core.Rv32.is_alu, core.Rv32.is_base, core.Rv32.reads_0, core.Rv32.alu, core.Rv32.shift,
+  core.Rv32.muldiv, core.Rv32.loaded, core.Rv32.taken, core.Rv32.imm_s, core.Rv32.imm_b, core.Rv32.imm_j, core.Rv32.imm_u, core.Rv32.set,
+  core.Base.elem)
+
+-- ---- Clean Reachability monad
+
+pub record Reaches (m : ℕ → ℕ) (s1 : Mach) (P : Mach → Type 0) : Type 0 where
+  pub steps : ℕ
+  pub ok : all-defined m s1 steps ≡ true
+  pub post : P (exec-n m s1 steps)
+
+all-def-add : (m : ℕ → ℕ) (s : Mach) (a b : ℕ) → all-defined m s a ≡ true → all-defined m (exec-n m s a) b ≡ true
+    → all-defined m s (a + b) ≡ true
+unfolding all-defined exec-n
+all-def-add m s zero b ha hb = grind (hb)
+all-def-add m s (suc a) b ha hb =
+  let h1 : defined m s.cpu ≡ true = grind only (ha) in
+  let h2 : all-defined m (exec1 m s) a ≡ true = grind only (ha) in
+  let ih = all-def-add m (exec1 m s) a b h2 hb in
+  grind only (h1, ih)
+
+exec-add : (m : ℕ → ℕ) (s : Mach) (a b : ℕ) → exec-n m s (a + b) ≡ exec-n m (exec-n m s a) b
+unfolding exec-n
+exec-add m s zero b = grind
+exec-add m s (suc a) b =
+  let h : suc a + b ≡ suc (a + b) = grind in
+  ap (exec-n m s) h ∙ exec-add m (exec1 m s) a b
+
+pub reaches-here : {m : ℕ → ℕ} {s : Mach} {P : Mach → Type 0} → P s → Reaches m s P
+unfolding all-defined exec-n
+reaches-here p = record { steps = 0; ok = refl; post = p }
+
+pub reaches-step : {m : ℕ → ℕ} {s : Mach} {P : Mach → Type 0} → defined m s.cpu ≡ true → Reaches m (exec1 m s) P → Reaches m s P
+unfolding all-defined exec-n
+reaches-step hd r = record { steps = suc r.steps; ok = grind only (hd, r.ok); post = r.post }
+
+pub reaches-bind : {m : ℕ → ℕ} {s : Mach} {P Q : Mach → Type 0} → Reaches m s P → ((s' : Mach) → P s' → Reaches m s' Q) → Reaches m s Q
+reaches-bind {m} {s} {P} {Q} r f =
+  let r2 = f (exec-n m s r.steps) r.post in
+  record
+    { steps = r.steps + r2.steps
+    ; ok = all-def-add m s r.steps r2.steps r.ok r2.ok
+    ; post = subst Q (sym (exec-add m s r.steps r2.steps)) r2.post }
+
+-- ---- Single-instruction evaluation summary: given concrete `fetch m pc ≡ (w, len)` and `c.pc ≡ pc`,
+--      `step` reduces WITHOUT ever nesting two `Rv32.step` terms!
+
+-- Reading a byte via `loaded` from `read-word mem (a / 4)` yields `mem a % 256`!
+pub loaded-lbu : (mem : ℕ → ℕ) (a : ℕ) → core.Rv32.loaded 4 a (read-word mem (a / 4)) ≡ mem a % 256
+unfolding core.Rv32.loaded read-word
+loaded-lbu mem a = by (a % 4) refl
+  where
+    by : (r : ℕ) → a % 4 ≡ r → core.Rv32.loaded 4 a (read-word mem (a / 4)) ≡ mem a % 256
+    by zero e =
+      let a0 : 4 * (a / 4) ≡ a = grind only (e) in
+      ap (λ r. (mem (4 * (a / 4)) % 256 + 256 * (mem (4 * (a / 4) + 1) % 256) + 65536 * (mem (4 * (a / 4) + 2) % 256) + 16777216 * (mem (4 * (a / 4) + 3) % 256)) / 2 ^ (8 * r) % 256) e
+      ∙ ap (λ q. (mem q % 256 + 256 * (mem (4 * (a / 4) + 1) % 256) + 65536 * (mem (4 * (a / 4) + 2) % 256) + 16777216 * (mem (4 * (a / 4) + 3) % 256)) / 2 ^ (8 * 0) % 256) a0
+      ∙ grind only (e)
+    by (suc zero) e =
+      let a1 : 4 * (a / 4) + 1 ≡ a = grind only (e) in
+      ap (λ r. (mem (4 * (a / 4)) % 256 + 256 * (mem (4 * (a / 4) + 1) % 256) + 65536 * (mem (4 * (a / 4) + 2) % 256) + 16777216 * (mem (4 * (a / 4) + 3) % 256)) / 2 ^ (8 * r) % 256) e
+      ∙ ap (λ q. (mem (4 * (a / 4)) % 256 + 256 * (mem q % 256) + 65536 * (mem (4 * (a / 4) + 2) % 256) + 16777216 * (mem (4 * (a / 4) + 3) % 256)) / 2 ^ (8 * 1) % 256) a1
+      ∙ grind only (e)
+    by (suc (suc zero)) e =
+      let a2 : 4 * (a / 4) + 2 ≡ a = grind only (e) in
+      ap (λ r. (mem (4 * (a / 4)) % 256 + 256 * (mem (4 * (a / 4) + 1) % 256) + 65536 * (mem (4 * (a / 4) + 2) % 256) + 16777216 * (mem (4 * (a / 4) + 3) % 256)) / 2 ^ (8 * r) % 256) e
+      ∙ ap (λ q. (mem (4 * (a / 4)) % 256 + 256 * (mem (4 * (a / 4) + 1) % 256) + 65536 * (mem q % 256) + 16777216 * (mem (4 * (a / 4) + 3) % 256)) / 2 ^ (8 * 2) % 256) a2
+      ∙ grind only (e)
+    by (suc (suc (suc zero))) e =
+      let a3 : 4 * (a / 4) + 3 ≡ a = grind only (e) in
+      ap (λ r. (mem (4 * (a / 4)) % 256 + 256 * (mem (4 * (a / 4) + 1) % 256) + 65536 * (mem (4 * (a / 4) + 2) % 256) + 16777216 * (mem (4 * (a / 4) + 3) % 256)) / 2 ^ (8 * r) % 256) e
+      ∙ ap (λ q. (mem (4 * (a / 4)) % 256 + 256 * (mem (4 * (a / 4) + 1) % 256) + 65536 * (mem (4 * (a / 4) + 2) % 256) + 16777216 * (mem q % 256)) / 2 ^ (8 * 3) % 256) a3
+      ∙ grind only (e)
+    by (suc (suc (suc (suc k)))) e = core.Cond.absurd (grind only (e))
+
+-- Reading a word via `loaded 2 a` yields `read-word mem (a / 4)`!
+pub loaded-lw : (mem : ℕ → ℕ) (a : ℕ) → a % 4 ≡ 0 → core.Rv32.loaded 2 a (read-word mem (a / 4)) ≡ read-word mem (a / 4)
+unfolding core.Rv32.loaded read-word
+loaded-lw mem a e = refl
+
+-- Storing a 32-bit word v (< 2^32) at aligned 4*w and reading back gives v!
+pub read-after-sw : (mem : ℕ → ℕ) (w v : ℕ) → v < W
+    → read-word (write-act mem (store (4 * w) 4 v)) w ≡ v
+unfolding read-word write-act
+read-after-sw mem w v lv = grind only (lv)
+
+pub read-after-sw-other : (mem : ℕ → ℕ) (w1 w2 v : ℕ) → eqb w1 w2 ≡ false
+    → read-word (write-act mem (store (4 * w1) 4 v)) w2 ≡ read-word mem w2
+unfolding read-word write-act
+read-after-sw-other mem w1 w2 v ne = grind only (ne)
+
+-- Generic one-step reduction when fetch m pc = (w, len), legal w = true, misaligned c w = false:
+pub exec1-of : (m : ℕ → ℕ) (st : Mach) (pc w len : ℕ) → st.cpu.pc ≡ pc → fetch m pc ≡ (w, len)
+    → core.Rv32.legal w ≡ true → core.Rv32.misaligned st.cpu w ≡ false
+    → (exec1 m st).cpu ≡ exec st.cpu w len (read-act st.mem (act st.cpu w))
+      × ((exec1 m st).mem ≡ write-act st.mem (act st.cpu w))
+unfolding exec1 core.Rv32.step
+exec1-of m st pc w len hpc hf hl hm =
+  let f0 : fetch m st.cpu.pc ≡ (w, len) = ap (fetch m) hpc ∙ hf in
+  (ap (λ i. cond (not (core.Rv32.legal i.0)) (core.Rv32.trap st.cpu (cond (eqb i.0 core.Rv32.ECALL) 11 (cond (eqb i.0 core.Rv32.EBREAK) 3 2)))
+            (cond (core.Rv32.misaligned st.cpu i.0) (core.Rv32.trap st.cpu (cond (core.Rv32.is_load i.0) 4 6))
+              (exec st.cpu i.0 i.1 (read-act st.mem (act st.cpu i.0))))) f0
+   ∙ grind only (hl, hm),
+   ap (λ i. write-act st.mem (act st.cpu i.0)) f0)
+
+-- Generic register-writing step (no memory write: act = none, next pc = pc + len):
+-- Proves `exec1` updates ONLY `pc` and `rd` (and preserves `mem` and every other register)!
+pub record RegStep (s1 s2 : Mach) (npc rd val : ℕ) : Type 0 where
+  pub rs-pc : s2.cpu.pc ≡ npc
+  pub rs-rd : s2.cpu.x rd ≡ val
+  pub rs-other : (r : ℕ) → eqb r rd ≡ false → s2.cpu.x r ≡ s1.cpu.x r
+  pub rs-mem : s2.mem ≡ s1.mem
+
+pub step-set-reg : (m : ℕ → ℕ) (st : Mach) (pc w len npc rd val : ℕ)
+    → st.cpu.pc ≡ pc → fetch m pc ≡ (w, len) → core.Rv32.legal w ≡ true → core.Rv32.misaligned st.cpu w ≡ false
+    → act st.cpu w ≡ none
+    → exec st.cpu w len 0 ≡ core.Rv32.goto (core.Rv32.set st.cpu rd val) npc
+    → eqb rd 0 ≡ false → val < W → npc < W
+    → RegStep st (exec1 m st) npc rd val
+unfolding core.Rv32.set read-act write-act
+step-set-reg m st pc w len npc rd val hpc hf hl hm ha he nz lv lnpc =
+  let e1 = exec1-of m st pc w len hpc hf hl hm in
+  let ec : (exec1 m st).cpu ≡ core.Rv32.goto (core.Rv32.set st.cpu rd val) npc =
+        e1.0 ∙ ap (λ a. exec st.cpu w len (read-act st.mem a)) ha ∙ he in
+  let em : (exec1 m st).mem ≡ st.mem = e1.1 ∙ ap (write-act st.mem) ha in
+  record
+    { rs-pc = ap (λ c. c.pc) ec ∙ grind only (lnpc)
+    ; rs-rd = ap (λ c. c.x rd) ec ∙ grind only (nz, lv)
+    ; rs-other = λ r nr. ap (λ c. c.x r) ec ∙ grind only (nz, nr)
+    ; rs-mem = em }
+
+-- Branch / jump without link: updates ONLY pc, preserves all registers and mem.
+pub record PcStep (s1 s2 : Mach) (npc : ℕ) : Type 0 where
+  pub ps-pc : s2.cpu.pc ≡ npc
+  pub ps-x : (r : ℕ) → s2.cpu.x r ≡ s1.cpu.x r
+  pub ps-mem : s2.mem ≡ s1.mem
+
+pub step-pc : (m : ℕ → ℕ) (st : Mach) (pc w len npc : ℕ)
+    → st.cpu.pc ≡ pc → fetch m pc ≡ (w, len) → core.Rv32.legal w ≡ true → core.Rv32.misaligned st.cpu w ≡ false
+    → act st.cpu w ≡ none
+    → exec st.cpu w len 0 ≡ core.Rv32.goto st.cpu npc
+    → npc < W
+    → PcStep st (exec1 m st) npc
+unfolding read-act write-act
+step-pc m st pc w len npc hpc hf hl hm ha he lnpc =
+  let e1 = exec1-of m st pc w len hpc hf hl hm in
+  let ec : (exec1 m st).cpu ≡ core.Rv32.goto st.cpu npc =
+        e1.0 ∙ ap (λ a. exec st.cpu w len (read-act st.mem a)) ha ∙ he in
+  let em : (exec1 m st).mem ≡ st.mem = e1.1 ∙ ap (write-act st.mem) ha in
+  record
+    { ps-pc = ap (λ c. c.pc) ec ∙ grind only (lnpc)
+    ; ps-x = λ r. ap (λ c. c.x r) ec
+    ; ps-mem = em }
+
+-- Load step: reads from mem at addr, updates pc and rd, preserves mem and all other registers.
+pub step-load : (m : ℕ → ℕ) (st : Mach) (pc w len npc rd addr sz val : ℕ)
+    → st.cpu.pc ≡ pc → fetch m pc ≡ (w, len) → core.Rv32.legal w ≡ true → core.Rv32.misaligned st.cpu w ≡ false
+    → act st.cpu w ≡ load addr sz
+    → exec st.cpu w len (read-word st.mem (addr / 4)) ≡ core.Rv32.goto (core.Rv32.set st.cpu rd val) npc
+    → eqb rd 0 ≡ false → val < W → npc < W
+    → RegStep st (exec1 m st) npc rd val
+unfolding core.Rv32.set read-act write-act
+step-load m st pc w len npc rd addr sz val hpc hf hl hm ha he nz lv lnpc =
+  let e1 = exec1-of m st pc w len hpc hf hl hm in
+  let ec : (exec1 m st).cpu ≡ core.Rv32.goto (core.Rv32.set st.cpu rd val) npc =
+        e1.0 ∙ ap (λ a. exec st.cpu w len (read-act st.mem a)) ha ∙ he in
+  let em : (exec1 m st).mem ≡ st.mem = e1.1 ∙ ap (write-act st.mem) ha in
+  record
+    { rs-pc = ap (λ c. c.pc) ec ∙ grind only (lnpc)
+    ; rs-rd = ap (λ c. c.x rd) ec ∙ grind only (nz, lv)
+    ; rs-other = λ r nr. ap (λ c. c.x r) ec ∙ grind only (nz, nr)
+    ; rs-mem = em }
+
+-- Store step: updates pc and mem (via write-act), preserves all registers.
+pub record StoreStep (s1 s2 : Mach) (npc addr sz val : ℕ) : Type 0 where
+  pub ss-pc : s2.cpu.pc ≡ npc
+  pub ss-x : (r : ℕ) → s2.cpu.x r ≡ s1.cpu.x r
+  pub ss-mem : s2.mem ≡ write-act s1.mem (store addr sz val)
+
+pub step-store : (m : ℕ → ℕ) (st : Mach) (pc w len npc addr sz val : ℕ)
+    → st.cpu.pc ≡ pc → fetch m pc ≡ (w, len) → core.Rv32.legal w ≡ true → core.Rv32.misaligned st.cpu w ≡ false
+    → act st.cpu w ≡ store addr sz val
+    → exec st.cpu w len 0 ≡ core.Rv32.goto st.cpu npc
+    → npc < W
+    → StoreStep st (exec1 m st) npc addr sz val
+unfolding read-act write-act
+step-store m st pc w len npc addr sz val hpc hf hl hm ha he lnpc =
+  let e1 = exec1-of m st pc w len hpc hf hl hm in
+  let ec : (exec1 m st).cpu ≡ core.Rv32.goto st.cpu npc =
+        e1.0 ∙ ap (λ a. exec st.cpu w len (read-act st.mem a)) ha ∙ he in
+  let em : (exec1 m st).mem ≡ write-act st.mem (store addr sz val) =
+        e1.1 ∙ ap (write-act st.mem) ha in
+  record
+    { ss-pc = ap (λ c. c.pc) ec ∙ grind only (lnpc)
+    ; ss-x = λ r. ap (λ c. c.x r) ec
+    ; ss-mem = em }
+
