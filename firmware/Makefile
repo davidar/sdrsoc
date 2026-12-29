@@ -53,9 +53,9 @@ OUT           ?= $(EX)/build$(if $(filter sw,$(AES)),-sw,)
 PYTHON        ?= python3
 # The generated headers. PYTHON (3.11 or newer) needs the package systemrdl-compiler for them
 GEN           := $(OUT)/gen
-GEN_H         := $(GEN)/sdrsoc/regs_map.h $(GEN)/otrcp_regs.h
+GEN_H         := $(GEN)/sdrsoc/regs_map.h $(GEN)/sdrsoc/rfcat_limits.h $(GEN)/otrcp_regs.h
 GATEWARE      := $(EX)/../gateware
-GEN_SRC       := $(EX)/otrcp/radio.toml $(wildcard $(addprefix $(GATEWARE)/sdrsoc/,*.rdl fwheaders.py iface.py otrcp_regs.py regmap/*.py regmap/*.rdl))
+GEN_SRC       := $(EX)/otrcp/radio.toml $(EX)/src/rfcat.toml $(wildcard $(addprefix $(GATEWARE)/sdrsoc/,*.rdl fwheaders.py iface.py otrcp_regs.py regmap/*.py regmap/*.rdl))
 GET_EXT       := git submodule update --init --recursive
 # AES=hw: AES-128 primitive on the fabric's block (ccm_hw.c, SOC_AES_* registers; the native build models the
 # registers with the software AES in arch/native/aes_model.c). AES=sw: table-driven software AES (aes128.c,
@@ -233,9 +233,9 @@ ra-test:
 	gcc -O1 -g -Wall -Wextra -I$(EX)/include -o $(OUT)/ra_sched_test $(EX)/test/ra_sched_test.c $(NET)/ra_sched.c
 	$(OUT)/ra_sched_test
 
-rfcat-test:
+rfcat-test: $(GEN)/sdrsoc/rfcat_limits.h
 	@mkdir -p $(OUT)
-	gcc -O1 -g -Wall -Wextra -I$(EX)/include -o $(OUT)/rfcat_test $(EX)/test/rfcat_test.c $(EX)/src/rfcat_bits.c
+	gcc -O1 -g -Wall -Wextra -I$(GEN) -I$(EX)/include -o $(OUT)/rfcat_test $(EX)/test/rfcat_test.c $(EX)/src/rfcat_bits.c
 	$(OUT)/rfcat_test
 
 lonotice-test:

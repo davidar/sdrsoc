@@ -28,7 +28,7 @@ def test_register_map():
 @pytest.mark.skipif(not shutil.which("gcc"), reason="gcc not found")
 def test_the_headers_compile_together(tmp_path):
     programs.headers()
-    (tmp_path / "t.c").write_text("".join('#include "%s"\n' % h for h in ("soc.h", "sdrsoc/corestat.h", "otrcp_regs.h")))
+    (tmp_path / "t.c").write_text("".join('#include "%s"\n' % h for h in ("soc.h", "sdrsoc/corestat.h", "sdrsoc/rfcat.h", "otrcp_regs.h")))
     subprocess.run(["gcc", "-Wall", "-Werror", "-fsyntax-only", *("-I%s" % d for d in programs.INC), tmp_path / "t.c"], check=True)
 
 
@@ -54,6 +54,13 @@ def test_radio_numbers():
     """radio.toml has what the header of page 9 needs from the radio, and nothing in it takes a register's name"""
     d = H.numbers(W.otrcp_regs_h())
     assert d.items() >= W.radio().items() and {n: d["SOC_" + n] for n in R.MAP} == R.MAP
+
+
+def test_rfcat_limits():
+    """a floor for each of the four rates that rfcat_bits.c asks for, small enough for its table of bytes"""
+    d = H.numbers(W.rfcat_limits_h())
+    assert d == W.rfcat() and d.keys() == {"RFC_CW_RUN_US", *("RFC_CW_DEV_MIN_%d" % r for r in range(4))}
+    assert d.pop("RFC_CW_RUN_US") and max(d.values()) < 256
 
 
 def test_opcodes_in_the_firmwares_sources():

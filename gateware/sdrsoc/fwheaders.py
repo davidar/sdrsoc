@@ -3,23 +3,36 @@
 
     python -m sdrsoc.fwheaders DIR/otrcp_regs.h ...      writes each; the file's name says which it is
     radio()                                              {C name: value} of firmware/otrcp/radio.toml
+    rfcat()                                              the same of firmware/src/rfcat.toml
 
 regs_map.h has the registers of iface.rdl but for IO page 9; the hand-written regs.h includes it. otrcp_regs.h has those of page 9, and
-the 802.15.4 radio's numbers (radio.toml).
+the 802.15.4 radio's numbers (radio.toml). rfcat_limits.h has which GFSK frames the radio does not let through (rfcat.toml).
 """
 import os, sys, tempfile
 from pathlib import Path
 
-RADIO = Path(__file__).resolve().parents[2] / "firmware/otrcp/radio.toml"
+FIRMWARE = Path(__file__).resolve().parents[2] / "firmware"
+RADIO, RFCAT = FIRMWARE / "otrcp/radio.toml", FIRMWARE / "src/rfcat.toml"
 
 
-def radio(path=RADIO):
+def numbers(path, prefix):
+    """{PREFIX_GROUP_KEY: value} of a file of tables; a list gives a name with _0, _1 ... for each of its values"""
     import tomllib
     with open(path, "rb") as f: t = tomllib.load(f)
-    d = {f"SOC_{group}_{k}".upper(): v for group, values in t.items() for k, v in values.items()}
+    d = {}
+    for group, values in t.items():
+        for k, v in values.items():
+            n = f"{prefix}_{group}_{k}".upper()
+            d |= {f"{n}_{i}": x for i, x in enumerate(v)} if type(v) is list else {n: v}
     for n, v in d.items():
         if type(v) is not int or not 0 <= v < 1 << 32: raise ValueError(f"{path}: {n} = {v!r} is not an unsigned 32-bit number")
     return d
+
+
+def radio(path=RADIO): return numbers(path, "SOC")
+
+
+def rfcat(path=RFCAT): return numbers(path, "RFC")
 
 
 def otrcp_regs_h():
@@ -33,7 +46,13 @@ def regs_map_h():
     return regs_map_h()
 
 
-HEADERS = {"sdrsoc/regs_map.h": regs_map_h, "otrcp_regs.h": otrcp_regs_h}    # by their place on the include path
+def rfcat_limits_h():
+    out = ["/* SPDX-License-Identifier: MIT */", "/* Generated from firmware/src/rfcat.toml, which says what each number is. */",
+           "#ifndef SDRSOC_RFCAT_LIMITS_H", "#define SDRSOC_RFCAT_LIMITS_H", *("#define %-24s %du" % nv for nv in rfcat().items())]
+    return "\n".join(out + ["#endif", ""])
+
+
+HEADERS = {"sdrsoc/regs_map.h": regs_map_h, "sdrsoc/rfcat_limits.h": rfcat_limits_h, "otrcp_regs.h": otrcp_regs_h}    # by their place on the include path
 
 
 def write(path):

@@ -1,0 +1,13 @@
+# SPDX-License-Identifier: MIT
+# What the radio's own gate does not let through as a GFSK frame, in numbers. They belong to the radio's gateware: for another radio,
+# change them here. The gate refuses or cuts a transmission that is close to an unmodulated carrier (continuous wave, CW), unless it is
+# attenuated; the RfCat endpoint (rfcat_bits.c, rfcat_ep.c) does not know the attenuation and refuses every such frame before it is sent.
+#
+# The build writes them into sdrsoc/rfcat_limits.h (../Makefile, ../../gateware/sdrsoc/fwheaders.py): KEY in the table [group] is
+# RFC_GROUP_KEY in C, and a list is RFC_GROUP_KEY_0, _1 and so on. Unsigned 32-bit numbers only.
+
+[cw]
+RUN_US = 160                    # a frame that holds one frequency for longer, in microseconds: the carrier ahead of it, or equal bits
+# A frame whose deviation code is below the floor for its rate: modulation index (2 x deviation / symbol rate) under 0.25. A step of the
+# code is 250/64 kHz. By the rate code of the radio's raw transmit command: 1 Mbit/s, 2 Mbit/s, 500 kbit/s, 250 kbit/s
+DEV_MIN = [32, 64, 16, 8]

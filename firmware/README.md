@@ -18,6 +18,7 @@ Licensing: the files here are MIT licensed, as each file's `SPDX-License-Identif
 | `cfg/syscfg.yml`, `tools/nimble_syscfg.py` | our syscfg overrides, and the script that makes `syscfg.h` without `newt` |
 | `include/sdrsoc/` | `regs.h` + `arch.h`, the SoC contract, and the headers of the modules below |
 | `otrcp/radio.toml` | the numbers of the 802.15.4 radio |
+| `src/rfcat.toml` | which GFSK frames the radio's own gate refuses, for the RfCat endpoint |
 | `arch/rv32/`, `arch/native/` | reset, trap entry and linker script; the SoC simulated in a host process |
 | `src/` | `main.c`, `soc_hal_timer.c` (`hal_timer` on the SoC's 1 MHz timer), `rxcal.c` (receive calibration), `lonotice*.c` (radio-away notice), `rfcat_*.c` (RfCat endpoint), `soc_wdt.c` (watchdog kick) |
 | `ble/driver/` | the BLE PHY driver: `ble_phy.c` (the `controller/ble_phy.h` API on the gateware), `ble_hw.c` (AES, RNG, software filter list), `ccm_hw.c` (BLE AES-CCM on the SoC's AES block), `aes128.c` + `ble_ccm.c` (software fallback), `include/ble/xcvr.h` (scheduler constants), `syscfg.yml` (`SOC_AES_HW`) |
@@ -40,7 +41,8 @@ in 37 under a reduced channel map. `NIMBLE=<tree>` builds against another NimBLE
 
 The registers are described once, in `../gateware/sdrsoc/iface.rdl`, for the gateware and for this firmware. The build
 generates two headers from it into `$(OUT)/gen` (`../gateware/sdrsoc/fwheaders.py`): `sdrsoc/regs_map.h`, the offsets
-and interrupt bits, and `otrcp_regs.h`, IO page 9 with the 802.15.4 radio's numbers from `otrcp/radio.toml`. That takes
+and interrupt bits, and `otrcp_regs.h`, IO page 9 with the 802.15.4 radio's numbers from `otrcp/radio.toml`. A third,
+`sdrsoc/rfcat_limits.h`, comes from `src/rfcat.toml`. That takes
 Python 3.11 and `pip install systemrdl-compiler`; `make PYTHON=<python>` names an interpreter that has it, and `pyyaml`
 for `syscfg.h`. `include/sdrsoc/regs.h`, written by hand, includes the first and says what the registers do. RAM is
 256 KB at address 0 and holds code, data and stack; the host loads the image. MMIO is at `0x8000_0000`.

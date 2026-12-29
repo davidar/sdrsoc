@@ -35,7 +35,8 @@
 there. `python -m sdrsoc.iface` prints the map. The parsed file is cached in `$XDG_CACHE_HOME/sdrsoc` (`~/.cache/sdrsoc`) by its content, so only
 the first import after a change takes a second.
 
-The firmware's build generates its headers `regs_map.h` and `otrcp_regs.h` from the description; neither is kept here. `include/sdrsoc/regs.h`,
+The firmware's build generates its headers `regs_map.h` and `otrcp_regs.h` from the description, and `rfcat_limits.h` from
+`../firmware/src/rfcat.toml`; none is kept here. `include/sdrsoc/regs.h`,
 written by hand, includes the first and says more about what the registers do: a new register needs a line there, or `tests/test_headers.py`
 fails.
 
@@ -81,7 +82,7 @@ One field is about safety. The core shares the command bus, so whatever a comman
 `cpu_forbidden_bits` lists the bits that `CmdMerge` clears in every word from the core, such as one that lifts a transmit limit. A
 `RadioPort` without the field is refused; a radio with nothing to protect says so with an empty tuple.
 
-The firmware has its radio's numbers compiled in (`../firmware/include/sdrsoc/regs.h`, `../firmware/otrcp/radio.toml`): 60 MS/s, 29 BLE channels, 11 of 802.15.4. For another radio
+The firmware has its radio's numbers compiled in (`../firmware/include/sdrsoc/regs.h`, `../firmware/otrcp/radio.toml`, `../firmware/src/rfcat.toml`): 60 MS/s, 29 BLE channels, 11 of 802.15.4. For another radio
 they have to change there too.
 
 `sdrsoc/sim/fwradio.py` is that radio as a `RadioPort`, for the simulations. A design that runs the firmware should have a test that its own

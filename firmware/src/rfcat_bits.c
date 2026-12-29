@@ -25,7 +25,7 @@
 
 static const uint8_t preamble_bytes[8] = {2, 3, 4, 6, 8, 12, 16, 24};
 static const uint32_t rate_bps[4] = {1000000u, 2000000u, 500000u, 250000u};
-/* dev codes below these give h = 2 dev / rate < 0.25 (include/sdrsoc/rfcat_limits.h, generated) */
+/* dev codes below these give h = 2 dev / rate < 0.25 (rfcat.toml, by way of rfcat_limits.h) */
 static const uint8_t cw_dev_min[4] = {RFC_CW_DEV_MIN_0, RFC_CW_DEV_MIN_1, RFC_CW_DEV_MIN_2, RFC_CW_DEV_MIN_3};
 
 static const char *const names[RFC_R_N] = {

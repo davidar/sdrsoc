@@ -40,7 +40,7 @@
 #ifndef SDRSOC_RFCAT_H
 #define SDRSOC_RFCAT_H
 #include <stdint.h>
-#include "sdrsoc/rfcat_limits.h"   /* RFC_CW_RUN_US, RFC_CW_DEV_MIN_<r>: the transmitter's CW class */
+#include "sdrsoc/rfcat_limits.h"   /* generated: RFC_CW_RUN_US, RFC_CW_DEV_MIN_<r>, the transmitter's CW class (src/rfcat.toml) */
 
 #define RFC_PORT_MSG 5030u
 #define RFC_PORT_PDU 5031u
