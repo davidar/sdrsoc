@@ -533,6 +533,11 @@ with every record, which held the queue for ~4 ms per announcement; split, the l
 (`lwip-bench` fails above 0.5 ms). `net/soc_string.c` replaces picolibc's byte-loop `memset` / `memcpy` with word
 loops in the LWIP=1 rv32 builds (the mDNS responder clears a 260-byte name buffer for every name it handles).
 
+`make ... LWIP=1 TCP=1` (default off) also builds lwIP's TCP: two connections, a window of two segments, and an echo
+service on port 7 to try it with. About 15 KB of code and 6 KB of RAM on RV32. The gateware has to pass TCP for the
+board's address to the core (off by default there too). Tried on a board once (27 KB echoed back intact, repeatedly,
+beside a live Bluetooth controller and Thread radio); what it does to link-layer timing under load is not measured.
+
 ## Limits
 
 - One receive capture: the link layer sees one channel at a time, although the gateware hears all of them.
