@@ -28,11 +28,12 @@
 #define SRC_TX_RESULT 60u
 #define RFC_Q 4u
 #define CLAIM_RETRY_US 1000u
-#define CLAIM_TRIES 20u
+#define CLAIM_TRIES 250u           /* 250 ms: longer than one 802.15.4 transmission can keep the buffer (backoffs up to
+                                    * ~37 ms, a frame ~4 ms, the wait for its acknowledgement), so a client sees "busy"
+                                    * only when something is wrong. A dongle never refuses a frame for being busy, and
+                                    * rflib's RFxmit does not read the reply: waiting here is what keeps such a client right. */
 #define DONE_POLL_US 250u
 #define DONE_LIMIT_US 6000u        /* longest frame 2.5 ms + the transmitter's own start-up: then lost */
-#define TXTIME_MIN_US 1000u
-#define TXTIME_MAX_US 2000000u
 
 struct rfc_stats rfc_stats;
 
@@ -68,21 +69,17 @@ static void weak_pop(void)
 
 /* ---- state ---------------------------------------------------------------------------------------------------- */
 static uint8_t img[RFC_IMG_LEN];
-static struct rfc_ext ext;
-static uint8_t x_status, x_seq, x_cw, x_result = 0xFF, x_nbytes;
-static uint16_t x_refused, x_sent, x_air;
-static uint32_t x_txclk, x_txtime;
+static uint32_t txclk;             /* radio clock at the last GO */
 static int page9;
 
 struct req {
     struct rfc_frame f;
     struct soc_udp_peer peer;
     uint8_t msg;                   /* 1: answer with an XMIT reply; 0: a bare PDU (no reply) */
-    uint32_t at;                   /* timed transmit: radio clock for the GO (0 = at once) */
 };
 static struct req q[RFC_Q];
 static unsigned q_head, q_n;
-static enum { S_IDLE, S_CLAIM, S_AT, S_AIR } st;
+static enum { S_IDLE, S_CLAIM, S_AIR } st;
 static unsigned claims;
 static uint32_t go_us;             /* SOC_TMR_US at the GO */
 static int guard_hit;
@@ -150,12 +147,8 @@ static void event(int reason, const char *what)
 
 static void note(int reason)
 {
-    x_status = (uint8_t)reason;
     if (reason < RFC_R_N) rfc_stats.reasons[reason]++;
-    if (reason != RFC_OK) {
-        x_refused++;
-        rfc_stats.refused++;
-    }
+    if (reason != RFC_OK) rfc_stats.refused++;
 }
 
 static void xmit_reply(const struct req *r, int reason)
@@ -167,7 +160,7 @@ static void xmit_reply(const struct req *r, int reason)
                           : reason == RFC_R_BIG || reason == RFC_R_AIRTIME ? RFC_RC_BUF_SIZE
                           : reason == RFC_R_GUARD || reason == RFC_R_LOST ? RFC_RC_TX_ERROR : RFC_RC_MODE;
     p[1] = (uint8_t)reason;
-    uint32_t t = reason == RFC_OK ? x_txclk : 0;
+    uint32_t t = reason == RFC_OK ? txclk : 0;
     for (int k = 0; k < 4; k++) p[2 + k] = (uint8_t)(t >> (8 * k));
     reply(&r->peer, RFC_APP_NIC, RFC_NIC_XMIT, p, sizeof p);
 }
@@ -185,13 +178,12 @@ static void finish(int reason)
 {
     struct req *r = &q[q_head];
     ble_ll_tmr_stop(&tmr);
-    if (st == S_AIR || st == S_AT) {
+    if (st == S_AIR) {
         otrcp_ext_tx_release();
     }
     st = S_IDLE;
     note(reason);
     if (reason == RFC_OK) {
-        x_sent++;
         rfc_stats.sent++;
     } else if (!r->msg) {
         event(reason, "frame from the PDU port");
@@ -216,10 +208,7 @@ static void go(void)
     }
     cmd(r->f.go);
     go_us = soc_rd(SOC_TMR_US);
-    x_txclk = clk();
-    x_air = (uint16_t)r->f.air_us;
-    x_nbytes = (uint8_t)r->f.n;
-    x_result = 0xFF;
+    txclk = clk();
     guard_hit = 0;
     st = S_AIR;
     timer_us(r->f.air_us + DONE_POLL_US);
@@ -248,40 +237,16 @@ static void try_claim(void)
         timer_us(CLAIM_RETRY_US);
         return;
     }
-    struct req *r = &q[q_head];
-    if (r->at) {
-        int32_t ahead = (int32_t)(r->at - clk());
-        if (ahead > 50) {
-            /* the claim is held only from ~1 ms before (an idle owned buffer lapses after 8.7 ms) */
-            st = S_AT;
-            timer_us((uint32_t)ahead);
-            return;
-        }
-    }
     go();
 }
 
 static void next(void)
 {
     if (st != S_IDLE || q_n == 0) return;
-    struct req *r = &q[q_head];
     claims = 0;
     if (!page9) {
         finish(RFC_R_NO_OWNER);
         return;
-    }
-    if (r->at) {
-        int32_t ahead = (int32_t)(r->at - clk());
-        if (ahead < (int32_t)TXTIME_MIN_US / 2 || ahead > (int32_t)TXTIME_MAX_US) {
-            finish(RFC_R_TIME);
-            return;
-        }
-        if (ahead > 1500) {
-            st = S_CLAIM;          /* wait without the buffer, claim ~1 ms ahead */
-            claims = 0;
-            timer_us((uint32_t)ahead - 1000u);
-            return;
-        }
     }
     try_claim();
 }
@@ -299,9 +264,6 @@ static void tmr_event(struct ble_npl_event *ev)
     switch (st) {
     case S_CLAIM:
         try_claim();
-        break;
-    case S_AT:
-        go();
         break;
     case S_AIR:
         if (guard_hit) {
@@ -325,7 +287,6 @@ static void res_event(struct ble_npl_event *ev)
     (void)ev;
     if (!res_pending) return;
     res_pending = 0;
-    x_result = (uint8_t)((res_word >> 16) & 0xF);
     if (st == S_AIR) {
         rfc_stats.guard++;
         guard_hit = 1;
@@ -337,17 +298,13 @@ static void res_event(struct ble_npl_event *ev)
 static int submit(const struct soc_udp_peer *peer, int msg, const uint8_t *data, uint32_t dlen, uint32_t len,
                   uint32_t repeat, uint32_t offset)
 {
-    x_seq++;
     rfc_stats.xmit++;
     if (q_n >= RFC_Q) return RFC_R_BUSY;
     struct req *r = &q[(q_head + q_n) % RFC_Q];
-    int reason = rfc_build(img, &ext, RFC_LO_MHZ, data, dlen, len, repeat, offset, &r->f);
-    x_cw = r->f.cw;
+    int reason = rfc_build(img, RFC_LO_MHZ, data, dlen, len, repeat, offset, &r->f);
     if (reason != RFC_OK) return reason;
     r->peer = *peer;
     r->msg = (uint8_t)msg;
-    r->at = x_txtime;
-    x_txtime = 0;                  /* one shot */
     q_n++;
     next();
     return RFC_OK;
@@ -357,32 +314,6 @@ static int submit(const struct soc_udp_peer *peer, int msg, const uint8_t *data,
 static uint8_t peek1(uint16_t a)
 {
     if (a >= RFC_IMG_BASE && a < RFC_IMG_BASE + RFC_IMG_LEN) return img[a - RFC_IMG_BASE];
-    switch (a) {
-    case RFC_X_MAGIC: return 'r';
-    case RFC_X_MAGIC + 1: return 'f';
-    case RFC_X_MAGIC + 2: return 'X';
-    case RFC_X_MAGIC + 3: return '1';
-    case RFC_X_LEAD: return ext.lead;
-    case RFC_X_RATE: return ext.rate;
-    case RFC_X_DEV: return ext.dev;
-    case RFC_X_FLAGS: return ext.flags;
-    case RFC_X_STATUS: return x_status;
-    case RFC_X_SEQ: return x_seq;
-    case RFC_X_REFUSED: return (uint8_t)x_refused;
-    case RFC_X_REFUSED + 1: return (uint8_t)(x_refused >> 8);
-    case RFC_X_LO: return (uint8_t)RFC_LO_MHZ;
-    case RFC_X_LO + 1: return (uint8_t)(RFC_LO_MHZ >> 8);
-    case RFC_X_CW: return x_cw;
-    case RFC_X_RESULT: return x_result;
-    case RFC_X_SENT: return (uint8_t)x_sent;
-    case RFC_X_SENT + 1: return (uint8_t)(x_sent >> 8);
-    case RFC_X_AIR_US: return (uint8_t)x_air;
-    case RFC_X_AIR_US + 1: return (uint8_t)(x_air >> 8);
-    case RFC_X_NBYTES: return x_nbytes;
-    default: break;
-    }
-    if (a >= RFC_X_TXCLK && a < RFC_X_TXCLK + 4) return (uint8_t)(x_txclk >> (8 * (a - RFC_X_TXCLK)));
-    if (a >= RFC_X_TXTIME && a < RFC_X_TXTIME + 4) return (uint8_t)(x_txtime >> (8 * (a - RFC_X_TXTIME)));
     return 0;
 }
 
@@ -393,29 +324,11 @@ static void poke1(uint16_t a, uint8_t v)
         return;
     }
     switch (a) {
-    case RFC_X_LEAD: {
-        /* bounded: carrier reaching RFC_CW_RUN_US at the configured rate (1 Mbit/s when none fits yet) is CW-like */
-        int r = rfc_rate_code(img, &ext);
-        if (!rfc_lead_ok(v < 2 ? 2 : v, r < 0 ? 0 : (unsigned)r)) {
-            note(RFC_R_CW);
-            event(RFC_R_CW, "LEAD");
-            return;
-        }
-        ext.lead = v;
-        return;
-    }
-    case RFC_X_RATE: ext.rate = v; return;
-    case RFC_X_DEV: ext.dev = v; return;
-    case RFC_X_FLAGS: ext.flags = v & (RFC_XF_MANCH_01 | RFC_XF_STRICT); return;
     case RFC_RFST:
         /* strobes: the state a client polls (MARCSTATE). TX is per XMIT, RX raw mode is not built: SRX reads as RX */
         img[RFC_MARCSTATE] = v == RFC_ST_SRX ? RFC_MARC_RX : RFC_MARC_IDLE;
         return;
-    default: break;
-    }
-    if (a >= RFC_X_TXTIME && a < RFC_X_TXTIME + 4) {
-        unsigned s = 8u * (a - RFC_X_TXTIME);
-        x_txtime = (x_txtime & ~(0xFFu << s)) | (uint32_t)v << s;
+    default: break;                /* anything else in XDATA: not kept, reads 0 */
     }
 }
 
@@ -469,9 +382,6 @@ static void sys_msg(const struct soc_udp_peer *peer, uint8_t c, const uint8_t *p
         return;
     case RFC_SYS_RESET:
         rfc_image_reset(img);
-        memset(&ext, 0, sizeof ext);
-        ext.lead = 2;
-        x_txtime = 0;
         reply(peer, RFC_APP_SYSTEM, c, p, n);
         return;
     case RFC_SYS_SERIAL: {
@@ -555,7 +465,6 @@ void rfcat_udp_input(const struct soc_udp_peer *peer, const uint8_t *p, uint32_t
 void rfcat_init(void)
 {
     rfc_image_reset(img);
-    ext.lead = 2;
     page9 = soc_rd(SOC_X_OTR_ID) == SOC_OTR_ID_VALUE;
     ble_ll_tmr_init(&tmr, tmr_cb, NULL);
     ble_npl_event_init(&tmr_ev, tmr_event, NULL);

@@ -18,8 +18,8 @@
  * Our modulator (the gateware's raw GFSK framer): `lead` symbols of unmodulated carrier, then the bytes LSB first
  * (each byte is bit-reversed here), Gaussian BT 0.5 (the CC2511's GFSK is BT 1: the same format, a narrower filter),
  * 250 k / 500 k / 1 M / 2 M symbols/s, deviation in 250/64 kHz steps, carrier = LO + a whole MHz (GO_RAW [5:0]).
- * Not decidable from TI's documents, so chosen and switchable: Manchester's polarity (RFC_X_FLAGS [0]; default a 1 is
- * 10), and that Manchester codes the whole bit stream, preamble and sync included (the modulator does it). */
+ * Not decidable from TI's documents, so chosen: Manchester's polarity (a 1 is 10), and that Manchester codes the whole
+ * bit stream, preamble and sync included (the modulator does it). The lead is always RFC_LEAD symbols. */
 #include <string.h>
 #include "sdrsoc/rfcat.h"
 
@@ -32,23 +32,7 @@ static const char *const names[RFC_R_N] = {
     "ok", "carrier not a whole MHz", "carrier outside the LO window", "outside 2400-2483.5 MHz", "symbol rate",
     "deviation", "modulation (no ASK/OOK/4-FSK)", "FEC", "packet format", "length", "too many bytes", "too long on air",
     "CW-like", "repeat", "transmitter busy", "LO away", "no transmit-buffer owner on this SoC", "guard cut",
-    "lost", "transmit time", "empty", "unsupported"};
-
-int rfc_lead_ok(unsigned lead, unsigned rate)
-{
-    return rate < 4 && (uint64_t)lead * 1000000u < (uint64_t)RFC_CW_RUN_US * rate_bps[rate];
-}
-
-int rfc_rate_code(const uint8_t *img, const struct rfc_ext *x)
-{
-    if (x->rate) return x->rate <= 4 ? x->rate - 1 : -1;
-    uint64_t bps = ((uint64_t)(256u + img[RFC_MDMCFG3]) << (img[RFC_MDMCFG4] & 15u)) * 24000000u >> 28;
-    for (int k = 0; k < 4; k++) {
-        uint64_t r = rate_bps[k];
-        if (bps * 100 >= r * 99 && bps * 100 <= r * 101) return k;
-    }
-    return -1;
-}
+    "lost", "empty", "unsupported"};
 
 const char *rfc_reason_name(int r) { return (r >= 0 && r < RFC_R_N) ? names[r] : "?"; }
 
@@ -121,7 +105,7 @@ static uint8_t rev8(uint8_t v)
     return (uint8_t)((v & 0xAAu) >> 1 | (v & 0x55u) << 1);
 }
 
-int rfc_build(const uint8_t *img, const struct rfc_ext *x, int32_t lo_mhz, const uint8_t *data, uint32_t dlen,
+int rfc_build(const uint8_t *img, int32_t lo_mhz, const uint8_t *data, uint32_t dlen,
               uint32_t len, uint32_t repeat, uint32_t offset, struct rfc_frame *out)
 {
     memset(out, 0, sizeof *out);
@@ -131,7 +115,6 @@ int rfc_build(const uint8_t *img, const struct rfc_ext *x, int32_t lo_mhz, const
     if (mod == 1) {
         /* GFSK */
     } else if (mod == 0 || mod == 7) {
-        if (x->flags & RFC_XF_STRICT) return RFC_R_MOD;
         out->approx = 1;              /* 2-FSK: sent shaped; MSK: GFSK at h = 0.5 */
     } else {
         return RFC_R_MOD;
@@ -154,38 +137,29 @@ int rfc_build(const uint8_t *img, const struct rfc_ext *x, int32_t lo_mhz, const
     out->mhz = mhz;
     out->step = (uint8_t)(((off % 60) + 60) % 60);
 
-    /* ---- symbol rate: (256 + DRATE_M) 2^DRATE_E fref / 2^28 (13.5), or the extension */
-    unsigned rate;
-    if (x->rate) {
-        if (x->rate > 4) return RFC_R_RATE;
-        rate = x->rate - 1u;
-    } else {
-        uint64_t bps = ((uint64_t)(256u + img[RFC_MDMCFG3]) << (img[RFC_MDMCFG4] & 15u)) * 24000000u >> 28;
-        rate = 4;
-        for (unsigned k = 0; k < 4; k++) {
-            uint64_t r = rate_bps[k];
-            if (bps * 100 >= r * 99 && bps * 100 <= r * 101) rate = k;
-        }
-        if (rate > 3) return RFC_R_RATE;
+    /* ---- symbol rate: (256 + DRATE_M) 2^DRATE_E fref / 2^28 (13.5). DRATE cannot express 2 Mbit/s at a 24 MHz
+     * reference, so that rate of the modulator is out of a client's reach */
+    unsigned rate = 4;
+    uint64_t dbps = ((uint64_t)(256u + img[RFC_MDMCFG3]) << (img[RFC_MDMCFG4] & 15u)) * 24000000u >> 28;
+    for (unsigned k = 0; k < 4; k++) {
+        uint64_t r = rate_bps[k];
+        if (dbps * 100 >= r * 99 && dbps * 100 <= r * 101) rate = k;
     }
+    if (rate > 3) return RFC_R_RATE;
     out->rate = (uint8_t)rate;
 
-    /* ---- deviation: fref / 2^17 (8 + DEVIATION_M) 2^DEVIATION_E (13.9.1); MSK: h = 0.5; or the extension */
+    /* ---- deviation: fref / 2^17 (8 + DEVIATION_M) 2^DEVIATION_E (13.9.1), rounded to the modulator's 250/64 kHz
+     * steps; MSK: h = 0.5 */
     uint32_t dev_mhz;                 /* mHz */
     unsigned dev;
-    if (x->dev) {
-        dev = x->dev;
-        dev_mhz = dev * RFC_DEV_UNIT_MHZ;
+    if (mod == 7) {
+        dev_mhz = rate_bps[rate] / 4u * 1000u;
     } else {
-        if (mod == 7) {
-            dev_mhz = rate_bps[rate] / 4u * 1000u;
-        } else {
-            uint8_t d = img[RFC_DEVIATN];
-            dev_mhz = (uint32_t)((((uint64_t)(8u + (d & 7u)) << ((d >> 4) & 7u)) * 24000000000ull) >> 17);
-        }
-        dev = (dev_mhz + RFC_DEV_UNIT_MHZ / 2) / RFC_DEV_UNIT_MHZ;
-        if (dev < 1 || dev > 255) return RFC_R_DEV;
+        uint8_t d = img[RFC_DEVIATN];
+        dev_mhz = (uint32_t)((((uint64_t)(8u + (d & 7u)) << ((d >> 4) & 7u)) * 24000000000ull) >> 17);
     }
+    dev = (dev_mhz + RFC_DEV_UNIT_MHZ / 2) / RFC_DEV_UNIT_MHZ;
+    if (dev < 1 || dev > 255) return RFC_R_DEV;
     out->dev = (uint8_t)dev;
     /* the occupied band (2 dev + rate) inside the RF permit's 2.4 GHz band */
     uint64_t half_hz = (uint64_t)dev_mhz / 1000u + rate_bps[rate] / 2u;
@@ -243,7 +217,7 @@ int rfc_build(const uint8_t *img, const struct rfc_ext *x, int32_t lo_mhz, const
     struct bits s;
     memset(&s, 0, sizeof s);
     int manch = (mdmcfg2 & 0x08u) != 0;
-    unsigned pol = (x->flags & RFC_XF_MANCH_01) ? 1u : 0u;
+    unsigned pol = 0;
     unsigned sm = mdmcfg2 & 3u;      /* SYNC_MODE [1:0]; [2] is carrier sense (RX only) */
     if (sm) {
         for (unsigned k = 0; k < preamble_bytes[(mdmcfg1 >> 4) & 7u]; k++) put_byte(&s, 0xAA, manch, pol);
@@ -257,7 +231,7 @@ int rfc_build(const uint8_t *img, const struct rfc_ext *x, int32_t lo_mhz, const
     uint32_t nbytes = (s.n + 7u) / 8u;   /* a partial last byte only if the stream were not whole bytes (never) */
 
     /* ---- lead, on-air time, CW class (as the gateware's RF permit judges it: the longest run of one symbol, lead counted as carrier) */
-    unsigned lead = x->lead < 2 ? 2u : x->lead;
+    unsigned lead = RFC_LEAD;
     out->lead = (uint8_t)lead;
     uint32_t bps = rate_bps[rate];
     uint64_t syms = lead + (uint64_t)8 * nbytes;
@@ -271,9 +245,8 @@ int rfc_build(const uint8_t *img, const struct rfc_ext *x, int32_t lo_mhz, const
         prev = b;
         if (run > best) best = run;
     }
-    /* the lead alone must stay below the limit (rfc_lead_ok); a run including it may not exceed it (the permit's rule) */
-    if (!rfc_lead_ok(lead, rate) || (uint64_t)best * 1000000u > (uint64_t)RFC_CW_RUN_US * bps ||
-        dev < cw_dev_min[rate]) {
+    /* a run of one symbol, the lead included, may not exceed the limit (the permit's rule) */
+    if ((uint64_t)best * 1000000u > (uint64_t)RFC_CW_RUN_US * bps || dev < cw_dev_min[rate]) {
         out->cw = 1;
         return RFC_R_CW;
     }

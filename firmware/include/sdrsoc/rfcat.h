@@ -12,30 +12,9 @@
  * DN502 (SWRA111E); whitening: TI DN509 (SWRA322). Protocol facts (message codes, the XMIT layout, what PEEK / POKE /
  * PING return) were read in atlas0fd00m's rfcat (BSD-3-Clause); none of its code is here.
  *
- * Extension registers (ours, in an XDATA range the CC2511 leaves unused; rflib writes them with its own poke()):
- *   RFC_X_MAGIC    0xDF60..63 R   "rfX1": the extension block is present
- *   RFC_X_LEAD     0xDF64     RW  unmodulated carrier symbols before the frame (2..255, default 2). A value whose carrier
- *                                 reaches RFC_CW_RUN_US at the configured rate is refused (the register keeps its old
- *                                 value, RFC_X_STATUS = RFC_R_CW, a debug event says so): the RF permit would cut the
- *                                 frame as CW-like. XMIT checks it again (the rate may change after the lead)
- *   RFC_X_RATE     0xDF65     RW  0: symbol rate from DRATE; 1..4: 1 Mbit/s, 2 Mbit/s, 500 kbit/s, 250 kbit/s (DRATE
- *                                 cannot express 2 Mbit/s at a 24 MHz reference)
- *   RFC_X_DEV      0xDF66     RW  0: deviation from DEVIATN; 1..255: deviation in 250/64 kHz steps (the modulator's own
- *                                 grid: DEVIATN's steps near 250 kHz are 23.4 kHz, so 250 kHz exactly needs this)
- *   RFC_X_FLAGS    0xDF67     RW  [0] Manchester polarity (0: a 1 is sent as 10, 1: as 01), [1] strict: refuse 2-FSK
- *                                 and MSK instead of sending them as GFSK BT 0.5
- *   RFC_X_STATUS   0xDF68     R   reason code of the last transmit request (RFC_OK = 0: sent)
- *   RFC_X_SEQ      0xDF69     R   transmit requests seen (wraps)
- *   RFC_X_REFUSED  0xDF6A..6B R   refused requests (u16 LE, wraps)
- *   RFC_X_TXCLK    0xDF6C..6F R   radio clock (us, low 32 bits) when the last frame's GO went out
- *   RFC_X_TXTIME   0xDF70..73 RW  timed transmit: radio clock (us, low 32 bits) for the next frame's GO; 0 = at once.
- *                                 One shot (cleared when used). Must lie 1 ms..2 s ahead
- *   RFC_X_LO       0xDF74..75 R   the LO the core assumes (MHz, u16 LE; a build option)
- *   RFC_X_CW       0xDF76     R   1 if the last frame was refused as CW-like
- *   RFC_X_RESULT   0xDF77     R   the last source-60 status seen for our frame (0xFF: none, the normal case)
- *   RFC_X_SENT     0xDF78..79 R   frames sent (u16 LE, wraps)
- *   RFC_X_AIR_US   0xDF7A..7B R   on-air time of the last frame (us, lead included)
- *   RFC_X_NBYTES   0xDF7C     R   bytes pushed for the last frame
+ * Nothing but the CC2511's own registers: a client needs no knowledge of this endpoint. What the register image cannot
+ * say is fixed (RFC_LEAD symbols of carrier before a frame; 2 Mbit/s is not reachable through DRATE). A refusal is told
+ * in the XMIT reply and as an RfCat debug string.
  */
 #ifndef SDRSOC_RFCAT_H
 #define SDRSOC_RFCAT_H
@@ -94,29 +73,7 @@ enum {
 #define RFC_ST_STX 0x03u
 #define RFC_ST_SIDLE 0x04u
 
-/* extension block */
-#define RFC_X_BASE 0xDF60u
-#define RFC_X_LEN 0x20u
-#define RFC_X_MAGIC 0xDF60u
-#define RFC_X_LEAD 0xDF64u
-#define RFC_X_RATE 0xDF65u
-#define RFC_X_DEV 0xDF66u
-#define RFC_X_FLAGS 0xDF67u
-#define RFC_X_STATUS 0xDF68u
-#define RFC_X_SEQ 0xDF69u
-#define RFC_X_REFUSED 0xDF6Au
-#define RFC_X_TXCLK 0xDF6Cu
-#define RFC_X_TXTIME 0xDF70u
-#define RFC_X_LO 0xDF74u
-#define RFC_X_CW 0xDF76u
-#define RFC_X_RESULT 0xDF77u
-#define RFC_X_SENT 0xDF78u
-#define RFC_X_AIR_US 0xDF7Au
-#define RFC_X_NBYTES 0xDF7Cu
-#define RFC_XF_MANCH_01 0x01u
-#define RFC_XF_STRICT 0x02u
-
-/* reason codes (RFC_X_STATUS, the XMIT reply's second byte, the debug event's text) */
+/* reason codes (the XMIT reply's second byte, the debug event's text) */
 enum rfc_reason {
     RFC_OK = 0,
     RFC_R_FREQ,          /* the carrier is not a whole MHz (within RFC_FREQ_TOL_HZ) */
@@ -135,9 +92,8 @@ enum rfc_reason {
     RFC_R_BUSY,          /* the transmit buffer stayed busy (OpenThread or the host held it) */
     RFC_R_LO_AWAY,       /* the LO is away from home (an LO visit): try again later */
     RFC_R_NO_OWNER,      /* this SoC has no transmit-buffer owner flag (IO page 9): nothing is sent */
-    RFC_R_GUARD,         /* a guard cut the frame (watchdog, duty, reset, LO away, channel): RFC_X_RESULT says which */
+    RFC_R_GUARD,         /* a guard cut the frame (watchdog, duty, reset, LO away, channel) */
     RFC_R_LOST,          /* the transmitter never went idle after the frame */
-    RFC_R_TIME,          /* RFC_X_TXTIME is not 1 ms..2 s ahead */
     RFC_R_EMPTY,         /* nothing to send */
     RFC_R_UNSUPPORTED,   /* a command this endpoint does not implement */
     RFC_R_N
@@ -152,14 +108,12 @@ enum rfc_reason {
 #define RFC_BAND_LO_KHZ 2400000u
 #define RFC_BAND_HI_KHZ 2483500u
 #define RFC_DEV_UNIT_MHZ 3906250u     /* 250 kHz / 64, in mHz */
+#define RFC_LEAD 2u                   /* unmodulated carrier symbols before a frame (the modulator's least) */
 #ifndef RFC_LO_MHZ
 #define RFC_LO_MHZ 2440               /* build option RFCAT_LO_MHZ: the transmitter's LO */
 #endif
 
 /* ---- the pure pipeline (src/rfcat_bits.c; no SoC access: host-testable) ----------------------------------------- */
-struct rfc_ext {
-    uint8_t lead, rate, dev, flags;
-};
 struct rfc_frame {
     uint8_t rate;                     /* GO_RAW [7:6]: 0 1 Mbit/s, 1 2 Mbit/s, 2 500 kbit/s, 3 250 kbit/s */
     uint8_t dev;                      /* deviation in 250/64 kHz steps (1..255) */
@@ -174,13 +128,11 @@ struct rfc_frame {
     uint8_t bytes[RFC_MAX_AIR_BYTES];
 };
 /* img: the 62-byte image; data/len/repeat/offset: an XMIT request (len 0: the first data byte is the length) */
-int rfc_build(const uint8_t *img, const struct rfc_ext *x, int32_t lo_mhz, const uint8_t *data, uint32_t dlen,
+int rfc_build(const uint8_t *img, int32_t lo_mhz, const uint8_t *data, uint32_t dlen,
               uint32_t len, uint32_t repeat, uint32_t offset, struct rfc_frame *out);
 uint16_t rfc_crc16(const uint8_t *p, uint32_t n, uint16_t crc);   /* x16 + x15 + x2 + 1, MSB first (DN502) */
 void rfc_pn9(uint8_t *p, uint32_t n);                             /* XOR with the PN9 sequence from all ones (DN509) */
 const char *rfc_reason_name(int r);
-int rfc_lead_ok(unsigned lead, unsigned rate);    /* lead symbols of carrier at rate code `rate` below RFC_CW_RUN_US */
-int rfc_rate_code(const uint8_t *img, const struct rfc_ext *x);   /* the GO_RAW rate code, -1 if none fits */
 void rfc_image_reset(uint8_t *img);                               /* SWRS055G 13.18 reset values (+ PARTNUM, MARCSTATE) */
 
 /* ---- the endpoint (src/rfcat_ep.c) -------------------------------------------------------------------------------- */
