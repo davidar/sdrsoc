@@ -788,6 +788,50 @@ static void nsec_poll(uint32_t now)
 }
 #endif
 
+#ifdef SOC_NET_TCP
+/* An echo service (RFC 862) on TCP port 7: something to connect to while TCP on this core is an experiment. */
+#include "lwip/tcp.h"
+static err_t echo_recv(void *arg, struct tcp_pcb *pcb, struct pbuf *p, err_t err)
+{
+    (void)arg;
+    if (p == NULL || err != ERR_OK) {              /* the peer closed, or an error: close our side */
+        if (p != NULL) {
+            pbuf_free(p);
+        }
+        tcp_close(pcb);
+        return ERR_OK;
+    }
+    if (p->tot_len > tcp_sndbuf(pcb)) {            /* no room to echo it yet: lwIP offers it again */
+        return ERR_MEM;
+    }
+    for (struct pbuf *q = p; q != NULL; q = q->next) {
+        tcp_write(pcb, q->payload, q->len, TCP_WRITE_FLAG_COPY);
+    }
+    tcp_recved(pcb, p->tot_len);
+    tcp_output(pcb);
+    pbuf_free(p);
+    return ERR_OK;
+}
+
+static err_t echo_accept(void *arg, struct tcp_pcb *pcb, err_t err)
+{
+    (void)arg;
+    if (err != ERR_OK || pcb == NULL) {
+        return ERR_VAL;
+    }
+    tcp_recv(pcb, echo_recv);
+    return ERR_OK;
+}
+
+static void echo_init(void)
+{
+    struct tcp_pcb *l = tcp_new_ip_type(IPADDR_TYPE_V6);
+    if (l != NULL && tcp_bind(l, IP6_ADDR_ANY, 7) == ERR_OK && (l = tcp_listen(l)) != NULL) {
+        tcp_accept(l, echo_accept);
+    }
+}
+#endif
+
 void netl_init(const uint8_t mac[6], const uint8_t ula[8], const char *mdns_host, const char *mdns_services,
                uint32_t now)
 {
@@ -833,6 +877,9 @@ void netl_init(const uint8_t mac[6], const uint8_t ula[8], const char *mdns_host
     netif_set_default(&nif);
     netif_set_up(&nif);
     netif_set_link_up(&nif);
+#ifdef SOC_NET_TCP
+    echo_init();
+#endif
 #ifdef SOC_NET_MDNS
     if (mdns_host && *mdns_host) {
         size_t n = strlen(mdns_host);

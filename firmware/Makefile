@@ -38,6 +38,8 @@
 #   STABLE-2_2_1_RELEASE; BSD-3-Clause). MDNS=1 (with LWIP=1) adds lwIP's mDNS / DNS-SD responder: MDNS_HOST the host name
 #   (default sdrsoc), MDNS_SERVICES "<service>.<_udp|_tcp>:<port> ..." (default none). The fabric must pass UDP 5353 to
 #   ff02::fb to the core for queries to arrive (SocFrames' mDNS option). Default LWIP=0: today's firmware, unchanged.
+#   TCP=1 (with LWIP=1) adds lwIP's TCP, two connections, and an echo service on port 7 to try it with. The fabric must
+#   pass TCP for the board's addresses to the core. An experiment: what it does to the link layer's timing is not measured.
 # RFCAT=1: an RfCat-protocol endpoint on UDP 5030 (RfCat messages, e.g. rflib with a UDP transport) and 5031 (bare
 #   frames, e.g. GNU Radio's Socket PDU block) sending raw GFSK frames (src/rfcat_ep.c, src/rfcat_bits.c, net/soc_udp.c,
 #   include/sdrsoc/rfcat.h). RFCAT_LO_MHZ: the transmitter's LO in MHz (default 2440; carriers are LO + whole MHz). The
@@ -77,15 +79,17 @@ NIMBLE_SRC := $(sort $(wildcard $(NIMBLE)/nimble/controller/src/*.c)) \
 	$(addprefix $(NIMBLE)/porting/nimble/src/,endian.c mem.c os_mbuf.c os_mempool.c os_msys.c os_cputime.c)
 LWIP          ?= 0
 MDNS          ?= 0
+TCP           ?= 0
 LWIP_SRC      ?= $(EX)/ext/lwip
 ifeq ($(LWIP),1)
 NET_SRC       := $(NET)/soc_lwip.c $(NET)/net_lwip.c $(NET)/ra_sched.c
 RV_STR_SRC    := $(NET)/soc_string.c
 LWIP_CSRC     := $(addprefix core/,init.c def.c mem.c memp.c netif.c pbuf.c timeouts.c udp.c inet_chksum.c ip.c) \
+	$(if $(filter 1,$(TCP)),$(addprefix core/,tcp.c tcp_in.c tcp_out.c)) \
 	$(addprefix core/ipv6/,ethip6.c icmp6.c inet6.c ip6.c ip6_addr.c mld6.c nd6.c) netif/ethernet.c \
 	$(if $(filter 1,$(MDNS)),apps/mdns/mdns.c apps/mdns/mdns_domain.c apps/mdns/mdns_out.c)
 LWIP_INC      := -I$(NET)/lwip -I$(LWIP_SRC)/src/include
-LWIP_DEFS     := $(if $(filter 1,$(MDNS)),-DSOC_NET_MDNS $(if $(MDNS_HOST),-DSOC_MDNS_HOST='"$(MDNS_HOST)"') \
+LWIP_DEFS     := $(if $(filter 1,$(TCP)),-DSOC_NET_TCP) $(if $(filter 1,$(MDNS)),-DSOC_NET_MDNS $(if $(MDNS_HOST),-DSOC_MDNS_HOST='"$(MDNS_HOST)"') \
 	$(if $(MDNS_SERVICES),-DSOC_MDNS_SERVICES='"$(MDNS_SERVICES)"'))
 else
 NET_SRC       := $(NET)/soc_net.c $(NET)/ra_sched.c

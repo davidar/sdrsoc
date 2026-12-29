@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: MIT */
-/* lwIP options for the soft core's network stack (net/net_lwip.c): IPv6 only, no OS, no TCP.
+/* lwIP options for the soft core's network stack (net/net_lwip.c): IPv6 only, no OS, TCP only with SOC_NET_TCP.
  *
  * What lwIP owns here: neighbour discovery for the ULA address (NS -> NA), ICMPv6 echo to the ULA address, MLDv1
  * reports for the groups it joins (the ULA's solicited-node group; ff02::fb with mDNS), UDP, and the mDNS / DNS-SD
@@ -30,7 +30,20 @@
 #define LWIP_AUTOIP                     0
 #define LWIP_DNS                        0
 #define LWIP_RAW                        0
+#ifdef SOC_NET_TCP                              /* an experiment: two connections, two segments of window, no out-of-order queue */
+#define LWIP_TCP                        1
+#define MEMP_NUM_TCP_PCB                2
+#define MEMP_NUM_TCP_PCB_LISTEN         2
+#define MEMP_NUM_TCP_SEG                8
+#define TCP_MSS                         1220    /* IPv6's minimum MTU, less the headers */
+#define TCP_WND                         (2 * TCP_MSS)
+#define TCP_SND_BUF                     (2 * TCP_MSS)
+#define TCP_QUEUE_OOSEQ                 0
+#define LWIP_TCP_SACK_OUT               0
+#define MEMP_NUM_PBUF                   8
+#else
 #define LWIP_TCP                        0
+#endif
 #define LWIP_UDP                        1
 #define MEMP_NUM_UDP_PCB                2
 
@@ -62,6 +75,8 @@
  * ERR_MEM and the responder never spoke (found when Avahi heard nothing from a four-service build) */
 #ifdef SOC_NET_MDNS
 #define MEM_SIZE                        (3072 + 320 + MDNS_MAX_SERVICES * 448)
+#elif defined(SOC_NET_TCP)
+#define MEM_SIZE                        (3072 + 4 * 1300)
 #else
 #define MEM_SIZE                        3072
 #endif
