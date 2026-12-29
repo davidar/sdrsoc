@@ -31,9 +31,9 @@ NATIVE = FIRMWARE / "build/native-ot/nimble-otrcp"
 SRC_MATCH = 8                                     # the source-match table's size, for each kind of address
 
 
-def header():
-    """the numbers of otrcp_regs.h"""
-    return {n: int(v, 16) for n, v in re.findall(r"^#define SOC_OTR_(\w+)\s+0x([0-9A-F]+)u", (FIRMWARE / "otrcp/include/otrcp_regs.h").read_text(), re.M)}
+def header(fw):
+    """the numbers of the otrcp_regs.h that the build of `fw` generated"""
+    return {n: int(v, 16) for n, v in re.findall(r"^#define SOC_OTR_(\w+)\s+0x([0-9A-F]+)u", (Path(fw).resolve().parents[1] / "gen/otrcp_regs.h").read_text(), re.M)}
 
 
 class Node:
@@ -295,7 +295,7 @@ def cal(a):
 
 
 def stamp(a):
-    H = header(); CHAN, ZFOLD, BASE = H["SOF_LATENCY_CHAN"], H["SOF_LATENCY_ZFOLD"], 1 << 10      # BASE: a word without the bit
+    H = header(a.fw); CHAN, ZFOLD, BASE = H["SOF_LATENCY_CHAN"], H["SOF_LATENCY_ZFOLD"], 1 << 10      # BASE: a word without the bit
     fails = []
     def check(what, ok, info=""):
         print("%s %s %s" % ("PASS" if ok else "FAIL", what, info))

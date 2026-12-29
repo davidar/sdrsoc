@@ -51,6 +51,11 @@ EX            := $(patsubst %/,%,$(dir $(abspath $(lastword $(MAKEFILE_LIST)))))
 NIMBLE        ?= $(EX)/ext/nimble
 OUT           ?= $(EX)/build$(if $(filter sw,$(AES)),-sw,)
 PYTHON        ?= python3
+# The generated headers. PYTHON (3.11 or newer) needs the package systemrdl-compiler for them
+GEN           := $(OUT)/gen
+GEN_H         := $(GEN)/sdrsoc/regs_map.h $(GEN)/otrcp_regs.h
+GATEWARE      := $(EX)/../gateware
+GEN_SRC       := $(EX)/otrcp/radio.toml $(wildcard $(addprefix $(GATEWARE)/sdrsoc/,*.rdl fwheaders.py iface.py otrcp_regs.py regmap/*.py regmap/*.rdl))
 GET_EXT       := git submodule update --init --recursive
 # AES=hw: AES-128 primitive on the fabric's block (ccm_hw.c, SOC_AES_* registers; the native build models the
 # registers with the software AES in arch/native/aes_model.c). AES=sw: table-driven software AES (aes128.c,
@@ -116,7 +121,7 @@ OUR_SRC := $(NPL)/src/npl_bare.c $(EX)/src/soc_hal_timer.c $(DRV)/src/ble_phy.c 
 	$(EX)/src/lonotice.c $(EX)/src/lonotice_rules.c $(EX)/src/main.c $(WDT_SRC) $(CS_SRC) $(RFCAT_SRC)
 
 
-INC = -I$(EX)/include -I$(EX)/otrcp/include -I$(DRV)/include -I$(NPL)/include -I$(DRV)/src -I$(OUT)/$(T)/include -I$(NIMBLE)/nimble/include \
+INC = -I$(GEN) -I$(EX)/include -I$(EX)/otrcp/include -I$(DRV)/include -I$(NPL)/include -I$(DRV)/src -I$(OUT)/$(T)/include -I$(NIMBLE)/nimble/include \
 	-I$(NIMBLE)/nimble/controller/include -I$(NIMBLE)/nimble/transport/include \
 	-I$(NIMBLE)/nimble/transport/common/hci_h4/include -I$(NIMBLE)/porting/nimble/include
 SOC_FW_GIT     ?= $(shell git -C $(EX) describe --always --dirty 2>/dev/null || echo nogit)
@@ -142,6 +147,9 @@ $(OUT)/%/include/syscfg/syscfg.h: $(CFG) $(EX)/tools/nimble_syscfg.py $(SYSCFG_Y
 	@mkdir -p $(OUT)/$*
 	$(PYTHON) -I $(EX)/tools/nimble_syscfg.py $(NIMBLE) $(CFG) $@ $(SYSCFG_YMLS) > $(OUT)/$*.syscfg.txt
 
+$(GEN)/%.h: $(GEN_SRC)
+	PYTHONPATH=$(GATEWARE)$${PYTHONPATH:+:$$PYTHONPATH} $(PYTHON) -m sdrsoc.fwheaders $@
+
 vpath %.c $(sort $(dir $(NIMBLE_SRC) $(OUR_SRC))) $(EX)/arch/native $(EX)/arch/rv32
 
 # ---- native --------------------------------------------------------------------------------------------------
@@ -149,7 +157,7 @@ native: check-nimble $(OUT)/native/include/syscfg/syscfg.h
 	@mkdir -p $(OUT)/native/obj
 	$(MAKE) --no-print-directory -f $(EX)/Makefile T=native $(OUT)/native/sdrsoc-ll
 NATIVE_OBJ = $(patsubst %.c,$(OUT)/native/obj/%.o,$(notdir $(NIMBLE_SRC) $(OUR_SRC) arch/native/sim.c arch/native/aes_model.c $(if $(filter 1,$(RFCAT)),arch/native/net_model.c)))
-$(OUT)/native/obj/%.o: %.c $(OUT)/native/include/syscfg/syscfg.h
+$(OUT)/native/obj/%.o: %.c $(OUT)/native/include/syscfg/syscfg.h $(GEN_H)
 	gcc -O2 -g -DSOC_NATIVE $(CFLAGS_COMMON) $(INC) -c $< -o $@
 $(OUT)/native/obj/lwip/%.o: $(LWIP_SRC)/src/%.c $(NET)/lwip/lwipopts.h
 	@mkdir -p $(dir $@)
@@ -170,7 +178,7 @@ RV_OBJ = $(patsubst %.c,$(OUT)/rv32/obj/%.o,$(notdir $(NIMBLE_SRC) $(OUR_SRC) $(
 $(OUT)/rv32/obj/lwip/%.o: $(LWIP_SRC)/src/%.c $(NET)/lwip/lwipopts.h
 	@mkdir -p $(dir $@)
 	$(RV)gcc $(RVFLAGS) $(CFLAGS_COMMON) -c $< -o $@
-$(OUT)/rv32/obj/%.o: %.c $(OUT)/rv32/include/syscfg/syscfg.h
+$(OUT)/rv32/obj/%.o: %.c $(OUT)/rv32/include/syscfg/syscfg.h $(GEN_H)
 	$(RV)gcc $(RVFLAGS) $(CFLAGS_COMMON) $(INC) -c $< -o $@
 $(OUT)/rv32/obj/start.o: $(EX)/arch/rv32/start.S
 	$(RV)gcc $(RVFLAGS) -c $< -o $@
@@ -203,17 +211,17 @@ lwip-bench:
 lwip-test: lwip-host
 	$(PYTHON) -I $(EX)/test/lwip_test.py $(OUT)/lwip-host/lwip_host $(if $(filter 1,$(MDNS)),--mdns)
 
-test:
+test: $(GEN_H)
 	$(PYTHON) -I $(EX)/test/test_ccm.py sw
-	$(PYTHON) -I $(EX)/test/test_ccm.py hw
+	GEN=$(GEN) $(PYTHON) -I $(EX)/test/test_ccm.py hw
 
-txpwr-test: check-nimble $(OUT)/native/include/syscfg/syscfg.h
+txpwr-test: check-nimble $(OUT)/native/include/syscfg/syscfg.h $(GEN_H)
 	gcc -O1 -g -DSOC_NATIVE $(CFLAGS_COMMON) $(subst $(OUT)/$(T)/include,$(OUT)/native/include,$(INC)) \
 	  -o $(OUT)/txpwr_test $(EX)/test/txpwr_test.c $(DRV)/src/ble_hw.c $(DRV)/src/aes128.c $(DRV)/src/ble_ccm.c $(DRV)/src/ccm_hw.c \
 	  $(EX)/src/rxcal.c
 	$(OUT)/txpwr_test
 
-enc-test: check-nimble $(OUT)/native/include/syscfg/syscfg.h
+enc-test: check-nimble $(OUT)/native/include/syscfg/syscfg.h $(GEN_H)
 	gcc -O1 -g -DSOC_NATIVE $(CFLAGS_COMMON) $(subst $(OUT)/$(T)/include,$(OUT)/native/include,$(INC)) -I$(EX)/arch/native \
 	  -o $(OUT)/enc_test $(EX)/test/enc_test.c $(DRV)/src/ble_hw.c $(DRV)/src/aes128.c $(DRV)/src/ble_ccm.c $(DRV)/src/ccm_hw.c \
 	  $(EX)/arch/native/aes_model.c $(EX)/src/rxcal.c
@@ -248,7 +256,7 @@ silence-smoke: check-nimble
 	$(MAKE) --no-print-directory -f $(EX)/Makefile native OUT=$(OUT)/silence2s HCI_DEFS=-DSOC_HCI_HOST_SILENCE_US=2000000
 	$(PYTHON) -I $(EX)/test/hci_silence_smoke.py $(OUT)/silence2s/native/sdrsoc-ll 2.0
 
-rpa-bench:
+rpa-bench: $(GEN_H)
 	NIMBLE=$(NIMBLE) $(PYTHON) -I $(EX)/test/rpa_bench.py $(OUT)
 
 air-test:
@@ -301,7 +309,7 @@ native-otrcp: check-nimble check-ot $(OUT)/native-ot/include/syscfg/syscfg.h
 	$(MAKE) --no-print-directory -f $(EX)/Makefile T=native-ot $(OUT)/native-ot/nimble-otrcp
 NATIVE_OT_OBJ = $(patsubst %.c,$(OUT)/native-ot/obj/%.o,$(notdir $(NIMBLE_SRC) $(OUR_SRC) $(OTRCP_SRC) \
 	arch/native/sim.c arch/native/aes_model.c arch/native/ieee802154_model.c $(if $(filter 1,$(RFCAT)),arch/native/net_model.c)))
-$(OUT)/native-ot/obj/%.o: %.c $(OUT)/native-ot/include/syscfg/syscfg.h
+$(OUT)/native-ot/obj/%.o: %.c $(OUT)/native-ot/include/syscfg/syscfg.h $(GEN_H)
 	gcc -O2 -g -DSOC_NATIVE -DSOC_OTRCP $(CFLAGS_COMMON) $(INC) $(OT_INC) -c $< -o $@
 $(OUT)/native-ot/nimble-otrcp: $(NATIVE_OT_OBJ) $(call OT_LIBS,native)
 	g++ -o $@ $(NATIVE_OT_OBJ) -Wl,--start-group $(call OT_LIBS,native) -Wl,--end-group -lutil
@@ -314,7 +322,7 @@ RV_OT_OBJ = $(patsubst %.c,$(OUT)/rv32-ot/obj/%.o,$(notdir $(NIMBLE_SRC) $(OUR_S
 $(OUT)/rv32-ot/obj/lwip/%.o: $(LWIP_SRC)/src/%.c $(NET)/lwip/lwipopts.h
 	@mkdir -p $(dir $@)
 	$(RV)gcc $(RVFLAGS) -DSOC_OTRCP $(CFLAGS_COMMON) -c $< -o $@
-$(OUT)/rv32-ot/obj/%.o: %.c $(OUT)/rv32-ot/include/syscfg/syscfg.h
+$(OUT)/rv32-ot/obj/%.o: %.c $(OUT)/rv32-ot/include/syscfg/syscfg.h $(GEN_H)
 	$(RV)gcc $(RVFLAGS) -DSOC_OTRCP $(CFLAGS_COMMON) $(INC) $(OT_INC) -c $< -o $@
 $(OUT)/rv32-ot/obj/start.o: $(EX)/arch/rv32/start.S
 	$(RV)gcc $(RVFLAGS) -c $< -o $@
@@ -326,7 +334,7 @@ $(OUT)/rv32-ot/nimble-otrcp.elf: $(RV_OT_OBJ) $(call OT_LIBS,rv32) $(EX)/arch/rv
 	$(RV)objcopy -O binary $@ $(OUT)/rv32-ot/nimble-otrcp.bin
 
 # the ISS has no C extension: OpenThread and the bench are built for rv32im_zicsr (libraries in otrcp-libs-rv32im)
-otrcp-bench: check-nimble check-ot $(OUT)/rv32-ot/include/syscfg/syscfg.h
+otrcp-bench: check-nimble check-ot $(OUT)/rv32-ot/include/syscfg/syscfg.h $(GEN_H)
 	@test -f $(OUT)/otrcp-libs-rv32im/build.ninja || cmake -GNinja -S $(OTRCP) -B $(OUT)/otrcp-libs-rv32im -DOT_SRC=$(OT_SRC) -DOT_PACKAGE_VERSION=$(OT_VERSION) \
 	  -DCMAKE_BUILD_TYPE=MinSizeRel -DCMAKE_TOOLCHAIN_FILE=$(OTRCP)/toolchain-rv32.cmake -DRVARCH=rv32im_zicsr \
 	  > $(OUT)/otrcp-libs-rv32im.cfg.log

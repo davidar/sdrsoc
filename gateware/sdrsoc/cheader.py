@@ -15,9 +15,12 @@ CORESTAT = FIRMWARE / "include/sdrsoc/corestat.h"
 TYPES = {"uint8_t": (1, False), "int8_t": (1, True), "uint16_t": (2, False), "int16_t": (2, True), "uint32_t": (4, False), "int32_t": (4, True)}
 
 
-def defines(path):
+def numbers(text):
     """{name: value} of every #define with a plain number"""
-    return {n: int(v, 0) for n, v in re.findall(r"^#define\s+(\w+)\s+(0x[0-9A-Fa-f]+|\d+)u?\b", Path(path).read_text(), re.M)}
+    return {n: int(v, 0) for n, v in re.findall(r"^#define\s+(\w+)\s+(0x[0-9A-Fa-f]+|\d+)u?\b", text, re.M)}
+
+
+def defines(path): return numbers(Path(path).read_text())
 
 
 @dataclass(frozen=True)

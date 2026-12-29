@@ -26,7 +26,8 @@ make native smoke air-test       # the same firmware in a host process, on a sim
 ```
 
 On Debian or Ubuntu this needs `gcc-riscv64-unknown-elf`, `picolibc-riscv64-unknown-elf`, `cmake`, `ninja-build`, a
-host `gcc` / `g++`, and for Python `pyyaml`, `cryptography` and `bumble` (the last two for the tests). No FPGA tools are
+host `gcc` / `g++`, and Python 3.11 or newer with `pyyaml`, `systemrdl-compiler` (register headers are generated from the description in
+`gateware/`), `cryptography` and `bumble` (the last two for the tests). `PYTHON=` names the interpreter. No FPGA tools are
 needed. `firmware/README.md` has the rest: the hardware contract, build options (board addresses among them: the tree
 carries none), tests, and what has run on air.
 

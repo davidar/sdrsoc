@@ -1,0 +1,120 @@
+# SPDX-License-Identifier: MIT
+# The 802.15.4 radio that this firmware drives, in numbers. They belong to the radio's gateware, not to the SoC, whose registers are in
+# ../../gateware/sdrsoc/iface.rdl. For another radio, change them here (and the BLE side's in ../include/sdrsoc/regs.h).
+#
+# KEY in the table [group] is SOC_GROUP_KEY in C. The build writes them, with the registers of IO page 9, into otrcp_regs.h
+# (../Makefile); gateware/sdrsoc/fwheaders.py reads this file, also for the simulations. Unsigned 32-bit numbers only.
+# Times are in samples at 60 MS/s unless a comment says otherwise. "Feature word" is what the radio puts in SOC_X_OTR_FLAGS2.
+
+[otr]
+CLK_DIV = 120                   # the SoC's clocks in a microsecond
+N_SLOTS = 11                    # 802.15.4 receivers: slot n is channel 11 + n
+SRC_SPINEL = 46                 # source id of the packet words that carry the Spinel mailbox to the host
+ST_TXBUF_OWNED = 10             # transmit result: refused, the other side owns the transmit buffer
+FLAGS2_ZFOLD = 0x10000          # feature word: one receiver, time-shared by the channels
+SOF_LATENCY_CHAN = 2052         # end of a frame's SFD -> its SOF stamp, with a receiver for each channel
+SOF_LATENCY_ZFOLD = 2317        # the same with the time-shared receiver
+
+# Timed transmission, enhanced ACKs, coordinated sampled listening (CSL) and energy detection in the radio
+[zt]
+SRC_THREAD = 47                 # source id of its event words
+FLAGS2_THREAD = 0x40            # feature word: the radio has this block
+# an event is a TIME word (24-bit stamp), an EV word (type in [23:20]) and up to two EXT words
+KIND_EXT = 1
+KIND_EV = 2
+KIND_TIME = 3
+# opcodes: three bytes into the timed frame's buffer; send it at a stamp; its options (ZC_*); a setting (F_*); the table of information
+# elements (IE_*); the next CSL sample time; energy detection; two bytes of a key
+CMD_ZT_PUSH3 = 0x58
+CMD_ZT_AT = 0x59
+CMD_ZT_CTL = 0x5A
+CMD_THR_CFG = 0x5B
+CMD_ENH_IE = 0x5C
+CMD_CSL_AT = 0x5D
+CMD_ED = 0x5E
+CMD_KEY = 0x5F
+# CMD_THR_CFG, field in [23:20]: flags (FL_*); CSL period, and the window before and after the sample time; the frame counter for the
+# current key and for the previous one, in halves; a key slot's key index
+F_FLAGS = 0
+F_PERIOD = 1
+F_BEFORE = 2
+F_AFTER = 3
+F_FCNT_LO = 4
+F_FCNT_HI = 5
+F_FCNT2_LO = 6
+F_FCNT2_HI = 7
+F_KIDX = 8
+FL_ENH = 0x01                   # answer version 2 frames with an enhanced ACK
+FL_SEC = 0x02                   # secure the ACK of a secured frame; without it such a frame gets none
+FL_FP_DATA = 0x04               # frame pending from the source-match table for data frames too
+FL_CSL = 0x08                   # CSL receiver: the schedule runs
+FL_CSL_GATE = 0x10              # automatic ACKs only inside a CSL window
+FL_CSL_ALL = 0x20               # the CSL element in every enhanced ACK, not only to marked peers
+FL_TXSTAMP = 0x40               # an EV_TXSTART for each transmitted frame
+# key slots
+KSLOT_PREV = 0
+KSLOT_CUR = 1
+KSLOT_NEXT = 2
+# CMD_ENH_IE, field in [23:21]: the peer's address (four fields from here on), the entry's mode and length, which bytes are replaced by a
+# metric, the bytes, and the metric tables
+IE_ADDR0 = 0
+IE_CFG = 4
+IE_PATCH = 5
+IE_BLOB = 6
+IE_LUT = 7
+N_IE = 4                        # entries
+BLOB_MAX = 12                   # bytes in an entry
+# the metric tables, each from RSSI code to the byte that is sent
+SEL_A = 1
+SEL_B = 2
+SEL_C = 3
+# CMD_ZT_CTL, beside the slot in [5:0]
+ZC_CCA = 0x100                  # clear channel assessment first
+ZC_ACKWAIT = 0x200              # wait for the ACK
+ZC_CANCEL = 0x10000
+ZC_CLEAR = 0x20000              # empty the buffer
+ZC_ATT_SHIFT = 10               # attenuation in dB, 6 bits
+# event types: the timed frame's result (ZTX_*), an enhanced ACK's (ENH_*), an energy peak, a transmission's start
+EV_ZTX = 1
+EV_ENH = 2
+EV_ED = 3
+EV_TXSTART = 4
+ZTX_SENT = 0
+ZTX_ACKED = 1
+ZTX_NO_ACK = 2
+ZTX_CCA_BUSY = 3
+ZTX_LATE = 4
+ZTX_BUSY = 5
+ZTX_ARMED = 6                   # refused: one is armed already
+ZTX_CANCELLED = 7
+ZTX_EMPTY = 8                   # refused: no frame in the buffer
+ZTX_ABORT = 9
+ENH_SENT = 0
+SYM = 960                       # a symbol, 16 us
+SHR = 9600                      # preamble and SFD
+PHR = 1920                      # the length byte after them
+CCA_SAMPLES = 7680
+CSL_UNIT = 9600                 # CSL phase and period count in tens of symbols
+ZT_TX_LATENCY = 6               # CMD_ZT_AT's stamp -> the first sample at the radio's transmit port
+TXSTART_LATENCY = 5             # EV_TXSTART's stamp -> the same
+
+# Transmit power for each frame
+[ztx]
+CMD_ZTXPWR = 0x55               # opcode: an entry of the automatic ACKs' attenuation table
+FLAGS2_ZTXPWR = 0x200           # feature word: the radio scales 802.15.4 frames
+ATT_MAX = 63                    # dB
+LUT_SHIFT = 2                   # the table's index is the received frame's RSSI code >> LUT_SHIFT
+LUT_N = 64
+# The rule (otrcp/src/radio.c): attenuate by full scale + the peer's RSSI - PEER_DBM - target, from 0 to FLOOR_DB
+PEER_DBM = 20                   # what an unknown peer may be sending with
+FLOOR_DB = 24
+STALE_S = 600                   # a peer not heard for so many seconds is unknown
+EMA_SHIFT = 3                   # the RSSI average moves by 1 / 2^EMA_SHIFT per frame
+PENALTY_S = 60                  # full scale for so many seconds after a missing ACK
+TARGET_DBM_NEG = 70             # the target, where the peer should hear us, is -70 dBm
+FULL_DEFAULT_DBM_X10 = 195      # full scale in tenths of a dBm, until the host says otherwise (vendor command 0xFFF4)
+
+# A block that turns the transmitted carrier by a small frequency correction
+[gpscar]
+FLAGS2 = 0x4000                 # feature word: it is there
+LATENCY = 5                     # samples that it adds between a transmitter and the DAC

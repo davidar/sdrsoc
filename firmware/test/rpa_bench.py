@@ -22,7 +22,7 @@ assert ah(IRK, RPA[:3]) == RPA[3:]
 def build(out, mode):
     elf = os.path.join(out, f"rpa_bench-{mode}.elf")
     src = [os.path.join(here, "rpa_bench.c"), os.path.join(drv, "src", "ble_hw.c"), os.path.join(drv, "src", "aes128.c")]
-    flags = ["-I" + os.path.join(out, "rv32", "include"), "-I" + os.path.join(here, "..", "include"),
+    flags = ["-I" + os.path.join(out, "rv32", "include"), "-I" + os.path.join(out, "gen"), "-I" + os.path.join(here, "..", "include"),
              "-I" + os.path.join(drv, "include"), "-I" + os.path.join(drv, "src"),
              "-I" + os.path.join(nimble, "nimble", "include"), "-I" + os.path.join(nimble, "nimble", "controller", "include"),
              "-I" + os.path.join(nimble, "porting", "nimble", "include"), "-I" + os.path.join(here, "..", "npl", "bare", "include"),

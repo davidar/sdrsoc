@@ -3,7 +3,7 @@
   sw: aes128.c + ble_ccm.c (software AES)
   hw: ccm_hw.c on the AES block (the SDR SoC), modelled here with the gateware's measured latencies
       (INIT -> READY 15 clocks, NEXT -> VALID 53 clocks, Icarus simulation of the gateware) and checked against
-      `cryptography`'s AESCCM
+      `cryptography`'s AESCCM. $GEN: a build's directory of generated headers (default build/gen, after `make rv32`)
 Run: python3 -I test/bench_ccm.py [OUTDIR] [sw|hw ...] [LEN ...]   (payload lengths, default 27 179 251;
 179 = a 172-byte application payload + ATT 3 + L2CAP 4 in one data-length-extended PDU)"""
 import os, subprocess, sys
@@ -71,7 +71,8 @@ def build(out, opt, mode):
     flags = ["-I" + drv]
     if mode == "hw":
         src.append(os.path.join(drv, "ccm_hw.c"))
-        flags += ["-DSOC_AES_HW", "-I" + os.path.join(here, "../include")]
+        flags += ["-DSOC_AES_HW", "-I" + os.path.join(here, "../include"),
+                  "-I" + (os.environ.get("GEN") or os.path.join(here, "../build/gen"))]
     subprocess.check_call(["riscv64-unknown-elf-gcc", "-march=rv32im", "-mabi=ilp32", opt, "-specs=picolibc.specs",
                            "-ffreestanding", "-nostdlib", *flags, "-T", os.path.join(here, "../arch/rv32/soc.ld"),
                            "-Wl,-e,b_init", "-o", elf, *src, "-lgcc"])

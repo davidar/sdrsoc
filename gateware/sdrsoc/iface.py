@@ -31,8 +31,8 @@ def offsets(*windows):
 
 
 def regs_map_h():
-    """The text of a C header with every register's offset and the interrupt bits, without page 9 and its bits (16 and up), whose
-    header otrcp_regs.py makes. For now nothing includes it: regs.h is written by hand, and tests/test_headers.py compares the two."""
+    """The text of regs_map.h, which regs.h includes: every register's offset and the interrupts' bits, without page 9 and its bits (16
+    and up), whose header otrcp_regs.py makes. fwheaders.py writes it when the firmware is built."""
     out = ["/* SPDX-License-Identifier: MIT */", "/* Generated from the SoC's register description (gateware/sdrsoc/iface.rdl). Offsets from SOC_MMIO_BASE. */",
            "#ifndef SDRSOC_REGS_MAP_H", "#define SDRSOC_REGS_MAP_H", "#define %-28s %d" % ("SOC_IFACE_VERSION", VERSION)]
     for w in (w for w in MAP.windows if w != "otr"):

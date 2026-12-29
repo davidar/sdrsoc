@@ -2,7 +2,8 @@
 """Cross-check the firmware's AES-128 / BLE CCM (aes128.c, ble_ccm.c in ble/driver/src) against the `cryptography` package's
 AESCCM (tag 4, 13-byte nonce). Builds test/ccm_vec.c with the host compiler. Run: python3 -I test/test_ccm.py [sw|hw]
   sw  aes128.c + ble_ccm.c (software AES and CCM)
-  hw  ccm_hw.c (CCM on the AES block's registers) with the registers modelled by arch/native/aes_model.c"""
+  hw  ccm_hw.c (CCM on the AES block's registers) with the registers modelled by arch/native/aes_model.c. $GEN: the build's
+      directory of generated headers (default build/gen)"""
 import os, random, subprocess, sys, tempfile
 from cryptography.hazmat.primitives.ciphers.aead import AESCCM
 
@@ -16,6 +17,7 @@ flags = ["-I" + drv]
 if mode == "hw":
     srcs += [os.path.join(drv, "ccm_hw.c"), os.path.join(fw, "arch/native/aes_model.c"), os.path.join(here, "mmio_stub.c")]
     flags += ["-DSOC_AES_HW", "-DSOC_NATIVE", "-I" + os.path.join(fw, "include"),
+             "-I" + (os.environ.get("GEN") or os.path.join(fw, "build/gen")),
              "-I" + os.path.join(fw, "arch/native")]
 elif mode != "sw":
     sys.exit("mode: sw or hw")

@@ -17,6 +17,7 @@ Licensing: the files here are MIT licensed, as each file's `SPDX-License-Identif
 | `Makefile` | every build and test; its head lists the targets and options |
 | `cfg/syscfg.yml`, `tools/nimble_syscfg.py` | our syscfg overrides, and the script that makes `syscfg.h` without `newt` |
 | `include/sdrsoc/` | `regs.h` + `arch.h`, the SoC contract, and the headers of the modules below |
+| `otrcp/radio.toml` | the numbers of the 802.15.4 radio |
 | `arch/rv32/`, `arch/native/` | reset, trap entry and linker script; the SoC simulated in a host process |
 | `src/` | `main.c`, `soc_hal_timer.c` (`hal_timer` on the SoC's 1 MHz timer), `rxcal.c` (receive calibration), `lonotice*.c` (radio-away notice), `rfcat_*.c` (RfCat endpoint), `soc_wdt.c` (watchdog kick) |
 | `ble/driver/` | the BLE PHY driver: `ble_phy.c` (the `controller/ble_phy.h` API on the gateware), `ble_hw.c` (AES, RNG, software filter list), `ccm_hw.c` (BLE AES-CCM on the SoC's AES block), `aes128.c` + `ble_ccm.c` (software fallback), `include/ble/xcvr.h` (scheduler constants), `syscfg.yml` (`SOC_AES_HW`) |
@@ -37,8 +38,11 @@ in 37 under a reduced channel map. `NIMBLE=<tree>` builds against another NimBLE
 
 ## The hardware contract
 
-`include/sdrsoc/regs.h` is the register map, and the SoC implements every register in it. The SoC's own
-tests check this header against the gateware's register table, so change the two together. RAM is
+The registers are described once, in `../gateware/sdrsoc/iface.rdl`, for the gateware and for this firmware. The build
+generates two headers from it into `$(OUT)/gen` (`../gateware/sdrsoc/fwheaders.py`): `sdrsoc/regs_map.h`, the offsets
+and interrupt bits, and `otrcp_regs.h`, IO page 9 with the 802.15.4 radio's numbers from `otrcp/radio.toml`. That takes
+Python 3.11 and `pip install systemrdl-compiler`; `make PYTHON=<python>` names an interpreter that has it, and `pyyaml`
+for `syscfg.h`. `include/sdrsoc/regs.h`, written by hand, includes the first and says what the registers do. RAM is
 256 KB at address 0 and holds code, data and stack; the host loads the image. MMIO is at `0x8000_0000`.
 
 | block | offsets | what the firmware uses it for |
@@ -464,7 +468,7 @@ make rv32           # build/rv32/sdrsoc-ll.bin, loaded into the SoC's RAM at add
 make rv32 AES=sw    # software AES and CCM, for a SoC without the AES block
 ```
 
-The Python tools need PyYAML. The tests need the `cryptography` package. The Makefile finds its own directory, so
+The build needs Python 3.11 with PyYAML and systemrdl-compiler ("The hardware contract"), the tests also the `cryptography` package. The Makefile finds its own directory, so
 it also works as `make -f <tree>/firmware/Makefile rv32` from anywhere, for example when this tree is a submodule of
 another project. `NIMBLE`, `OT_SRC` and `LWIP_SRC` default to the submodules under `ext/`, and `OUT` to `build/` next to
 the Makefile. All can be overridden, for example `OUT=/path/to/out`.
@@ -685,9 +689,8 @@ CANCEL; a 1.5 s window ends the link with a supervision timeout, as `max_safe_us
 OpenThread's own radio co-processor (`ot-rcp`, Spinel over HDLC-lite). It runs on hardware. OpenThread runs as one event on the LL's NPL
 queue (`otrcp/src/system.c`), so every BLE interrupt pre-empts it; its interrupt handlers only latch and post. The
 platform layer (`otrcp/src/radio.c`) drives the gateware's 802.15.4 MAC with the same command words a host-side RCP
-uses and reads IO page 9 (`otrcp/include/otrcp_regs.h`, a verbatim copy of the header generated from the gateware
-contract's register table): an RX capture ring, the MAC result FIFO, energy registers, a TX-buffer owner flag, an
-LO-away bit, a free-running 64-bit microsecond clock and a second byte mailbox for Spinel. `otPlatReset` resets
+uses and reads IO page 9 (`otrcp_regs.h`, generated: "The hardware contract" above): an RX capture ring, the MAC result
+FIFO, energy registers, a TX-buffer owner flag, an LO-away bit, a free-running 64-bit microsecond clock and a second byte mailbox for Spinel. `otPlatReset` resets
 OpenThread only, never the core. The native build adds an 802.15.4 model (`arch/native/ieee802154_model.c`: the MAC
 behind the command words, a UDP "air" between several firmware processes, capture replay) and puts Spinel on a pty or
 on stdio, so OpenThread's POSIX host attaches with `spinel+hdlc+forkpty://`. `make otrcp-bench` measures the

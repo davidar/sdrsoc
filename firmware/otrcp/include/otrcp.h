@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: MIT */
 /* ot-rcp beside NimBLE on the soft core: what main.c and the trap dispatch call, and the platform's internals.
- * Registers: otrcp_regs.h (IO page 9), a verbatim copy of the header generated from the gateware contract's table. */
+ * Registers: otrcp_regs.h (IO page 9), which the build generates from the register description and radio.toml. */
 #ifndef OTRCP_H
 #define OTRCP_H
 #include <stdbool.h>

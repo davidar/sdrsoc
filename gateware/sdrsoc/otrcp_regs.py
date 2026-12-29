@@ -194,7 +194,7 @@ def c_header(radio_consts, extra=None):
 
 
 def c_header_text(header):
-    """header: what c_header returned. The firmware's copy is firmware/otrcp/include/otrcp_regs.h."""
+    """header: what c_header returned. fwheaders.py makes the firmware's, when that is built."""
     lines = ["/* SPDX-License-Identifier: MIT */",
              "/* IO page 9, the 802.15.4 read paths and the Spinel mailbox: generated from the gateware's register table, which",
              "   checks this copy. Offsets from SOC_IO_BASE (0x80000000), as regs.h. */",

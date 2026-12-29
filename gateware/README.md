@@ -22,7 +22,8 @@
 | `sdrsoc/soc.py` | `Soc`, `CmdMerge`, the host's words (its docstring) |
 | `sdrsoc/radio.py` | `RadioPort`: what the SoC has to be told about the radio |
 | `sdrsoc/example_radio.py` | a made-up one |
-| `sdrsoc/otrcp_regs.py` | IO page 9, for OpenThread's RCP; also makes the firmware's C header |
+| `sdrsoc/otrcp_regs.py` | IO page 9, for OpenThread's RCP |
+| `sdrsoc/fwheaders.py` | makes the firmware's generated headers; `../firmware/Makefile` runs it |
 | `sdrsoc/aes.py`, `sdrsoc/rtl/` | the AES-128 block, around a vendored core (BSD-2-Clause, `sdrsoc/rtl/aes/LICENSE`) |
 | `sdrsoc/cores.py` | which cores there are, from `../cores/manifest.json` |
 | `sdrsoc/sim/` | the simulations (below) |
@@ -34,10 +35,11 @@
 there. `python -m sdrsoc.iface` prints the map. The parsed file is cached in `$XDG_CACHE_HOME/sdrsoc` (`~/.cache/sdrsoc`) by its content, so only
 the first import after a change takes a second.
 
-The firmware's headers are committed: `otrcp/include/otrcp_regs.h` is generated from the description, and `include/sdrsoc/regs.h`, which says
-more about what the registers do, is written by hand. `tests/test_headers.py` compares both with the description.
+The firmware's build generates its headers `regs_map.h` and `otrcp_regs.h` from the description; neither is kept here. `include/sdrsoc/regs.h`,
+written by hand, includes the first and says more about what the registers do: a new register needs a line there, or `tests/test_headers.py`
+fails.
 
-`sdrsoc.iface`, `sdrsoc.regmap` and `sdrsoc.cheader` need no Amaranth. Another design can use `sdrsoc.regmap` for registers of its own:
+`sdrsoc.iface`, `sdrsoc.regmap`, `sdrsoc.fwheaders` and `sdrsoc.cheader` need no Amaranth. Another design can use `sdrsoc.regmap` for registers of its own:
 `regmap/props.rdl` has the properties it adds to SystemRDL.
 
 ## Using it
@@ -79,7 +81,7 @@ One field is about safety. The core shares the command bus, so whatever a comman
 `cpu_forbidden_bits` lists the bits that `CmdMerge` clears in every word from the core, such as one that lifts a transmit limit. A
 `RadioPort` without the field is refused; a radio with nothing to protect says so with an empty tuple.
 
-The firmware has its radio's numbers compiled in (`regs.h`, `otrcp_regs.h`): 60 MS/s, 29 BLE channels, 11 of 802.15.4. For another radio
+The firmware has its radio's numbers compiled in (`../firmware/include/sdrsoc/regs.h`, `../firmware/otrcp/radio.toml`): 60 MS/s, 29 BLE channels, 11 of 802.15.4. For another radio
 they have to change there too.
 
 `sdrsoc/sim/fwradio.py` is that radio as a `RadioPort`, for the simulations. A design that runs the firmware should have a test that its own

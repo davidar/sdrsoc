@@ -2,15 +2,16 @@
 """The radio that ../../../firmware is written for, as a RadioPort: for the simulations that run it, whose stand-ins for the radio
 speak these numbers too. This is the only place under gateware/ that has them.
 
-What the firmware's headers define is read from there. The rest is written out here: the opcodes that the firmware has in C sources
+What the firmware has in regs.h and in otrcp/radio.toml is read from there. The rest is written out here: the opcodes that the firmware has in C sources
 (tests/test_headers.py compares them), and those that only the host sends.
 
 A design builds its Soc from its own port. If it runs this firmware, the two have to be equal: test that.
 """
 from ..cheader import FIRMWARE, defines
+from ..fwheaders import radio
 from ..radio import RadioPort
 
-HEADER = defines(FIRMWARE / "include/sdrsoc/regs.h") | defines(FIRMWARE / "otrcp/include/otrcp_regs.h")
+HEADER = defines(FIRMWARE / "include/sdrsoc/regs.h") | radio()
 _o = lambda name: HEADER["SOC_OTR_" + name]
 SOF_LATENCY_CHAN, SOF_LATENCY_ZFOLD, FLAGS2_ZFOLD = _o("SOF_LATENCY_CHAN"), _o("SOF_LATENCY_ZFOLD"), _o("FLAGS2_ZFOLD")
 OP_BLE_PUSH3, OP_BLE_PUSH1, OP_BLE_SET, OP_BLE_AT, OP_BLE_CTL = (HEADER["SOC_OP_BLE_" + n] for n in ("PUSH3", "PUSH1", "SET", "AT", "CTL"))

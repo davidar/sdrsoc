@@ -22,7 +22,7 @@ def parse(path, top, words=None):
     try: from . import rdlread
     except ModuleNotFoundError as e:
         if (e.name or "").split(".")[0] not in ("systemrdl", "antlr4"): raise
-        raise ModuleNotFoundError("reading %s needs the Python package systemrdl-compiler" % path, name=e.name) from None
+        raise ModuleNotFoundError("reading %s needs the Python package systemrdl-compiler (pip install systemrdl-compiler)" % path, name=e.name) from None
     return rdlread.read(path, top, words)
 
 
