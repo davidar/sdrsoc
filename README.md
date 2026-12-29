@@ -9,9 +9,10 @@ the PC runs the host stacks over HCI and Spinel.
 |---|---|
 | `firmware/` | the firmware, its tests, and a simulated SoC and air to run it on a PC |
 | `cores/` | the RISC-V cores it runs on: four configurations of VexRiscv. Their Verilog is generated, not kept here; a manifest has its hashes |
-| `proof/` | a machine-checked proof that one of them, `min_strict`, implements RV32IMC with machine mode |
+| `gateware/` | the SoC around the core, in Amaranth: memory, peripherals, and the interface to the radio; simulations of it that run the firmware |
+| `proof/` | a machine-checked proof that one of the cores, `min_strict`, implements RV32IMC with machine mode |
 
-The rest of the SoC's gateware is to follow. The radio's own signal processing blocks are in
+The radio's own signal processing blocks are in
 [amaranth-sdr](https://github.com/davidar/amaranth-sdr).
 
 ## Building
@@ -48,6 +49,7 @@ The firmware began as a port inside a NimBLE tree, based on Apache NimBLE commit
 `aadc1b104ab97fce8cd12dfb9baa2f9553e8ebaa`. This repository starts from its state when it moved out of there.
 
 The files in this repository are MIT licensed (`LICENSE`); the submodules keep their own licences. The cores' Verilog is
-generated from [VexRiscv](https://github.com/SpinalHDL/VexRiscv), which is MIT licensed too (`cores/LICENSE.VexRiscv`). The
+generated from [VexRiscv](https://github.com/SpinalHDL/VexRiscv), which is MIT licensed too (`cores/LICENSE.VexRiscv`), and
+`gateware/sdrsoc/rtl/aes` is secworks' AES core (BSD-2-Clause, its own `LICENSE`). The
 instruction set model in `proof/` was written from the RISC-V manuals and compared with the Sail model; the proof uses a library
 in a fork of [Rattle](https://github.com/anthropics/rattle) (Apache-2.0), of which nothing is copied here.

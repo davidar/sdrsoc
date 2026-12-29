@@ -1,0 +1,271 @@
+// SPDX-License-Identifier: MIT
+// The SoC's registers as the firmware sees them: the source of their addresses, fields, access rules and reset values. iface.py reads
+// this for the gateware (soc.py, otrcp_regs.py), for host tools and for the C headers. What a register does beyond what a few
+// words can say is in ../../firmware/include/sdrsoc/regs.h.
+//
+// To add a register: an entry here, and the logic in soc.py. Addresses never move. A register that only some
+// SoCs have is `optional`: where the option is off it reads 0 and ignores writes.
+//
+// Names: a register X is SOC_X in C. A field of IRQ_PEND called IRQ_Y or X_IRQ_Y is SOC_IRQ_Y or SOC_X_IRQ_Y there.
+//
+// Not here: the radio's numbers (opcodes, source ids, slot counts), which are the RadioPort's (radio.py); the words the host
+// exchanges with the SoC (soc.py's docstring); the messages of the vendor HCI commands (C headers, cheader.py).
+
+`include "props.rdl"
+
+reg waiting_r { default sw = r; default hw = w; field {} bytes[10:0]; };
+reg mailbox_rx_r {
+    default sw = r; default hw = w;
+    pops;
+    field {} data[7:0];
+    field {} valid[8:8];
+    field { desc = "the host's end-of-packet mark on this byte"; } eop[9:9];
+};
+reg mailbox_dropped_r {
+    desc = "Bytes from the host that found the mailbox full or the core held. Not reset with the core.";
+    default sw = r; default hw = w;
+    field { counter; kind = kind_e::loss; why = "the firmware does not keep up, or the host sends to a held core"; } bytes[15:0];
+};
+reg four_slots_r {
+    optional;
+    desc = "Four 802.15.4 slots, the lowest first. Slots the radio does not have read 0.";
+    default sw = r; default hw = w;
+    field {} slot0[7:0]; field {} slot1[15:8]; field {} slot2[23:16]; field {} slot3[31:24];
+};
+
+addrmap sdrsoc {
+    name = "sdrsoc"; addressing = regalign;
+    // Counted up by hand when firmware or host software written for the old map would go wrong with the new one. An addition is not
+    // such a change. No register or message carries this number yet.
+    interface_version = 1;
+
+    // ---------------------------------------------------------------- IO space: one page of 4 KB per block
+    // The core decodes address bits 31 and 15:2 only, so the pages repeat every 64 KB. Every access is a whole word, whatever its byte lanes.
+    addrmap {
+        desc = "Interrupts and the system"; window_size = 0x1000; bad_write = "ignored"; bad_read = "zero";
+        default sw = r; default hw = w;
+
+        reg { desc = "Pending interrupts, whether enabled or not. Edges are latched until IRQ_ACK; the others are levels.";
+            field { desc = "edge: header and length of the captured BLE frame are in the buffer"; } IRQ_RX_HDR[0:0];
+            field { desc = "edge: the captured frame has ended"; } IRQ_RX_END[1:1];
+            field { desc = "edge: the window closed without a frame"; } IRQ_RX_WFR[2:2];
+            field { desc = "a transmit result waits"; } IRQ_TX_RES[3:3];
+            field { desc = "a byte from the host waits"; } IRQ_MBOX_RX[4:4];
+            field { desc = "the mailbox to the host is less than half full"; } IRQ_MBOX_TX[5:5];
+            field { desc = "no command word waits"; } X_IRQ_CMD_IDLE[6:6];
+            field { desc = "Soc(net=True): a frame is ready"; } X_IRQ_NET_RX[7:7];
+            field { desc = "edges of the port Soc.irq"; } X_IRQ_GENERIC[15:8];
+            field { desc = "from here on Soc(otrcp=True): a frame is in the ring"; } X_IRQ_OTR_RX[16:16];
+            field { desc = "the event FIFO has a word"; } X_IRQ_OTR_EV[17:17];
+            field { desc = "a Spinel byte waits"; } X_IRQ_SMBX_RX[18:18];
+            field { desc = "the Spinel mailbox to the host is less than half full"; } X_IRQ_SMBX_TX[19:19];
+            field { desc = "edge: the LO-away bit changed"; } X_IRQ_OTR_LO[20:20];
+            field { desc = "edge: the core lost the transmit buffer"; } X_IRQ_OTR_LAPSE[21:21];
+        } IRQ_PEND @0x00;
+        reg { desc = "Which of them interrupt the core. Bits 16-21 with otrcp=True only."; field { sw=rw; hw=r; } enable[21:0] = 0; } IRQ_EN @0x04;
+        reg { desc = "A one clears a latched edge."; field { sw=w; hw=r; } clear[21:0]; } IRQ_ACK @0x08;
+        reg { desc = "Which SoC this is. A historical value."; field { hw=na; } value[31:0] = 0x6D675343; } SYS_ID @0x10;
+        reg { field { sw=rw; hw=r; } value[31:0] = 0; } SYS_SCRATCH @0x14;
+        reg { desc = "Clocks, free-running"; field {} value[31:0]; } X_SYS_CYCLE @0x18;
+        reg { desc = "The RAM's size in bytes"; field { hw=na; } bytes[31:0]; } X_SYS_RAMSIZE @0x1C;
+        reg { desc = "The machine software interrupt"; field { sw=rw; hw=r; } pending[0:0] = 0; } X_SYS_MSIP @0x20;
+        reg { desc = "The port Soc.status, driven by the radio. Bits with a meaning to the firmware:";
+            field { desc = "the attenuation in a timed BLE frame's setup word is applied"; } ble_txscale[0:0];
+            field { desc = "the timed BLE transmitter's bank takes a whole 257-byte frame, and every arm command empties it"; } ble_bank257[1:1];
+        } X_SYS_STATUS @0x24;
+        reg { desc = "The port Soc.gpio_out"; field { sw=rw; hw=r; } value[31:0] = 0; } X_SYS_GPIO_OUT @0x28;
+        reg { desc = "The radio's sample stamp, live"; field {} stamp[23:0]; } X_SYS_NOW @0x2C;
+        reg { optional; desc = "Soc(wdt_feed=True): a one kicks the watchdogs that this core index owns. 0 BLE, 1 802.15.4, 2 network, 3 spare; a single core uses 0 for all.";
+            field { sw=rw; hw=r; desc = "read: one toggle per index"; } feed[3:0];
+            field { hw=na; } present[8:8] = 1;
+        } X_SYS_WDT_FEED @0x30;
+    } sys @0x80000000;
+
+    addrmap {
+        desc = "Timer: microseconds of the radio's sample clock"; window_size = 0x1000; bad_write = "ignored"; bad_read = "zero";
+        default sw = r; default hw = w;
+        reg { desc = "Microseconds. Reading it latches TMR_SUB and TMR_NOW."; field {} us[31:0]; } TMR_US @0x00;
+        reg { desc = "Samples since the last microsecond, latched"; field {} samples[5:0]; } TMR_SUB @0x04;
+        reg { desc = "The sample stamp, latched"; field {} stamp[23:0]; } TMR_NOW @0x08;
+        reg { desc = "The timer interrupt is on while (int32)(TMR_US - TMR_CMP) >= 0."; field { sw=rw; hw=r; } us[31:0] = 0; } TMR_CMP @0x0C;
+        reg { field { sw=rw; hw=r; } enable[0:0] = 0; } TMR_CMP_EN @0x10;
+    } tmr @0x80001000;
+
+    addrmap {
+        desc = "HCI mailbox: bytes to and from the host"; window_size = 0x1000; bad_write = "ignored"; bad_read = "zero";
+        default sw = r; default hw = w;
+        mailbox_rx_r MBX_RX @0x00;
+        waiting_r MBX_RX_LEVEL @0x04;
+        reg { desc = "Waits while the mailbox is full."; field { sw=w; hw=r; } data[7:0]; } MBX_TX @0x08;
+        reg { field {} entries[9:0]; } MBX_TX_SPACE @0x0C;
+        reg { desc = "Any write ends the packet. It takes an entry of the mailbox."; field { sw=w; hw=r; } any[31:0]; } X_MBX_TX_EOP @0x10;
+        reg { desc = "Clocks between the SoC's packet words"; field { sw=rw; hw=r; } clocks[15:0] = 64; } X_MBX_TX_SPACING @0x14;
+        mailbox_dropped_r X_MBX_RX_DROPPED @0x18;
+    } mbx @0x80002000;
+
+    addrmap {
+        desc = "Command words to the radio"; window_size = 0x1000; bad_write = "ignored"; bad_read = "zero";
+        default sw = r; default hw = w;
+        reg { desc = "Waits while the FIFO is full. The bits RadioPort.cpu_forbidden_bits names are cleared on the way.";
+            field { sw=w; hw=r; } args[23:0]; field { sw=w; hw=r; } opcode[31:24]; } CMD @0x00;
+        reg { field {} words[6:0]; } CMD_SPACE @0x04;
+    } cmd @0x80003000;
+
+    addrmap {
+        desc = "Capture of one BLE receiver's frames"; window_size = 0x1000; bad_write = "ignored"; bad_read = "zero";
+        default sw = r; default hw = w;
+        reg { field { sw=rw; hw=r; } enable[0:0] = 0;
+            field { sw=rw; hw=r; desc = "the receiver's position"; } slot[12:8] = 0;
+            field { sw=rw; hw=r; desc = "take only a frame that starts from RXC_OPEN to before RXC_CLOSE"; } windowed[16:16] = 0; } RXC_CTRL @0x00;
+        reg { field { sw=rw; hw=r; } stamp[23:0] = 0; } RXC_OPEN @0x04;
+        reg { field { sw=rw; hw=r; } stamp[23:0] = 0; } RXC_CLOSE @0x08;
+        reg { desc = "Take the next frame, or stop."; field { sw=w; hw=r; } arm[0:0]; field { sw=w; hw=r; } disarm[1:1]; } RXC_ARM @0x0C;
+        reg { field { desc = "0 idle, 1 armed, 2 receiving, 3 done"; } state[1:0];
+            field { desc = "bit 8 of the byte count"; } count_hi[3:3];
+            field {} crc_ok[4:4];
+            field { desc = "the window closed without a frame"; } wfr[5:5];
+            field { desc = "bytes in RXC_BUF, bits 7:0"; } count[15:8];
+            field { counter; kind = kind_e::normal; why = "frames that ended while the capture was not armed"; } dropped[31:16]; } RXC_STATUS @0x10;
+        reg { desc = "The stamp of the frame's start"; field {} stamp[23:0]; } RXC_SOF @0x14;
+        reg { desc = "The stamp of its end"; field {} stamp[23:0]; } RXC_EOF @0x18;
+        reg { desc = "The receiver's signal strength code"; field {} code[15:0]; } RXC_RSSI @0x1C;
+        reg { desc = "Header, length, payload, as dewhitened bytes; 264 at most"; field {} bytes[31:0]; } RXC_BUF[66] @0x400;
+    } rxc @0x80004000;
+
+    addrmap {
+        desc = "Results of timed BLE transmissions"; window_size = 0x1000; bad_write = "ignored"; bad_read = "zero";
+        default sw = r; default hw = w;
+        reg { pops; field { desc = "the arm command's sequence number"; } seq[15:8]; field {} status[23:16]; field {} valid[31:31]; } TXR_POP @0x00;
+        reg { desc = "The time in the result popped last"; field {} stamp[23:0]; } TXR_T @0x04;
+    } txr @0x80005000;
+
+    addrmap {
+        desc = "Random numbers from ring oscillators (amaranth_crypto.trng)"; window_size = 0x1000; bad_write = "ignored"; bad_read = "zero";
+        default sw = r; default hw = w;
+        reg { pops; field {} data[7:0]; field {} valid[31:31]; } RNG @0x00;
+        reg { desc = "Every write sets rings_on and raw_mode too, and clears raw_lost.";
+            field { stickybit; kind = kind_e::fault; why = "repetition count test: a ring is stuck"; } rct_fail[0:0];
+            field { stickybit; kind = kind_e::fault; why = "adaptive proportion test: the bits are biased"; } apt_fail[1:1];
+            field {} rings_are_on[2:2]; field {} raw_mode_is_on[3:3];
+            field { desc = "RNG_RAW has a word"; } raw_ready[4:4];
+            field { desc = "a raw word was dropped since the last write"; } raw_lost[5:5];
+            field { desc = "the rings are off, or their first bits are being discarded"; } settling[6:6];
+            field { desc = "bytes waiting"; } bytes[15:8];
+            field { desc = "ones among the last 65536 raw bits"; } ones[31:16];
+            field { sw=w; hw=r; desc = "clears the two failures"; } clear[0:0];
+            field { sw=w; hw=r; desc = "on after reset"; } rings_on[1:1];
+            field { sw=w; hw=r; desc = "RNG gives raw bits"; } raw_mode[2:2]; } RNG_STAT @0x04;
+        reg { pops; desc = "32 raw bits. RNG_STAT.raw_ready says whether there are any."; field {} bits[31:0]; } RNG_RAW @0x08;
+        reg { desc = "One raw bit per 2^n clocks"; field { sw=rw; hw=r; } log2_clocks[3:0] = 6; } RNG_DEC @0x0C;
+        reg { desc = "Raw bits discarded each time the rings start"; field { sw=rw; hw=r; } bits[11:0] = 128; } RNG_SETTLE @0x10;
+        reg { field { sw=rw; hw=r; desc = "one enable per ring"; } rings[7:0] = 0xFF;
+            field { sw=rw; hw=r; desc = "which ring the frequency counter watches"; } ring[10:8] = 0;
+            field { sw=rw; hw=r; desc = "the frequency counter runs"; } measure[11:11] = 0;
+            field { sw=rw; hw=r; desc = "its window is 2^(10 + n) clocks"; } window[15:12] = 8; } RNG_MASK @0x14;
+        reg { field { desc = "rising edges / 32 in the last window"; } edges[23:0]; field {} valid[31:31]; } RNG_FREQ @0x18;
+    } rng @0x80006000;
+
+    addrmap {
+        // Word i of a 16-byte value has its bytes 4i to 4i + 3, the first in bits 7:0. The registers that are not `optional` are the same
+        // with either block (aes.py; amaranth_ble.ccm).
+        desc = "AES-128, and with Soc(aes=\"aesccm\") whole BLE packets"; window_size = 0x1000; bad_write = "ignored"; bad_read = "zero";
+        default sw = r; default hw = w;
+        reg { desc = "Write only while AES_STATUS.ready."; field { sw=w; hw=r; } bytes[31:0]; } AES_KEY0[4] @0x00;
+        reg { field { sw=rw; hw=r; } bytes[31:0] = 0; } AES_BLOCK0[4] @0x10;
+        reg { desc = "Requests wait until the block is idle, init before next.";
+            field { sw=w; hw=r; desc = "expand the key; not needed, and ignored, with aesccm"; } init[0:0];
+            field { sw=w; hw=r; desc = "encrypt AES_BLOCK"; } next[1:1]; } AES_CTRL @0x20;
+        reg { field {} ready[0:0]; field { desc = "AES_RESULT is that of the last request"; } valid[1:1]; } AES_STATUS @0x24;
+        reg { desc = "\"AES1\", the first letter in bits 31:24"; field { hw=na; } value[31:0] = 0x41455331; } AES_ID @0x28;
+        reg { optional; desc = "\"CCM1\" where the packet engine is present"; field { hw=na; } value[31:0] = 0x43434D31; } CCM_CAPS @0x2C;
+        reg { desc = "0 while not valid"; field {} bytes[31:0]; } AES_RESULT0[4] @0x30;
+        reg { optional; desc = "The packet counter, bits 31:0"; field { sw=rw; hw=r; } counter_lo[31:0] = 0; } CCM_CNT0 @0x40;
+        reg { optional; field { sw=rw; hw=r; desc = "the packet counter, bits 38:32"; } counter_hi[6:0] = 0; field { sw=rw; hw=r; } direction[7:7] = 0; } CCM_CNT1 @0x44;
+        reg { optional; desc = "Octets 0-3 of the IV"; field { sw=rw; hw=r; } bytes[31:0] = 0; } CCM_IV0 @0x48;
+        reg { optional; desc = "Octets 4-7 of the IV"; field { sw=rw; hw=r; } bytes[31:0] = 0; } CCM_IV1 @0x4C;
+        reg { optional; desc = "Ignored while busy."; field { sw=w; hw=r; } start[0:0]; field { sw=w; hw=r; } decrypt[1:1];
+            field { sw=w; hw=r; desc = "write the length octet back, changed by the 4 octets of the MIC"; } lenupd[2:2]; } CCM_CTRL @0x50;
+        reg { optional; field {} busy[0:0]; field {} done[1:1]; field {} mic_ok[2:2]; field {} mic_fail[3:3]; field {} len_err[4:4];
+            field { desc = "what the last packet took"; } clocks[31:16]; } CCM_STATUS @0x54;
+        reg { optional; desc = "Which bits of the header octet are authenticated"; field { sw=rw; hw=r; } mask[7:0] = 0xE3; } CCM_HMASK @0x58;
+        reg { optional; desc = "The engine's interrupt line, which goes nowhere in this SoC: poll."; field { sw=rw; hw=r; } enable[0:0] = 0; } CCM_IRQ_EN @0x5C;
+        reg { optional; desc = "The packet: header, length, payload, MIC. Writes while busy are dropped."; field { sw=rw; hw=rw; } bytes[31:0]; } CCM_BUF[128] @0x400;
+    } aes @0x80007000;
+
+    addrmap {
+        // Soc(net=True) brings this page out. The block behind it is the design's; this is what the firmware expects of it. A frame is two
+        // zero bytes and then the Ethernet frame.
+        desc = "Network frames"; window_size = 0x1000; bad_write = "ignored"; bad_read = "zero";
+        default sw = r; default hw = w;
+        reg { optional; desc = "A historical value. Anything else: no such block."; field { hw=na; } value[31:0] = 0x6D674E31; } X_NET_ID @0x00;
+        reg { optional; field { desc = "bytes"; } length[15:0]; field { desc = "the rest of a released frame is being discarded"; } discarding[30:30];
+            field { desc = "a frame is ready"; } ready[31:31]; } X_NET_RX_STAT @0x04;
+        reg { optional; pops; desc = "The next word of the ready frame; 0 past its end"; field {} bytes[31:0]; } X_NET_RX_DATA @0x08;
+        reg { optional; desc = "Any write releases the ready frame, read or not."; field { sw=w; hw=r; } any[31:0]; } X_NET_RX_DONE @0x0C;
+        reg { optional; desc = "As counted when the ready frame was stored"; field { counter; kind = kind_e::loss; why = "frames dropped for want of room"; } dropped[15:0]; } X_NET_RX_OVF @0x10;
+        reg { optional; field { sw=w; hw=r; } bytes[31:0]; } X_NET_TX_DATA @0x14;
+        reg { optional; field { desc = "free words"; } words[15:0]; field { desc = "X_NET_TX_COMMIT would be accepted"; } ready[31:31]; } X_NET_TX_SPACE @0x18;
+        reg { optional; desc = "The words written since the last commit become a frame."; field { sw=w; hw=r; desc = "bytes"; } length[15:0]; } X_NET_TX_COMMIT @0x1C;
+        reg { optional; field { counter; kind = kind_e::\none; } released[15:0]; field { counter; kind = kind_e::\none; } committed[31:16]; } X_NET_COUNT @0x20;
+        reg { optional; field { counter; kind = kind_e::fault; why = "the firmware committed a frame that does not fit what it wrote"; } rejected[15:0]; } X_NET_TX_REJ @0x24;
+    } net @0x80008000;
+
+    addrmap {
+        // Soc(otrcp=True). How the parts work together is in otrcp_regs.py.
+        desc = "For OpenThread's radio co-processor"; window_size = 0x1000; bad_write = "ignored"; bad_read = "zero";
+        default sw = r; default hw = w;
+        reg { optional; desc = "A historical value. Anything else: no such page."; field { hw=na; } value[31:0] = 0x6D674F54; } X_OTR_ID @0x000;
+        reg { optional; default hw = na;
+            field {} rx[0:0] = 1; field {} ev[1:1] = 1; field {} ed[2:2] = 1; field {} own[3:3] = 1; field {} lo[4:4] = 1; field {} smbx[5:5] = 1; field {} guard[6:6] = 1;
+            field { desc = "Soc(zthread=True): the radio has timed transmission and enhanced acknowledgments"; } zthread[7:7];
+            field { desc = "802.15.4 receivers"; } slots[15:8];
+            field { desc = "frames the ring holds"; } ring[23:16] = 16;
+            field { desc = "of this page"; } version[31:24] = 1; } X_OTR_CAPS @0x004;
+        reg { optional; field { sw=rw; hw=r; desc = "the host's words for the 802.15.4 MAC are dropped"; } rcp_active[0:0] = 0;
+            field { sw=rw; hw=r; desc = "the event FIFO copies words"; } events[1:1] = 0; } X_OTR_CTRL @0x008;
+        reg { optional; desc = "A write abandons the frame in progress."; field { sw=rw; hw=r; } enable[0:0] = 0; field { sw=rw; hw=r; } slot[11:8] = 0;
+            field { sw=rw; hw=r; desc = "keep frames with a bad FCS"; } keep_bad[16:16] = 0; } X_OTR_RX_CTRL @0x010;
+        reg { optional; field { counter; kind = kind_e::loss; why = "no free buffer, or abandoned by a write to X_OTR_RX_CTRL"; } dropped[15:0];
+            field { desc = "frames in the ring"; } waiting[20:16]; field {} ready[31:31]; } X_OTR_RX_STAT @0x014;
+        reg { optional; desc = "The oldest frame; 0 without one";
+            field { desc = "bytes, with the FCS"; } len[6:0];
+            field {} fcs_ok[7:7];
+            field {} rssi[15:8];
+            field { desc = "it asks for an acknowledgment"; } ar[16:16];
+            field { desc = "an automatic ACK was scheduled for it"; } acked[17:17];
+            field { desc = "that ACK's frame-pending bit"; } ack_fp[18:18];
+            field { desc = "our transmitter was on between its start and end"; } own_tx[19:19];
+            field {} slot[23:20];
+            field { desc = "TMR_SUB at its start"; } sub[29:24]; } X_OTR_RX_DESC @0x018;
+        reg { optional; desc = "The stamp of its start"; field {} stamp[23:0]; } X_OTR_RX_SOF @0x01C;
+        reg { optional; desc = "TMR_US at its start"; field {} us[31:0]; } X_OTR_RX_SOF_US @0x020;
+        reg { optional; desc = "Any write releases it."; field { sw=w; hw=r; } any[31:0]; } X_OTR_RX_POP @0x024;
+        reg { optional; pops; desc = "A packet word of the radio; 0 without one"; field {} word[31:0]; } X_OTR_EV_POP @0x040;
+        reg { optional; field { counter; kind = kind_e::loss; why = "the FIFO was full: a transmit result is missing"; } dropped[15:0];
+            field {} waiting[21:16]; field {} nonempty[31:31]; } X_OTR_EV_STAT @0x044;
+        reg { optional; desc = "The radio clock in microseconds, bits 31:0. It runs while the core is held. Reading it latches the next two."; field {} us[31:0]; } X_OTR_CLK_LO @0x060;
+        reg { optional; field {} us[31:0]; } X_OTR_CLK_HI @0x064;
+        reg { optional; field { desc = "the sample stamp"; } stamp[23:0]; field { desc = "a sample came in the last 2^16 clocks"; } running[31:31]; } X_OTR_CLK_NOW @0x068;
+        four_slots_r X_OTR_ED_LIVE0 @0x080; four_slots_r X_OTR_ED_LIVE1 @0x084; four_slots_r X_OTR_ED_LIVE2 @0x088;
+        four_slots_r X_OTR_ED_PEAK0 @0x090; four_slots_r X_OTR_ED_PEAK1 @0x094; four_slots_r X_OTR_ED_PEAK2 @0x098;
+        reg { optional; desc = "A one starts that slot's peak again."; field { sw=w; hw=r; } slots[11:0]; } X_OTR_ED_CLR @0x0A0;
+        reg { optional; desc = "The radio's 802.15.4 transmit buffer. A write with claim 0 gives it back.";
+            field {} owned[0:0]; field { desc = "the last claim was"; } refused[1:1]; field {} busy[2:2];
+            field { counter; kind = kind_e::loss; why = "taken from the core: idle for too long, or released by the host"; } lapses[15:8];
+            field { sw=w; hw=r; } claim[0:0]; } X_OTR_TX_OWN @0x0C0;
+        reg { optional; desc = "Words dropped on the way to the radio";
+            field { counter; kind = kind_e::loss; why = "the host's, while the core owned the buffer or runs the MAC"; } host[15:0];
+            field { counter; kind = kind_e::loss; why = "the core's, while it did not own the buffer"; } cpu[31:16]; } X_OTR_TX_REFUSED @0x0C4;
+        reg { optional; desc = "Is the radio tuned away?"; field {} away[0:0]; field { sw=rw; hw=w; onwrite=woclr; desc = "away has changed"; } moved[1:1] = 0;
+            field { desc = "the host says so"; } by_host[2:2]; field { desc = "the radio says so"; } by_radio[3:3]; } X_OTR_LO @0x100;
+        reg { optional; desc = "The receive gain index"; field {} index[6:0]; field {} valid[31:31]; } X_OTR_RXGAIN @0x120;
+        reg { optional; desc = "The radio's capability word, as the port Soc.capabilities gives it"; field {} value[31:0]; } X_OTR_FLAGS2 @0x124;
+        mailbox_rx_r X_SMBX_RX @0x200; X_SMBX_RX -> optional;
+        waiting_r X_SMBX_RX_LEVEL @0x204; X_SMBX_RX_LEVEL -> optional;
+        reg { optional; desc = "Waits while the mailbox is full."; field { sw=w; hw=r; } data[7:0]; } X_SMBX_TX @0x208;
+        reg { optional; field {} entries[9:0]; } X_SMBX_TX_SPACE @0x20C;
+        reg { optional; desc = "Any write ends the packet. It takes an entry of the mailbox."; field { sw=w; hw=r; } any[31:0]; } X_SMBX_TX_EOP @0x210;
+        mailbox_dropped_r X_SMBX_RX_DROPPED @0x214; X_SMBX_RX_DROPPED -> optional;
+        reg { optional; desc = "The oldest frame's bytes"; field {} bytes[31:0]; } X_OTR_RX_BUF[32] @0x400;
+    } otr @0x80009000;
+};

@@ -452,6 +452,10 @@ make air-test       # two native builds on a simulated air: Bumble central and p
 make lonotice-test  # the radio-away notice's rules: validation, the window, clear_in, max_safe
 ```
 
+`test/otrcp_native.py` runs OpenThread's own host program, `ot-cli`, against `make otrcp-libs native-otrcp`: two nodes that form a network,
+the receive calibration, time stamps, factory diagnostics. It has no make target, since OpenThread's posix build is not part of this one.
+The firmware on the soft core itself, simulated with its gateware, is under `../gateware` (README.md there, Tests).
+
 For the soft core, with `gcc-riscv64-unknown-elf` 14.2.0 and `picolibc-riscv64-unknown-elf` 1.8.10 (Debian
 and Ubuntu packages):
 
@@ -673,7 +677,7 @@ CANCEL; a 1.5 s window ends the link with a supervision timeout, as `max_safe_us
 ## Related projects
 
 - The PHY and DSP blocks are in Amaranth HDL at <https://github.com/davidar/amaranth-sdr>.
-- The SoC, the rest of the gateware and the host software are not public yet.
+- The radio's gateware around the SoC and the host software are not public yet.
 
 ## OpenThread's RCP beside the controller (`otrcp/`)
 

@@ -1,0 +1,52 @@
+// SPDX-License-Identifier: MIT
+// Properties added to SystemRDL 2.0. They are declared and typed, so the compiler refuses a wrong one.
+// Nothing here is about a particular device: rdlread.py understands these and the standard ones listed in its docstring.
+
+// ---- what a counter or latch means when it moves: one judgement per field, with its reason in `why`. A counter must say it.
+enum kind_e {
+    \none  = 0 { desc = "not a detector: traffic, a setting, a gauge, a state"; };
+    normal = 1 { desc = "a detector that moves in normal operation"; };
+    loss   = 2 { desc = "something was lost or refused; happens under load or at known operations"; };
+    fault  = 3 { desc = "never moves on a healthy device"; };
+};
+enum level_e { \set = 1; \clear = 2; };
+
+property kind       { component = field; type = kind_e; };
+property why        { component = field; type = string; };     // the reason for the kind, one line
+property also       { component = field; type = string; };     // another event the host writes for the same thing
+property bad_if     { component = field; type = level_e; };    // a level, not a count: bad while set / clear
+property is_signed  { component = field; type = boolean; default = true; };    // two's complement (the name PeakRDL's exporters use)
+
+// ---- presence, clearing, identity
+// needs: what says that this image has the register, as "REGISTER.field" of a capability word (CAPS.dma). The
+//        reader checks that the field exists. Without it the register is in every image.
+// optional: no capability bit; where the block is missing the register reads 0
+// proven_by: no capability bit; a counter that cannot read 0 where the block is wired (a register of the same window)
+// since_protocol: the first identity PROTO_VERSION with the register; reading it on an older image is a bus error
+// cleared_by: what sets the counters of this register back, other than a reset ("CTRL.clear")
+// mirrors: the value belongs to another block; the clear that works on its neighbours does not reach it
+// pops: a read takes the entry it returns out of a queue (or finds none)
+// key: the name in the map hash, for a register or field renamed for style (default: its name)
+property needs          { component = reg; type = string; };
+property optional       { component = reg; type = boolean; default = true; };
+property proven_by      { component = reg; type = string; };
+property since_protocol { component = reg; type = longint unsigned; };
+property cleared_by     { component = reg; type = string; };
+property mirrors        { component = reg; type = boolean; default = true; };
+property key            { component = reg | field; type = string; };
+property option         { component = field; type = string; };          // capability bit: the build option that sets it
+property wire_version   { component = field; type = longint unsigned; };  // version of a packet or word format
+property stalls         { component = reg; type = boolean; default = true; };           // a read waits for an operation
+property pops           { component = reg; type = boolean; default = true; };
+
+// ---- the top address map
+// interface_version: counted up by hand on a change that software written for the old map cannot live with
+property interface_version { component = addrmap; type = longint unsigned; };
+
+// ---- windows (children of the top address map)
+property window_size    { component = addrmap | mem; type = longint unsigned; };   // decoded bytes
+property window_access  { component = addrmap | mem; type = string; };             // a word for people
+property bus_name       { component = addrmap | mem; type = string; };             // the name in the device's own table
+property writable_below { component = addrmap; type = longint unsigned; };  // register numbers from here on refuse writes
+property bad_write      { component = addrmap | regfile; type = string; };  // "error" or "ignored": a write that no register takes
+property bad_read       { component = addrmap | regfile; type = string; };  // "error" or "zero": a read where no register is

@@ -1,0 +1,44 @@
+# Not published to a package index; use it from the repository: `pip install -e gateware` (README.md).
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "sdrsoc"
+version = "0.1.0"
+description = "Amaranth HDL system-on-chip around a VexRiscv core, for link layers that run beside a software-defined radio's gateware"
+readme = "README.md"
+license = "MIT"
+authors = [{ name = "David A Roberts" }]
+requires-python = ">=3.11"
+dependencies = [
+    "amaranth[builtin-yosys]>=0.5,<0.6",
+    # AesCcm; dsp is what amaranth-ble needs. One commit for all three.
+    "amaranth-ble @ git+https://github.com/davidar/amaranth-sdr@3153ead0f037f097fbac30039184de26a24f2151#subdirectory=packages/amaranth-ble",
+    "amaranth-dsp @ git+https://github.com/davidar/amaranth-sdr@3153ead0f037f097fbac30039184de26a24f2151#subdirectory=packages/amaranth-dsp",
+    # RingOscTrng
+    "amaranth-crypto @ git+https://github.com/davidar/amaranth-sdr@3153ead0f037f097fbac30039184de26a24f2151#subdirectory=packages/amaranth-crypto",
+    "systemrdl-compiler>=1.33,<2",             # reads iface.rdl
+]
+
+[project.optional-dependencies]
+test = ["pytest", "cryptography"]              # cryptography: the BLE peer of sim/joint
+
+[tool.setuptools]
+packages = ["sdrsoc", "sdrsoc.regmap", "sdrsoc.sim", "sdrsoc.sim.programs", "sdrsoc.sim.joint"]
+# with this an editable install is a plain path entry, and a checkout directory called sdrsoc does not get in front of the package
+package-dir = { "" = "." }
+
+[tool.setuptools.package-data]
+sdrsoc = ["*.rdl", "rtl/*.v", "rtl/aes/*"]
+"sdrsoc.regmap" = ["*.rdl"]
+"sdrsoc.sim" = ["*.v"]
+"sdrsoc.sim.programs" = ["*.c", "*.h", "*.S", "*.ld"]
+"sdrsoc.sim.joint" = ["*.cpp"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+addopts = "--strict-markers"
+filterwarnings = ["ignore::amaranth.hdl.UnusedElaboratable"]
+markers = ["verilator: needs Verilator, Yosys, a RISC-V compiler and the cores (README.md, Tests)"]
