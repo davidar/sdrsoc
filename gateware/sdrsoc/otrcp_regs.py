@@ -196,8 +196,8 @@ def c_header(radio_consts, extra=None):
 def c_header_text(header):
     """header: what c_header returned. fwheaders.py makes the firmware's, when that is built."""
     lines = ["/* SPDX-License-Identifier: MIT */",
-             "/* IO page 9, the 802.15.4 read paths and the Spinel mailbox: generated from the gateware's register table, which",
-             "   checks this copy. Offsets from SOC_IO_BASE (0x80000000), as regs.h. */",
+             "/* IO page 9, the 802.15.4 read paths and the Spinel mailbox. Generated when the firmware is built: the registers from",
+             "   gateware/sdrsoc/iface.rdl, the radio's numbers from firmware/otrcp/radio.toml. Offsets from SOC_MMIO_BASE, as regs.h. */",
              "#ifndef SDRSOC_OTRCP_REGS_H", "#define SDRSOC_OTRCP_REGS_H"]
     lines += ["#define %-28s 0x%08Xu" % (n, v) for n, v in header.items()]
     return "\n".join(lines + ["#endif", ""])
