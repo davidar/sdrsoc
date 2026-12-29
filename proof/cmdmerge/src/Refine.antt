@@ -1,0 +1,477 @@
+-- SPDX-License-Identifier: MIT
+-- Refinement proof: the Amaranth-elaborated CmdMerge netlist (gateware/sdrsoc/soc.py, via Yosys BTOR2)
+-- implements Spec.antt clock for clock, for every initial register state, every input sequence and every clock.
+-- Every property proved in Props.antt therefore holds directly on the Verilog wires.
+from Prim.Native.Nat use bit_and, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌, ◌^◌
+from native.Bits use bit_not
+from native.Bool use eqb, leb, ltb
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Path use ap, fun_ext, refl, subst, sym, ◌≡◌, ◌∙◌
+from sat.Sat.Circuit use eval
+from sat.Sat.Seq use mix, nlen, run
+from core.Clauses use c_fifo, f_cpu_take, f_n_consume, f_n_hold, f_n_level, f_n_lost, f_n_ready, f_out_cpu, f_out_cpu_w, f_out_host, f_out_stb, f_out_zero, f_rst_high, f_rst_low, f_start, f_w_level, f_w_lost, f_w_ready, now, wire
+from core.Cond use absurd
+from core.Cut use val
+from core.Mean use reader, said-of, says-it
+use core.Net
+from core.Props use HonorsReady, cpu-masked, no-loss-under-backpressure, quiet-after-exclusive
+from core.Regs use Later, after, before, do-write-e, hc-val, later-of, on, out-q-head, rd-idx, st-next, table, table-later, wr-idx
+from core.Shift use put-eval, put-run
+from core.Spec use In, Out, State, W, fw-cfg, init, next, opc, out-at, output, qempty, qhead, qlen, qtail, run-spec, strip
+from core.Steps use At, Facts, Inv, N, clean-x, closed, facts, inv, regs-in, start
+
+-- ---- the actual netlist wires (with arbitrary initial registers σ and arbitrary inputs xs)
+
+pub wires : (ℕ → ℕ) → (ℕ → ℕ → ℕ) → ℕ → ℕ → ℕ
+wires σ xs n = eval Net.net (mix Net.regs (run N σ xs n) (xs n))
+
+-- clean-x changes no wire of Net.net (every input of Net.net is below G0)
+same-run : (σ : ℕ → ℕ) (xs : ℕ → ℕ → ℕ) (n : ℕ) → run N σ (λ i. clean-x (xs i)) n ≡ run N σ xs n
+unfolding clean-x Net.net
+same-run σ xs n = put-run Net.net [] Net.G0 closed Net.regs regs-in (λ _. 0) σ xs 0 0 0 0 n
+
+evals-above : (xs : ℕ → ℕ) (i : ℕ) (e : ℕ → ℕ) (ns : List sat.Sat.Circuit.Node) (a : ℕ) → leb (i + nlen ns) a ≡ true
+    → sat.Sat.Circuit.evals xs i e ns a ≡ e a
+unfolding sat.Sat.Circuit.evals nlen
+evals-above xs i e [] a h = refl
+evals-above xs i e (nd ∷ ns) a h = evals-above xs (suc i) (sat.Sat.Circuit.set e i (sat.Sat.Circuit.nval xs e nd)) ns a (grind) ∙ grind
+
+same-wires : (σ : ℕ → ℕ) (xs : ℕ → ℕ → ℕ) (n : ℕ) → At σ xs n ≡ wires σ xs n
+unfolding wires clean-x eval Net.net
+same-wires σ xs n =
+  ap (λ τ. eval Net.net (mix Net.regs τ (core.Shift.put Net.G0 (λ _. 0) (xs n))) ) (same-run σ xs n)
+  ∙ fun_ext (λ j. by j (ltb j (nlen Net.net)) refl)
+  where
+    eval-above : (Y : ℕ → ℕ) (j : ℕ) → ltb j (nlen Net.net) ≡ false → eval Net.net Y j ≡ 0
+    eval-above Y j h = evals-above Y 0 (λ _. 0) Net.net j (grind)
+    by : (j : ℕ) (b : Bool) → ltb j (nlen Net.net) ≡ b
+        → eval Net.net (mix Net.regs (run N σ xs n) (core.Shift.put Net.G0 (λ _. 0) (xs n))) j
+          ≡ eval Net.net (mix Net.regs (run N σ xs n) (xs n)) j
+    by j true e = put-eval Net.net [] Net.G0 closed Net.regs (λ _. 0) (run N σ xs n) (xs n) j e
+    by j false e = eval-above _ j e ∙ sym (eval-above _ j e)
+
+-- ---- reading State, In and Out off the netlist's wires
+
+unfoldable pub queue : (ℕ → ℕ) → List ℕ → ℕ → ℕ → List ℕ
+queue E slots c zero = []
+queue E slots c (suc k) = table E slots 0 (c % 16) ∷ queue E slots (suc c) k
+
+pub view : (ℕ → ℕ) → State
+view E = record
+  { q = queue E before (rd-idx E) (E Net.v_level % 32)
+  ; hold = E Net.v_hold % 4
+  ; lost = E Net.v_host_lost % 2 ^ 16
+  ; ready = on E Net.v_host_ready }
+
+pub inp : (ℕ → ℕ) → In
+inp E = record
+  { rst = on E Net.i_rst
+  ; host-cmd = E Net.i_host_cmd % W
+  ; host-stb = on E Net.i_host_stb
+  ; cpu-cmd = E Net.i_cpu_cmd % W
+  ; cpu-rdy = on E Net.i_cpu_rdy }
+
+pub read-out : (ℕ → ℕ) → Out
+read-out E = record
+  { out = E Net.w_out % W
+  ; out-stb = on E Net.w_out_stb
+  ; out-cpu = on E Net.w_out_cpu
+  ; cpu-take = on E Net.w_cpu_take
+  ; ready = on E Net.w_host_ready
+  ; lost = E Net.w_host_lost % 2 ^ 16
+  ; level = E Net.w_level % 32 }
+
+-- ---- queue algebra
+
+qlen-queue : (E : ℕ → ℕ) (slots : List ℕ) (c k : ℕ) → qlen (queue E slots c k) ≡ k
+unfolding queue qlen
+qlen-queue E slots c zero = refl
+qlen-queue E slots c (suc k) = ap suc (qlen-queue E slots (suc c) k)
+
+qempty-queue : (E : ℕ → ℕ) (slots : List ℕ) (c k : ℕ) → qempty (queue E slots c k) ≡ eqb k 0
+unfolding queue qempty
+qempty-queue E slots c zero = refl
+qempty-queue E slots c (suc k) = grind
+
+qhead-queue : (E : ℕ → ℕ) (slots : List ℕ) (c k : ℕ) → eqb k 0 ≡ false → qhead (queue E slots c k) ≡ table E slots 0 (c % 16)
+unfolding queue qhead
+qhead-queue E slots c zero h = absurd (sym h)
+qhead-queue E slots c (suc k) h = refl
+
+qtail-queue : (E : ℕ → ℕ) (slots : List ℕ) (c k : ℕ) → eqb k 0 ≡ false → qtail (queue E slots c k) ≡ queue E slots (suc c) (k - 1)
+unfolding queue qtail
+qtail-queue E slots c zero h = absurd (sym h)
+qtail-queue E slots c (suc k) h = ap (queue E slots (suc c)) (grind)
+
+queue-mod : (E : ℕ → ℕ) (slots : List ℕ) (c k : ℕ) → queue E slots (c % 16) k ≡ queue E slots c k
+unfolding queue
+queue-mod E slots c zero = refl
+queue-mod E slots c (suc k) =
+  ap (λ i. table E slots 0 i ∷ queue E slots (suc (c % 16)) k) (grind)
+  ∙ ap (λ q. table E slots 0 (c % 16) ∷ q) (sym (queue-mod E slots (suc (c % 16)) k) ∙ ap (λ i. queue E slots i k) (grind) ∙ queue-mod E slots (suc c) k)
+
+queue-later : (E E' : ℕ → ℕ) → Later E E' → (c k : ℕ) → queue E' before c k ≡ queue E after c k
+unfolding queue
+queue-later E E' l c zero = refl
+queue-later E E' l c (suc k) = ap (λ v. v ∷ queue E' before (suc c) k) (table-later E E' l (c % 16)) ∙ ap (λ q. table E after 0 (c % 16) ∷ q) (queue-later E E' l (suc c) k)
+
+-- Writing to slot w leaves queue(c, k) untouched whenever w is not among c..c+k-1 (mod 16).
+queue-untouched : (E : ℕ → ℕ) → Facts E → (c k : ℕ) → ((j : ℕ) → j < k → eqb (wr-idx E) ((c + j) % 16) ≡ false)
+    → queue E after c k ≡ queue E before c k
+unfolding queue
+queue-untouched E f c zero dis = refl
+queue-untouched E f c (suc k) dis =
+  let d0 : eqb (wr-idx E) (c % 16) ≡ false = subst (λ a. eqb (wr-idx E) (a % 16) ≡ false) (grind) (dis 0 (omega)) in
+  let h0 : table E after 0 (c % 16) ≡ table E before 0 (c % 16) =
+        st-next E f (c % 16) ∙ grind only (d0) in
+  let hr : queue E after (suc c) k ≡ queue E before (suc c) k =
+        queue-untouched E f (suc c) k (λ j l. subst (λ a. eqb (wr-idx E) (a % 16) ≡ false) (grind) (dis (suc j) (omega))) in
+  ap (λ v. v ∷ queue E after (suc c) k) h0 ∙ ap (λ q. table E before 0 (c % 16) ∷ q) hr
+
+-- Appending one element at the end of a queue (at slot (c + k) % 16) when do_write = true and wr_idx = (c + k) % 16.
+queue-snoc : (E : ℕ → ℕ) (slots : List ℕ) (c k : ℕ) → queue E slots c (suc k) ≡ queue E slots c k ++ (table E slots 0 ((c + k) % 16) ∷ [])
+unfolding queue
+queue-snoc E slots c zero = ap (λ a. table E slots 0 (a % 16) ∷ []) (grind)
+queue-snoc E slots c (suc k) =
+  ap (λ q. table E slots 0 (c % 16) ∷ q) (queue-snoc E slots (suc c) k ∙ ap (λ a. queue E slots (suc c) k ++ (table E slots 0 (a % 16) ∷ [])) (grind))
+
+-- ---- reading the hardware invariant and facts
+
+inv-read : (E : ℕ → ℕ) → Inv E → (E Net.v_level % 32 ≤ 16) × ((rd-idx E + E Net.v_level % 32) % 16 ≡ wr-idx E)
+unfolding reader c_fifo Net.V eval
+inv-read E i =
+  let h = said-of E (now c_fifo) i in
+  (grind (h), grind (h))
+
+-- Helper for strip fw-cfg matching the netlist's masked_cc
+strip-fw-eq : (cc : ℕ) → strip fw-cfg (cc % W) ≡ cond (eqb (cc % W / 2 ^ 24 % 2 ^ 8) 39) (bit_and (cc % W) 4294967291) (cc % W)
+unfolding strip fw-cfg
+strip-fw-eq cc = by (eqb (cc % W / 2 ^ 24 % 2 ^ 8) 39) refl
+  where
+    by : (b : Bool) → eqb (cc % W / 2 ^ 24 % 2 ^ 8) 39 ≡ b
+        → bit_and (cc % W % W) (bit_not 32 (cond (eqb (cc % W % W / 2 ^ 24 % 2 ^ 8) 39) 4 0 % W))
+          ≡ cond b (bit_and (cc % W) 4294967291) (cc % W)
+    by true e =
+      let m : cc % W % W ≡ cc % W = grind in
+      ap (λ v. bit_and v (bit_not 32 (cond (eqb (v / 2 ^ 24 % 2 ^ 8) 39) 4 0 % W))) m
+      ∙ ap (λ b. bit_and (cc % W) (bit_not 32 (cond b 4 0 % W))) e
+      ∙ refl
+    by false e =
+      let m : cc % W % W ≡ cc % W = grind in
+      ap (λ v. bit_and v (bit_not 32 (cond (eqb (v / 2 ^ 24 % 2 ^ 8) 39) 4 0 % W))) m
+      ∙ ap (λ b. bit_and (cc % W) (bit_not 32 (cond b 4 0 % W))) e
+      ∙ bit-and-ones (cc % W) (grind)
+      where
+        bit-and-ones : (x : ℕ) → x < W → bit_and x (bit_not 32 0) ≡ x
+        bit-and-ones x l = native.Bits.eq_of_test_bit-eq (bit_and x (bit_not 32 0)) x (λ i.
+          native.Bits.test_bit-bit_and x (bit_not 32 0) i
+          ∙ ap (λ b. native.Bits.test_bit x i && b) (native.Bits.test_bit-bit_not 32 0 i ∙ ap (λ b. ltb i 32 && not b) (native.Bits.zero-test_bit i))
+          ∙ grind (native.Bits.test_bit_of_lt-two-pow 32 x i l))
+
+-- ---- one-clock output and state refinement
+
+out-refines : (E : ℕ → ℕ) → Inv E → Facts E → read-out E ≡ output fw-cfg (view E) (inp E)
+unfolding read-out output view inp
+out-refines E i f =
+  let lvl : ℕ = E Net.v_level % 32 in
+  let hq : qempty (queue E before (rd-idx E) lvl) ≡ eqb lvl 0 = qempty-queue E before (rd-idx E) lvl in
+  let ql : qlen (queue E before (rd-idx E) lvl) ≡ lvl = qlen-queue E before (rd-idx E) lvl in
+  let s-stb : on E Net.w_out_stb ≡ (eqb (E Net.v_hold % 4) 0 && (not (eqb lvl 0) || on E Net.i_host_stb || on E Net.i_cpu_rdy)) =
+        unfold reader f_out_stb in grind (said-of E (wire f_out_stb) f.o_out_stb) in
+  let s-cpu : on E Net.w_out_cpu ≡ (eqb (E Net.v_hold % 4) 0 && eqb lvl 0 && not (on E Net.i_host_stb) && on E Net.i_cpu_rdy) =
+        unfold reader f_out_cpu in grind (said-of E (wire f_out_cpu) f.o_out_cpu) in
+  let s-take : on E Net.w_cpu_take ≡ on E Net.w_out_cpu =
+        unfold reader f_cpu_take in grind (said-of E (wire f_cpu_take) f.o_cpu_take) in
+  let s-lvl : E Net.w_level % 32 ≡ lvl = unfold reader f_w_level in grind (said-of E (wire f_w_level) f.o_w_level) in
+  let s-rdy : on E Net.w_host_ready ≡ on E Net.v_host_ready = unfold reader f_w_ready in grind (said-of E (wire f_w_ready) f.o_w_ready) in
+  let s-lst : E Net.w_host_lost % 2 ^ 16 ≡ E Net.v_host_lost % 2 ^ 16 = unfold reader f_w_lost in grind (said-of E (wire f_w_lost) f.o_w_lost) in
+  let s-out : E Net.w_out % W ≡
+        cond (eqb (E Net.v_hold % 4) 0 && not (qempty (queue E before (rd-idx E) lvl))) (qhead (queue E before (rd-idx E) lvl))
+          (cond (eqb (E Net.v_hold % 4) 0 && on E Net.i_host_stb) (E Net.i_host_cmd % W % W)
+            (cond (eqb (E Net.v_hold % 4) 0 && on E Net.i_cpu_rdy) (strip fw-cfg (E Net.i_cpu_cmd % W)) 0)) =
+        out-word (eqb (E Net.v_hold % 4) 0) (eqb lvl 0) (on E Net.i_host_stb) (on E Net.i_cpu_rdy) refl refl refl refl in
+  mk-out s-out (s-stb ∙ ap (λ e. eqb (E Net.v_hold % 4) 0 && (not e || on E Net.i_host_stb || on E Net.i_cpu_rdy)) (sym hq))
+    (s-cpu ∙ ap (λ e. eqb (E Net.v_hold % 4) 0 && e && not (on E Net.i_host_stb) && on E Net.i_cpu_rdy) (sym hq))
+    (s-take ∙ s-cpu ∙ ap (λ e. eqb (E Net.v_hold % 4) 0 && e && not (on E Net.i_host_stb) && on E Net.i_cpu_rdy) (sym hq))
+    s-rdy s-lst (s-lvl ∙ sym ql)
+  where
+    mk-out : {o o' : ℕ} {s s' c c' t t' r r' : Bool} {l l' v v' : ℕ}
+        → o ≡ o' → s ≡ s' → c ≡ c' → t ≡ t' → r ≡ r' → l ≡ l' → v ≡ v'
+        → ◌≡◌ {A = Out} (record { out = o; out-stb = s; out-cpu = c; cpu-take = t; ready = r; lost = l; level = v })
+          (record { out = o'; out-stb = s'; out-cpu = c'; cpu-take = t'; ready = r'; lost = l'; level = v' })
+    mk-out {o} {o'} {s} {s'} {c} {c'} {t} {t'} {r} {r'} {l} {l'} {v} {v'} po ps pc pt pr pl pv =
+      ap {B = Out} (λ x. record { out = x; out-stb = s; out-cpu = c; cpu-take = t; ready = r; lost = l; level = v }) po
+      ∙ ap {B = Out} (λ x. record { out = o'; out-stb = x; out-cpu = c; cpu-take = t; ready = r; lost = l; level = v }) ps
+      ∙ ap {B = Out} (λ x. record { out = o'; out-stb = s'; out-cpu = x; cpu-take = t; ready = r; lost = l; level = v }) pc
+      ∙ ap {B = Out} (λ x. record { out = o'; out-stb = s'; out-cpu = c'; cpu-take = x; ready = r; lost = l; level = v }) pt
+      ∙ ap {B = Out} (λ x. record { out = o'; out-stb = s'; out-cpu = c'; cpu-take = t'; ready = x; lost = l; level = v }) pr
+      ∙ ap {B = Out} (λ x. record { out = o'; out-stb = s'; out-cpu = c'; cpu-take = t'; ready = r'; lost = x; level = v }) pl
+      ∙ ap {B = Out} (λ x. record { out = o'; out-stb = s'; out-cpu = c'; cpu-take = t'; ready = r'; lost = l'; level = x }) pv
+    out-word : (fr z hs cr : Bool) → eqb (E Net.v_hold % 4) 0 ≡ fr → eqb (E Net.v_level % 32) 0 ≡ z → on E Net.i_host_stb ≡ hs → on E Net.i_cpu_rdy ≡ cr
+        → E Net.w_out % W ≡
+          cond (eqb (E Net.v_hold % 4) 0 && not (qempty (queue E before (rd-idx E) (E Net.v_level % 32)))) (qhead (queue E before (rd-idx E) (E Net.v_level % 32)))
+            (cond (eqb (E Net.v_hold % 4) 0 && on E Net.i_host_stb) (E Net.i_host_cmd % W % W)
+              (cond (eqb (E Net.v_hold % 4) 0 && on E Net.i_cpu_rdy) (strip fw-cfg (E Net.i_cpu_cmd % W)) 0))
+    out-word true false hs cr ef ez eh ec =
+      let hq = qempty-queue E before (rd-idx E) (E Net.v_level % 32) ∙ ez in
+      let hh = qhead-queue E before (rd-idx E) (E Net.v_level % 32) ez in
+      out-q-head E f ef ez ∙ ap (table E before 0) (grind) ∙ sym hh ∙ grind only (ef, hq)
+    out-word true true true cr ef ez eh ec =
+      let hq = qempty-queue E before (rd-idx E) (E Net.v_level % 32) ∙ ez in
+      let oh : E Net.w_out % W ≡ E Net.i_host_cmd % W = unfold reader f_out_host in grind (said-of E (wire f_out_host) f.o_out_host, ef, ez, eh) in
+      oh ∙ grind only (ef, hq, eh)
+    out-word true true false true ef ez eh ec =
+      let hq = qempty-queue E before (rd-idx E) (E Net.v_level % 32) ∙ ez in
+      let oc : E Net.w_out % W ≡ cond (eqb (E Net.i_cpu_cmd % W / 2 ^ 24 % 2 ^ 8) 39) (bit_and (E Net.i_cpu_cmd % W) 4294967291) (E Net.i_cpu_cmd % W) =
+            unfold reader f_out_cpu_w in grind (said-of E (wire f_out_cpu_w) f.o_out_cpu_w, ef, ez, eh, ec) in
+      oc ∙ sym (strip-fw-eq (E Net.i_cpu_cmd)) ∙ grind only (ef, hq, eh, ec)
+    out-word true true false false ef ez eh ec =
+      let hq = qempty-queue E before (rd-idx E) (E Net.v_level % 32) ∙ ez in
+      let sz : on E Net.w_out_stb ≡ false = unfold reader f_out_stb in grind (said-of E (wire f_out_stb) f.o_out_stb, ef, ez, eh, ec) in
+      let oz : E Net.w_out % W ≡ 0 = unfold reader f_out_zero in grind (said-of E (wire f_out_zero) f.o_out_zero, sz) in
+      oz ∙ grind only (ef, hq, eh, ec)
+    out-word false z hs cr ef ez eh ec =
+      let sz : on E Net.w_out_stb ≡ false = unfold reader f_out_stb in grind (said-of E (wire f_out_stb) f.o_out_stb, ef) in
+      let oz : E Net.w_out % W ≡ 0 = unfold reader f_out_zero in grind (said-of E (wire f_out_zero) f.o_out_zero, sz) in
+      oz ∙ grind only (ef)
+
+step-refines : (E E' : ℕ → ℕ) → Inv E → Facts E → Later E E' → on E Net.i_rst ≡ false → view E' ≡ next fw-cfg (view E) (inp E)
+unfolding view next inp fw-cfg queue read-out core.Base.elem
+step-refines E E' i f l nr =
+  let invp = inv-read E i in
+  let lvl : ℕ = E Net.v_level % 32 in
+  let c : ℕ = rd-idx E in
+  let w : ℕ = wr-idx E in
+  let hq : qempty (queue E before c lvl) ≡ eqb lvl 0 = qempty-queue E before c lvl in
+  let ql : qlen (queue E before c lvl) ≡ lvl = qlen-queue E before c lvl in
+  let or : read-out E ≡ output fw-cfg (view E) (inp E) = out-refines E i f in
+  let nh : E Net.n_hold % 4 ≡ cond (read-out E).out-stb (cond (fw-cfg.exclusive (opc (read-out E).out)) 3 0) (cond (eqb (E Net.v_hold % 4) 0) 0 (E Net.v_hold % 4 - 1)) =
+        unfold reader f_n_hold in grind (said-of E (wire f_n_hold) f.o_n_hold) in
+  let p-hold : E' Net.v_hold % 4 ≡ (next fw-cfg (view E) (inp E)).hold =
+        l.l_hold ∙ nh
+        ∙ ap (λ o. cond o.out-stb (cond (fw-cfg.exclusive (opc o.out)) 3 0) (cond (eqb (E Net.v_hold % 4) 0) 0 (E Net.v_hold % 4 - 1))) or
+        ∙ grind only (nr) in
+  let nlo : E Net.n_host_lost % 2 ^ 16 ≡ cond (on E Net.i_host_stb && (not (eqb (E Net.v_hold % 4) 0) || not (eqb lvl 0)) && not (ltb lvl 16)) ((E Net.v_host_lost % 2 ^ 16 + 1) % 2 ^ 16) (E Net.v_host_lost % 2 ^ 16) =
+        unfold reader f_n_lost in grind (said-of E (wire f_n_lost) f.o_n_lost) in
+  let p-lost : E' Net.v_host_lost % 2 ^ 16 ≡ (next fw-cfg (view E) (inp E)).lost =
+        l.l_host_lost ∙ nlo ∙ grind only (nr, hq, ql) in
+  let nrd : eqb (E Net.n_host_ready % 2) 1 ≡ leb lvl 8 =
+        unfold reader f_n_ready in grind (said-of E (wire f_n_ready) f.o_n_ready) in
+  let p-ready : on E' Net.v_host_ready ≡ (next fw-cfg (view E) (inp E)).ready =
+        ap (λ v. eqb v 1) l.l_host_ready ∙ nrd ∙ grind only (nr, ql) in
+  let p-q : queue E' before (rd-idx E') (E' Net.v_level % 32) ≡ (next fw-cfg (view E) (inp E)).q =
+        queue-step (eqb (E Net.v_hold % 4) 0 && not (eqb lvl 0)) (do-write-e E) refl refl in
+  mk-st p-q p-hold p-lost p-ready
+  where
+    mk-st : {q q' : List ℕ} {h h' lo lo' : ℕ} {r r' : Bool}
+        → q ≡ q' → h ≡ h' → lo ≡ lo' → r ≡ r'
+        → ◌≡◌ {A = State} (record { q = q; hold = h; lost = lo; ready = r }) (record { q = q'; hold = h'; lost = lo'; ready = r' })
+    mk-st {q} {q'} {h} {h'} {lo} {lo'} {r} {r'} pq ph pl pr =
+      ap {B = State} (λ x. record { q = x; hold = h; lost = lo; ready = r }) pq
+      ∙ ap {B = State} (λ x. record { q = q'; hold = x; lost = lo; ready = r }) ph
+      ∙ ap {B = State} (λ x. record { q = q'; hold = h'; lost = x; ready = r }) pl
+      ∙ ap {B = State} (λ x. record { q = q'; hold = h'; lost = lo'; ready = x }) pr
+    lvl : ℕ
+    lvl = E Net.v_level % 32
+    c : ℕ
+    c = rd-idx E
+    w : ℕ
+    w = wr-idx E
+    invp : (lvl ≤ 16) × ((c + lvl) % 16 ≡ w)
+    invp = inv-read E i
+    hq : qempty (queue E before c lvl) ≡ eqb lvl 0
+    hq = qempty-queue E before c lvl
+    ql : qlen (queue E before c lvl) ≡ lvl
+    ql = qlen-queue E before c lvl
+    -- Any slot c+j with 0 <= j < lvl (and lvl < 16) is distinct from w = (c + lvl) % 16.
+    disjoint : lvl < 16 → (j : ℕ) → j < lvl → eqb w ((c + j) % 16) ≡ false
+    disjoint lt j jl = grind (invp.1, lt, jl)
+    disjoint-tail : lvl ≤ 16 → (j : ℕ) → j < lvl - 1 → eqb w ((suc c + j) % 16) ≡ false
+    disjoint-tail le j jl = grind (invp.1, le, jl)
+    queue-step : (dr dw : Bool) → (eqb (E Net.v_hold % 4) 0 && not (eqb lvl 0)) ≡ dr → do-write-e E ≡ dw
+        → queue E' before (rd-idx E') (E' Net.v_level % 32) ≡ (next fw-cfg (view E) (inp E)).q
+    queue-step true true edr edw =
+      let lt16 : lvl < 16 = grind only (edw) in
+      let nz : eqb lvl 0 ≡ false = grind only (edr) in
+      let nl : E' Net.v_level % 32 ≡ lvl = l.l_level ∙ (unfold reader f_n_level in grind (said-of E (wire f_n_level) f.o_n_level, edr, edw)) in
+      let nc : rd-idx E' ≡ (c + 1) % 16 = l.l_r_port__addr ∙ (unfold reader f_n_consume in grind (said-of E (wire f_n_consume) f.o_n_consume, edr)) in
+      let s0 : queue E' before (rd-idx E') (E' Net.v_level % 32) ≡ queue E after (suc c) lvl =
+            ap (λ k. queue E' before (rd-idx E') k) nl
+            ∙ ap (λ a. queue E' before a lvl) nc
+            ∙ queue-later E E' l ((c + 1) % 16) lvl
+            ∙ queue-mod E after (c + 1) lvl
+            ∙ ap (λ a. queue E after a lvl) (grind) in
+      let k1 : suc (lvl - 1) ≡ lvl = grind only (nz) in
+      let sn : queue E after (suc c) lvl ≡ queue E after (suc c) (lvl - 1) ++ (table E after 0 ((suc c + (lvl - 1)) % 16) ∷ []) =
+            ap (queue E after (suc c)) (sym k1) ∙ queue-snoc E after (suc c) (lvl - 1) in
+      let ut : queue E after (suc c) (lvl - 1) ≡ queue E before (suc c) (lvl - 1) =
+            queue-untouched E f (suc c) (lvl - 1) (disjoint-tail invp.0) in
+      let wa : (suc c + (lvl - 1)) % 16 ≡ w = grind (invp.1, nz) in
+      let tw : table E after 0 ((suc c + (lvl - 1)) % 16) ≡ hc-val E =
+            ap (table E after 0) wa ∙ st-next E f w ∙ grind only (edw) in
+      s0 ∙ sn
+      ∙ ap (λ t. t ++ (table E after 0 ((suc c + (lvl - 1)) % 16) ∷ [])) ut
+      ∙ ap (λ v. queue E before (suc c) (lvl - 1) ++ (v ∷ [])) tw
+      ∙ ap (λ t. t ++ (hc-val E ∷ [])) (sym (qtail-queue E before c lvl nz))
+      ∙ sym (unfold next view inp fw-cfg in grind only (nr, hq, ql, edr, edw))
+    queue-step true false edr edw =
+      let nz : eqb lvl 0 ≡ false = grind only (edr) in
+      let nl : E' Net.v_level % 32 ≡ lvl - 1 = l.l_level ∙ (unfold reader f_n_level in grind (said-of E (wire f_n_level) f.o_n_level, edr, edw, invp.0)) in
+      let nc : rd-idx E' ≡ (c + 1) % 16 = l.l_r_port__addr ∙ (unfold reader f_n_consume in grind (said-of E (wire f_n_consume) f.o_n_consume, edr)) in
+      let ut : queue E after (suc c) (lvl - 1) ≡ queue E before (suc c) (lvl - 1) =
+            queue-untouched E f (suc c) (lvl - 1) (disjoint-tail invp.0) in
+      ap (λ k. queue E' before (rd-idx E') k) nl
+      ∙ ap (λ a. queue E' before a (lvl - 1)) nc
+      ∙ queue-later E E' l ((c + 1) % 16) (lvl - 1)
+      ∙ queue-mod E after (c + 1) (lvl - 1)
+      ∙ ap (λ a. queue E after a (lvl - 1)) (grind)
+      ∙ ut
+      ∙ sym (qtail-queue E before c lvl nz)
+      ∙ sym (unfold next view inp fw-cfg in grind only (nr, hq, ql, edr, edw))
+    queue-step false true edr edw =
+      let lt16 : lvl < 16 = grind only (edw) in
+      let nl : E' Net.v_level % 32 ≡ suc lvl = l.l_level ∙ (unfold reader f_n_level in grind (said-of E (wire f_n_level) f.o_n_level, edr, edw, lt16)) in
+      let nc : rd-idx E' ≡ c = l.l_r_port__addr ∙ (unfold reader f_n_consume in grind (said-of E (wire f_n_consume) f.o_n_consume, edr)) in
+      let ut : queue E after c lvl ≡ queue E before c lvl =
+            queue-untouched E f c lvl (disjoint lt16) in
+      let tw : table E after 0 ((c + lvl) % 16) ≡ hc-val E =
+            ap (table E after 0) invp.1 ∙ st-next E f w ∙ grind only (edw) in
+      ap (λ k. queue E' before (rd-idx E') k) nl
+      ∙ ap (λ a. queue E' before a (suc lvl)) nc
+      ∙ queue-later E E' l c (suc lvl)
+      ∙ queue-snoc E after c lvl
+      ∙ ap (λ t. t ++ (table E after 0 ((c + lvl) % 16) ∷ [])) ut
+      ∙ ap (λ v. queue E before c lvl ++ (v ∷ [])) tw
+      ∙ sym (unfold next view inp fw-cfg in grind only (nr, hq, ql, edr, edw))
+    queue-step false false edr edw =
+      let nl : E' Net.v_level % 32 ≡ lvl = l.l_level ∙ (unfold reader f_n_level in grind (said-of E (wire f_n_level) f.o_n_level, edr, edw)) in
+      let nc : rd-idx E' ≡ c = l.l_r_port__addr ∙ (unfold reader f_n_consume in grind (said-of E (wire f_n_consume) f.o_n_consume, edr)) in
+      let ut : queue E after c lvl ≡ queue E before c lvl =
+            go c lvl in
+      ap (λ k. queue E' before (rd-idx E') k) nl
+      ∙ ap (λ a. queue E' before a lvl) nc
+      ∙ queue-later E E' l c lvl
+      ∙ ut
+      ∙ sym (unfold next view inp fw-cfg in grind only (nr, hq, ql, edr, edw))
+      where
+        -- when do_write = false, every slot is unchanged unconditionally
+        go : (a k : ℕ) → queue E after a k ≡ queue E before a k
+        go a zero = refl
+        go a (suc k) = ap (λ v. v ∷ queue E after (suc a) k) (st-next E f (a % 16) ∙ grind only (edw)) ∙ ap (λ q. table E before 0 (a % 16) ∷ q) (go (suc a) k)
+
+-- ---- Whole-run refinement theorem
+
+pub record ResetThenRun (σ : ℕ → ℕ) (xs : ℕ → ℕ → ℕ) : Type 0 where
+  pub rst-0 : on (wires σ xs 0) Net.i_rst ≡ true
+  pub run-after : (n : ℕ) → on (wires σ xs (suc n)) Net.i_rst ≡ false
+
+rst-high-1 : (E : ℕ → ℕ) → on E Net.i_rst ≡ true → val E (wire f_rst_high) ≡ 1
+unfolding reader f_rst_high eval sat.Sat.Circuit.evals
+rst-high-1 E h = says-it f_rst_high E (grind) (grind)
+
+rst-low-1 : (E : ℕ → ℕ) → on E Net.i_rst ≡ false → val E (wire f_rst_low) ≡ 1
+unfolding reader f_rst_low eval sat.Sat.Circuit.evals
+rst-low-1 E h = says-it f_rst_low E (grind) (grind)
+
+-- After reset on clock 0, clock 1 starts in `init`.
+pub starts : (σ : ℕ → ℕ) (xs : ℕ → ℕ → ℕ) → ResetThenRun σ xs → view (wires σ xs 1) ≡ init
+unfolding view init run reader f_start queue
+starts σ xs rr =
+  let E0 : ℕ → ℕ = At σ xs 0 in
+  let E1 : ℕ → ℕ = At σ xs 1 in
+  let e0 : E0 ≡ wires σ xs 0 = same-wires σ xs 0 in
+  let e1 : E1 ≡ wires σ xs 1 = same-wires σ xs 1 in
+  let r0 : val E0 (wire f_rst_high) ≡ 1 = rst-high-1 E0 (ap (λ F. on F Net.i_rst) e0 ∙ rr.rst-0) in
+  let st = start (mix Net.regs σ (clean-x (xs 0))) r0 in
+  let lt : Later E0 E1 = later-of σ (xs 0) (xs 1) in
+  let sp = said-of E0 (wire f_start) st in
+  let l0 : E1 Net.v_level % 32 ≡ 0 = lt.l_level ∙ grind only (sp) in
+  let h0 : E1 Net.v_hold % 4 ≡ 0 = lt.l_hold ∙ grind only (sp) in
+  let lo0 : E1 Net.v_host_lost % 2 ^ 16 ≡ 0 = lt.l_host_lost ∙ grind only (sp) in
+  let rd0 : on E1 Net.v_host_ready ≡ true = ap (λ v. eqb v 1) lt.l_host_ready ∙ grind only (sp) in
+  ap view (sym e1) ∙ mk-init (ap (queue E1 before (rd-idx E1)) l0) h0 lo0 rd0
+  where
+    mk-init : {q : List ℕ} {h lo : ℕ} {r : Bool} → q ≡ [] → h ≡ 0 → lo ≡ 0 → r ≡ true
+        → record { q = q; hold = h; lost = lo; ready = r } ≡ init
+    mk-init {q} {h} {lo} {r} pq ph pl pr =
+      ap (λ x. record { q = x; hold = h; lost = lo; ready = r }) pq
+      ∙ ap (λ x. record { q = []; hold = x; lost = lo; ready = r }) ph
+      ∙ ap (λ x. record { q = []; hold = 0; lost = x; ready = r }) pl
+      ∙ ap (λ x. record { q = []; hold = 0; lost = 0; ready = x }) pr
+
+-- The main refinement theorem: on every clock n after reset, the Verilog netlist's state and outputs equal Spec.antt's.
+pub implements : (σ : ℕ → ℕ) (xs : ℕ → ℕ → ℕ) → ResetThenRun σ xs → (n : ℕ)
+    → (view (wires σ xs (suc n)) ≡ run-spec fw-cfg init (λ k. inp (wires σ xs (suc k))) n)
+    × (read-out (wires σ xs (suc n)) ≡ out-at fw-cfg init (λ k. inp (wires σ xs (suc k))) n)
+unfolding run-spec run
+implements σ xs rr n =
+  let sv : view (wires σ xs (suc n)) ≡ run-spec fw-cfg init (λ k. inp (wires σ xs (suc k))) n = st-eq n in
+  let Fn : Facts (wires σ xs (suc n)) = fac-at n in
+  let In : Inv (wires σ xs (suc n)) = inv-at n in
+  let ov : read-out (wires σ xs (suc n)) ≡ output fw-cfg (run-spec fw-cfg init (λ k. inp (wires σ xs (suc k))) n) (inp (wires σ xs (suc n))) =
+        out-refines (wires σ xs (suc n)) In Fn ∙ ap (λ s. output fw-cfg s (inp (wires σ xs (suc n)))) sv in
+  (sv, ov)
+  where
+    r0 : val (At σ xs 0) (wire f_rst_high) ≡ 1
+    r0 = rst-high-1 (At σ xs 0) (ap (λ F. on F Net.i_rst) (same-wires σ xs 0) ∙ rr.rst-0)
+    rl : (k : ℕ) → val (At σ xs (suc k)) (wire f_rst_low) ≡ 1
+    rl k = rst-low-1 (At σ xs (suc k)) (ap (λ F. on F Net.i_rst) (same-wires σ xs (suc k)) ∙ rr.run-after k)
+    inv-at : (k : ℕ) → Inv (wires σ xs (suc k))
+    inv-at k = subst Inv (same-wires σ xs (suc k)) (inv σ xs r0 rl k)
+    fac-at : (k : ℕ) → Facts (wires σ xs (suc k))
+    fac-at k = subst Facts (same-wires σ xs (suc k)) (facts (mix Net.regs (run N σ (λ i. clean-x (xs i)) (suc k)) (clean-x (xs (suc k)))) (inv σ xs r0 rl k) (rl k))
+    lat-at : (k : ℕ) → Later (wires σ xs (suc k)) (wires σ xs (suc (suc k)))
+    lat-at k = subst (λ F. Later F (wires σ xs (suc (suc k)))) (same-wires σ xs (suc k))
+                 (subst (Later (At σ xs (suc k))) (same-wires σ xs (suc (suc k))) (later-of (run N σ (λ i. clean-x (xs i)) (suc k)) (xs (suc k)) (xs (suc (suc k)))))
+    st-eq : (k : ℕ) → view (wires σ xs (suc k)) ≡ run-spec fw-cfg init (λ j. inp (wires σ xs (suc j))) k
+    st-eq zero = starts σ xs rr
+    st-eq (suc k) =
+      step-refines (wires σ xs (suc k)) (wires σ xs (suc (suc k))) (inv-at k) (fac-at k) (lat-at k) (rr.run-after k)
+      ∙ ap (λ s. next fw-cfg s (inp (wires σ xs (suc k)))) (st-eq k)
+
+-- ---- Hardware corollaries directly on the Amaranth Verilog wires (replacing test_cmdmerge.py)
+
+fw-mask-lt : (o : ℕ) → fw-cfg.mask o < 2 ^ 24
+unfolding fw-cfg
+fw-mask-lt o = grind
+
+-- 1. Safety: on the actual Verilog netlist, no CPU word ever leaves with a forbidden bit set (opcode 0x27 bit 2 = 0).
+pub hw-cpu-masked : (σ : ℕ → ℕ) (xs : ℕ → ℕ → ℕ) → ResetThenRun σ xs → (n : ℕ)
+    → on (wires σ xs (suc n)) Net.w_out_cpu ≡ true
+    → bit_and (wires σ xs (suc n) Net.w_out % W) (fw-cfg.mask (opc (wires σ xs (suc n) Net.w_out % W))) ≡ 0
+unfolding read-out
+hw-cpu-masked σ xs rr n hc =
+  let im = implements σ xs rr n in
+  let h1 : (out-at fw-cfg init (λ k. inp (wires σ xs (suc k))) n).out-cpu ≡ true = ap (λ o. o.out-cpu) (sym im.1) ∙ hc in
+  let h2 = cpu-masked fw-cfg fw-mask-lt (run-spec fw-cfg init (λ k. inp (wires σ xs (suc k))) n) (inp (wires σ xs (suc n))) h1 in
+  ap (λ o. bit_and o.out (fw-cfg.mask (opc o.out))) im.1 ∙ h2
+
+-- 2. Three quiet clocks after any exclusive opcode (0x15 or 0x23) on the Verilog wires.
+pub hw-quiet-after-exclusive : (σ : ℕ → ℕ) (xs : ℕ → ℕ → ℕ) → ResetThenRun σ xs → (n : ℕ)
+    → on (wires σ xs (suc n)) Net.w_out_stb ≡ true
+    → fw-cfg.exclusive (opc (wires σ xs (suc n) Net.w_out % W)) ≡ true
+    → (on (wires σ xs (suc (suc n))) Net.w_out_stb ≡ false)
+    × ((on (wires σ xs (suc (suc (suc n)))) Net.w_out_stb ≡ false)
+    × (on (wires σ xs (suc (suc (suc (suc n))))) Net.w_out_stb ≡ false))
+unfolding inp wires read-out
+hw-quiet-after-exclusive σ xs rr n hs he =
+  let inps : ℕ → In = λ k. inp (wires σ xs (suc k)) in
+  let im0 = implements σ xs rr n in
+  let im1 = implements σ xs rr (suc n) in
+  let im2 = implements σ xs rr (suc (suc n)) in
+  let im3 = implements σ xs rr (suc (suc (suc n))) in
+  let q = quiet-after-exclusive fw-cfg init inps n (rr.run-after n) (rr.run-after (suc n)) (rr.run-after (suc (suc n)))
+            (ap (λ o. o.out-stb) (sym im0.1) ∙ hs) (ap (λ o. fw-cfg.exclusive (opc o.out)) (sym im0.1) ∙ he) in
+  (ap (λ o. o.out-stb) im1.1 ∙ q.0, (ap (λ o. o.out-stb) im2.1 ∙ q.1.0, ap (λ o. o.out-stb) im3.1 ∙ q.1.1))
+
+-- 3. Zero loss on the Verilog wires whenever the host honors host_ready with L + 1 < 8 * G
+--    (e.g. L <= 14 at G = 2, or L <= 6 at G = 1).
+pub hw-no-loss : (σ : ℕ → ℕ) (xs : ℕ → ℕ → ℕ) → ResetThenRun σ xs → (L G : ℕ)
+    → HonorsReady fw-cfg L G (λ k. inp (wires σ xs (suc k))) → L + 1 < G * 8 → (n : ℕ)
+    → wires σ xs (suc n) Net.w_host_lost % 2 ^ 16 ≡ 0
+unfolding fw-cfg run-spec output wires read-out
+hw-no-loss σ xs rr L G hr margin n =
+  let im = implements σ xs rr n in
+  let nl = no-loss-under-backpressure fw-cfg L G (λ k. inp (wires σ xs (suc k))) hr (omega) margin n in
+  ap (λ o. o.lost) im.1 ∙ nl.1

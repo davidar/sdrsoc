@@ -1,0 +1,499 @@
+-- SPDX-License-Identifier: MIT
+-- Properties proved directly from Spec.antt. Together with Refine.antt (which proves the Amaranth CmdMerge netlist
+-- implements Spec.antt clock for clock), these supersede all 7 simulation tests in gateware/tests/test_cmdmerge.py
+-- for all inputs, all initial states and all clocks.
+from Prim.Native.Nat use bit_and, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌, ◌^◌
+from native.Bits use bit_not, eq_of_test_bit-eq, test_bit, test_bit-bit_and, test_bit-bit_not, test_bit-div-two-pow, test_bit-mod-two-pow, zero-test_bit
+from native.Bool use eqb, leb, ltb
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], append_assoc, ◌∷◌, ◌++◌
+from std.Path use ap, refl, subst, sym, ◌≡◌, ◌∙◌
+from core.Cond use absurd
+from core.Spec use Config, In, Out, State, W, init, next, opc, out-at, output, qempty, qhead, qlen, qtail, run-spec, strip
+
+-- ---- helpers
+
+qlen-app : (a b : List ℕ) → qlen (a ++ b) ≡ qlen a + qlen b
+unfolding qlen
+qlen-app [] b = grind
+qlen-app (x ∷ xs) b = ap suc (qlen-app xs b) ∙ grind
+
+app-nil : (a : List ℕ) → a ++ [] ≡ a
+app-nil [] = refl
+app-nil (x ∷ xs) = ap (λ t. x ∷ t) (app-nil xs)
+
+qempty-eq : (q : List ℕ) → qempty q ≡ eqb (qlen q) 0
+unfolding qempty qlen
+qempty-eq [] = refl
+qempty-eq (x ∷ xs) = grind
+
+q-cons : (q : List ℕ) → qempty q ≡ false → qhead q ∷ qtail q ≡ q
+unfolding qempty qhead qtail
+q-cons [] h = absurd (sym h)
+q-cons (x ∷ xs) h = refl
+
+qlen-tail : (q : List ℕ) → qempty q ≡ false → qlen (qtail q) ≡ qlen q - 1
+unfolding qempty qtail qlen
+qlen-tail [] h = absurd (sym h)
+qlen-tail (x ∷ xs) h = grind
+
+-- ---- 1. SAFETY: CPU words have their forbidden bits cleared; host words pass untouched
+
+strip-opc : (cfg : Config) → ((o : ℕ) → cfg.mask o < 2 ^ 24) → (w : ℕ) → opc (strip cfg w) ≡ opc (w % W)
+unfolding strip
+strip-opc cfg hm w = eq_of_test_bit-eq (opc (strip cfg w)) (opc (w % W)) (λ i. bit-eq i (ltb i 8) refl)
+  where
+    u : ℕ
+    u = w % W
+    m : ℕ
+    m = cfg.mask (opc u)
+    mlt : m < 2 ^ 24
+    mlt = hm (opc u)
+    m32 : m % W ≡ m
+    m32 = grind (mlt)
+    bit-eq : (i : ℕ) (b : Bool) → ltb i 8 ≡ b → test_bit (bit_and u (bit_not 32 (m % W)) / 2 ^ 24 % 2 ^ 8) i ≡ test_bit (u / 2 ^ 24 % 2 ^ 8) i
+    bit-eq i false e = grind (test_bit-mod-two-pow 8 (bit_and u (bit_not 32 (m % W)) / 2 ^ 24) i, test_bit-mod-two-pow 8 (u / 2 ^ 24) i)
+    bit-eq i true e =
+      let m24 : m ≡ m % 2 ^ 24 = grind (mlt) in
+      let h1 : test_bit m (24 + i) ≡ false =
+            ap (λ v. test_bit v (24 + i)) m24 ∙ test_bit-mod-two-pow 24 m (24 + i) ∙ grind in
+      let h2 : test_bit (bit_not 32 (m % W)) (24 + i) ≡ true =
+            test_bit-bit_not 32 (m % W) (24 + i) ∙ ap (λ v. ltb (24 + i) 32 && not (test_bit v (24 + i))) m32 ∙ grind only (e, h1) in
+      let h3 : test_bit (bit_and u (bit_not 32 (m % W))) (24 + i) ≡ test_bit u (24 + i) =
+            test_bit-bit_and u (bit_not 32 (m % W)) (24 + i) ∙ grind only (h2) in
+      grind (test_bit-mod-two-pow 8 (bit_and u (bit_not 32 (m % W)) / 2 ^ 24) i,
+             test_bit-div-two-pow 24 (bit_and u (bit_not 32 (m % W))) i,
+             test_bit-mod-two-pow 8 (u / 2 ^ 24) i, test_bit-div-two-pow 24 u i, h3)
+
+strip-clears : (cfg : Config) → ((o : ℕ) → cfg.mask o < 2 ^ 24) → (w : ℕ) → bit_and (strip cfg w) (cfg.mask (opc (strip cfg w))) ≡ 0
+unfolding strip
+strip-clears cfg hm w =
+  let u : ℕ = w % W in
+  let m : ℕ = cfg.mask (opc u) in
+  let mlt : m < 2 ^ 24 = hm (opc u) in
+  let m32 : m % W ≡ m = grind (mlt) in
+  ap (λ o. bit_and (bit_and u (bit_not 32 (m % W))) (cfg.mask o)) (strip-opc cfg hm w)
+  ∙ eq_of_test_bit-eq (bit_and (bit_and u (bit_not 32 (m % W))) m) 0 (λ i.
+      test_bit-bit_and (bit_and u (bit_not 32 (m % W))) m i
+      ∙ ap (λ x. x && test_bit m i) (test_bit-bit_and u (bit_not 32 (m % W)) i ∙ ap (λ y. test_bit u i && y) (test_bit-bit_not 32 (m % W) i ∙ ap (λ v. ltb i 32 && not (test_bit v i)) m32))
+      ∙ bit-zero (test_bit u i) (ltb i 32) (test_bit m i)
+      ∙ sym (zero-test_bit i))
+  where
+    bit-zero : (a b c : Bool) → ((a && (b && not c)) && c) ≡ false
+    bit-zero a b true = grind
+    bit-zero a b false = grind
+
+-- Safety theorem: every CPU word emitted on the bus has all of its opcode's forbidden bits cleared.
+pub cpu-masked : (cfg : Config) → ((o : ℕ) → cfg.mask o < 2 ^ 24) → (s : State) (i : In)
+    → (output cfg s i).out-cpu ≡ true → bit_and (output cfg s i).out (cfg.mask (opc (output cfg s i).out)) ≡ 0
+unfolding output
+cpu-masked cfg hm s i h = by (eqb s.hold 0) (qempty s.q) i.host-stb i.cpu-rdy refl refl refl refl
+  where
+    by : (f e hs cr : Bool) → eqb s.hold 0 ≡ f → qempty s.q ≡ e → i.host-stb ≡ hs → i.cpu-rdy ≡ cr
+        → bit_and (cond (eqb s.hold 0 && not (qempty s.q)) (qhead s.q) (cond (eqb s.hold 0 && i.host-stb) (i.host-cmd % W) (cond (eqb s.hold 0 && i.cpu-rdy) (strip cfg i.cpu-cmd) 0)))
+                  (cfg.mask (opc (cond (eqb s.hold 0 && not (qempty s.q)) (qhead s.q) (cond (eqb s.hold 0 && i.host-stb) (i.host-cmd % W) (cond (eqb s.hold 0 && i.cpu-rdy) (strip cfg i.cpu-cmd) 0))))) ≡ 0
+    by true true false true ef ee eh ec =
+      ap (λ v. bit_and v (cfg.mask (opc v))) (grind only (ef, ee, eh, ec)) ∙ strip-clears cfg hm i.cpu-cmd
+    by true true false false ef ee eh ec = absurd (grind only (h, ef, ee, eh, ec))
+    by true true true cr ef ee eh ec = absurd (grind only (h, ef, ee, eh, ec))
+    by true false hs cr ef ee eh ec = absurd (grind only (h, ef, ee, eh, ec))
+    by false e hs cr ef ee eh ec = absurd (grind only (h, ef, ee, eh, ec))
+
+-- Host words pass untouched (never masked).
+pub host-intact : (cfg : Config) (s : State) (i : In) → (output cfg s i).out-stb ≡ true → (output cfg s i).out-cpu ≡ false
+    → (output cfg s i).out ≡ cond (qempty s.q) (i.host-cmd % W) (qhead s.q)
+unfolding output
+host-intact cfg s i hs hc = grind
+
+-- ---- 2. Host priority & idle zero-latency bypass
+
+pub host-priority : (cfg : Config) (s : State) (i : In) → (qempty s.q ≡ false → (output cfg s i).out-cpu ≡ false × (output cfg s i).cpu-take ≡ false)
+    × (i.host-stb ≡ true → (output cfg s i).out-cpu ≡ false × (output cfg s i).cpu-take ≡ false)
+unfolding output
+host-priority cfg s i = (λ h. (grind, grind), λ h. (grind, grind))
+
+pub idle-zero-latency : (cfg : Config) (s : State) (i : In) → s.hold ≡ 0 → s.q ≡ [] → i.rst ≡ false → i.host-stb ≡ true
+    → ((output cfg s i).out-stb ≡ true) × (((output cfg s i).out ≡ i.host-cmd % W) × (((output cfg s i).out-cpu ≡ false) × ((next cfg s i).q ≡ [])))
+unfolding output next qempty
+idle-zero-latency cfg s i hh hq hr hs =
+  let e : qempty s.q ≡ true = ap qempty hq in
+  (grind, (grind, (grind, q-stays i.rst refl)))
+  where
+    q-stays : (r : Bool) → i.rst ≡ r → (next cfg s i).q ≡ []
+    q-stays false er =
+      let f : eqb s.hold 0 ≡ true = grind only (hh) in
+      let e : qempty s.q ≡ true = ap qempty hq in
+      let nr : (not (eqb s.hold 0) || not (qempty s.q)) ≡ false = grind only (f, e) in
+      ap (λ b. (cond b init (record { q = cond (i.host-stb && (not (eqb s.hold 0) || not (qempty s.q)) && ltb (qlen s.q) cfg.depth) (cond (eqb s.hold 0 && not (qempty s.q)) (qtail s.q) s.q ++ (i.host-cmd % W ∷ [])) (cond (eqb s.hold 0 && not (qempty s.q)) (qtail s.q) s.q); hold = cond (output cfg s i).out-stb (cond (cfg.exclusive (opc (output cfg s i).out)) 3 0) (cond (eqb s.hold 0) 0 (s.hold - 1)); lost = cond (i.host-stb && (not (eqb s.hold 0) || not (qempty s.q)) && not (ltb (qlen s.q) cfg.depth)) ((s.lost + 1) % 2 ^ 16) s.lost; ready = leb (qlen s.q) (cfg.depth - cfg.slack) })).q) er
+      ∙ ap (λ q. cond (i.host-stb && (not (eqb s.hold 0) || not (qempty q)) && ltb (qlen q) cfg.depth) (cond (eqb s.hold 0 && not (qempty q)) (qtail q) q ++ (i.host-cmd % W ∷ [])) (cond (eqb s.hold 0 && not (qempty q)) (qtail q) q)) hq
+      ∙ ap (λ b. cond (i.host-stb && (not b || false) && ltb (qlen []) cfg.depth) (cond (b && false) (qtail []) [] ++ (i.host-cmd % W ∷ [])) (cond (b && false) (qtail []) [])) f
+      ∙ grind
+    q-stays true er = absurd (sym hr ∙ er)
+
+-- ---- 3. Three quiet clocks after any exclusive opcode
+
+hold-blocks : (cfg : Config) (s : State) (i : In) → eqb s.hold 0 ≡ false → (output cfg s i).out-stb ≡ false
+unfolding output
+hold-blocks cfg s i h = grind
+
+hold-ticks : (cfg : Config) (s : State) (i : In) → i.rst ≡ false → eqb s.hold 0 ≡ false → (next cfg s i).hold ≡ s.hold - 1
+unfolding next output
+hold-ticks cfg s i hr hh = grind
+
+hold-sets-3 : (cfg : Config) (s : State) (i : In) → i.rst ≡ false → (output cfg s i).out-stb ≡ true
+    → cfg.exclusive (opc (output cfg s i).out) ≡ true → (next cfg s i).hold ≡ 3
+unfolding next output
+hold-sets-3 cfg s i hr hs he = grind
+
+pub quiet-after-exclusive : (cfg : Config) (s : State) (xs : ℕ → In) (n : ℕ)
+    → (xs n).rst ≡ false → (xs (suc n)).rst ≡ false → (xs (suc (suc n))).rst ≡ false
+    → (out-at cfg s xs n).out-stb ≡ true → cfg.exclusive (opc (out-at cfg s xs n).out) ≡ true
+    → ((out-at cfg s xs (suc n)).out-stb ≡ false)
+    × (((out-at cfg s xs (suc (suc n))).out-stb ≡ false)
+    × ((out-at cfg s xs (suc (suc (suc n)))).out-stb ≡ false))
+unfolding run-spec
+quiet-after-exclusive cfg s xs n r0 r1 r2 hs he =
+  let s0 : State = run-spec cfg s xs n in
+  let s1 : State = next cfg s0 (xs n) in
+  let s2 : State = next cfg s1 (xs (suc n)) in
+  let s3 : State = next cfg s2 (xs (suc (suc n))) in
+  let h1 : s1.hold ≡ 3 = hold-sets-3 cfg s0 (xs n) r0 hs he in
+  let q1 : (output cfg s1 (xs (suc n))).out-stb ≡ false = hold-blocks cfg s1 (xs (suc n)) (grind only (h1)) in
+  let h2 : s2.hold ≡ 2 = hold-ticks cfg s1 (xs (suc n)) r1 (grind only (h1)) ∙ grind only (h1) in
+  let q2 : (output cfg s2 (xs (suc (suc n)))).out-stb ≡ false = hold-blocks cfg s2 (xs (suc (suc n))) (grind only (h2)) in
+  let h3 : s3.hold ≡ 1 = hold-ticks cfg s2 (xs (suc (suc n))) r2 (grind only (h2)) ∙ grind only (h2) in
+  let q3 : (output cfg s3 (xs (suc (suc (suc n))))).out-stb ≡ false = hold-blocks cfg s3 (xs (suc (suc (suc n)))) (grind only (h3)) in
+  (q1, (q2, q3))
+
+-- ---- 4. Order and conservation over any run (no reset)
+
+unfoldable pub host-emitted-step : Config → State → In → List ℕ
+host-emitted-step cfg s i =
+  let o : Out = output cfg s i in
+  cond (o.out-stb && not o.out-cpu) (o.out ∷ []) []
+
+unfoldable pub host-accepted-step : Config → State → In → List ℕ
+host-accepted-step cfg s i =
+  let free : Bool = eqb s.hold 0 in
+  let hasq : Bool = not (qempty s.q) in
+  let bypass : Bool = free && qempty s.q && i.host-stb in
+  let push : Bool = i.host-stb && (not free || hasq) && ltb (qlen s.q) cfg.depth in
+  cond (bypass || push) (i.host-cmd % W ∷ []) []
+
+unfoldable pub host-dropped-step : Config → State → In → ℕ
+host-dropped-step cfg s i =
+  let free : Bool = eqb s.hold 0 in
+  let hasq : Bool = not (qempty s.q) in
+  let drop : Bool = i.host-stb && (not free || hasq) && not (ltb (qlen s.q) cfg.depth) in
+  cond drop 1 0
+
+unfoldable pub cpu-emitted-step : Config → State → In → List ℕ
+cpu-emitted-step cfg s i =
+  let o : Out = output cfg s i in
+  cond (o.out-stb && o.out-cpu) (o.out ∷ []) []
+
+unfoldable pub cpu-taken-step : Config → State → In → List ℕ
+cpu-taken-step cfg s i =
+  let o : Out = output cfg s i in
+  cond o.cpu-take (i.cpu-cmd ∷ []) []
+
+unfoldable pub map-strip : Config → List ℕ → List ℕ
+map-strip cfg [] = []
+map-strip cfg (w ∷ ws) = strip cfg w ∷ map-strip cfg ws
+
+map-strip-app : (cfg : Config) (a b : List ℕ) → map-strip cfg (a ++ b) ≡ map-strip cfg a ++ map-strip cfg b
+unfolding map-strip
+map-strip-app cfg [] b = refl
+map-strip-app cfg (x ∷ xs) b = ap (λ t. strip cfg x ∷ t) (map-strip-app cfg xs b)
+
+unfoldable pub host-emitted : Config → State → (ℕ → In) → ℕ → List ℕ
+host-emitted cfg s xs zero = []
+host-emitted cfg s xs (suc n) = host-emitted cfg s xs n ++ host-emitted-step cfg (run-spec cfg s xs n) (xs n)
+
+unfoldable pub host-accepted : Config → State → (ℕ → In) → ℕ → List ℕ
+host-accepted cfg s xs zero = []
+host-accepted cfg s xs (suc n) = host-accepted cfg s xs n ++ host-accepted-step cfg (run-spec cfg s xs n) (xs n)
+
+unfoldable pub host-dropped : Config → State → (ℕ → In) → ℕ → ℕ
+host-dropped cfg s xs zero = 0
+host-dropped cfg s xs (suc n) = host-dropped cfg s xs n + host-dropped-step cfg (run-spec cfg s xs n) (xs n)
+
+unfoldable pub host-sent : (ℕ → In) → ℕ → ℕ
+host-sent xs zero = 0
+host-sent xs (suc n) = host-sent xs n + cond (xs n).host-stb 1 0
+
+unfoldable pub cpu-emitted : Config → State → (ℕ → In) → ℕ → List ℕ
+cpu-emitted cfg s xs zero = []
+cpu-emitted cfg s xs (suc n) = cpu-emitted cfg s xs n ++ cpu-emitted-step cfg (run-spec cfg s xs n) (xs n)
+
+unfoldable pub cpu-taken : Config → State → (ℕ → In) → ℕ → List ℕ
+cpu-taken cfg s xs zero = []
+cpu-taken cfg s xs (suc n) = cpu-taken cfg s xs n ++ cpu-taken-step cfg (run-spec cfg s xs n) (xs n)
+
+step-host-order : (cfg : Config) (s : State) (i : In) → i.rst ≡ false
+    → host-emitted-step cfg s i ++ (next cfg s i).q ≡ s.q ++ host-accepted-step cfg s i
+unfolding host-emitted-step host-accepted-step output next qempty qhead qtail
+step-host-order cfg s i hr = go s.q refl (eqb s.hold 0) i.host-stb (ltb (qlen s.q) cfg.depth) refl refl refl
+  where
+    -- Reduce the expression cleanly once all booleans and queue shape are known
+    reduce : (r f hs wr : Bool) (q : List ℕ) → i.rst ≡ r → eqb s.hold 0 ≡ f → i.host-stb ≡ hs → ltb (qlen s.q) cfg.depth ≡ wr → s.q ≡ q
+        → host-emitted-step cfg s i ++ (next cfg s i).q
+          ≡ cond (f && (not (qempty q) || hs || i.cpu-rdy) && not (f && qempty q && not hs && i.cpu-rdy))
+                 (cond (f && not (qempty q)) (qhead q) (cond (f && hs) (i.host-cmd % W) (cond (f && i.cpu-rdy) (strip cfg i.cpu-cmd) 0)) ∷ []) []
+            ++ cond r init.q (cond (hs && (not f || not (qempty q)) && wr) (cond (f && not (qempty q)) (qtail q) q ++ (i.host-cmd % W ∷ [])) (cond (f && not (qempty q)) (qtail q) q))
+    reduce r f hs wr q er ef eh ew eq = grind only (er, ef, eh, ew, eq)
+    reduce-acc : (f hs wr : Bool) (q : List ℕ) → eqb s.hold 0 ≡ f → i.host-stb ≡ hs → ltb (qlen s.q) cfg.depth ≡ wr → s.q ≡ q
+        → s.q ++ host-accepted-step cfg s i
+          ≡ q ++ cond ((f && qempty q && hs) || (hs && (not f || not (qempty q)) && wr)) (i.host-cmd % W ∷ []) []
+    reduce-acc f hs wr q ef eh ew eq = grind only (ef, eh, ew, eq)
+    go : (q : List ℕ) → s.q ≡ q → (f hs wr : Bool) → eqb s.hold 0 ≡ f → i.host-stb ≡ hs → ltb (qlen s.q) cfg.depth ≡ wr
+        → host-emitted-step cfg s i ++ (next cfg s i).q ≡ s.q ++ host-accepted-step cfg s i
+    go [] eq true true wr ef eh ew = reduce false true true wr [] hr ef eh ew eq ∙ sym (reduce-acc true true wr [] ef eh ew eq)
+    go [] eq true false wr ef eh ew =
+      let b0 : (i.cpu-rdy && not i.cpu-rdy) ≡ false = grind in
+      reduce false true false wr [] hr ef eh ew eq ∙ ap (λ b. cond b (cond i.cpu-rdy (strip cfg i.cpu-cmd) 0 ∷ []) [] ++ []) b0 ∙ sym (reduce-acc true false wr [] ef eh ew eq)
+    go [] eq false true true ef eh ew = reduce false false true true [] hr ef eh ew eq ∙ sym (reduce-acc false true true [] ef eh ew eq)
+    go [] eq false true false ef eh ew = reduce false false true false [] hr ef eh ew eq ∙ sym (reduce-acc false true false [] ef eh ew eq)
+    go [] eq false false wr ef eh ew = reduce false false false wr [] hr ef eh ew eq ∙ sym (reduce-acc false false wr [] ef eh ew eq)
+    go (x ∷ xs) eq true true true ef eh ew = reduce false true true true (x ∷ xs) hr ef eh ew eq ∙ sym (reduce-acc true true true (x ∷ xs) ef eh ew eq)
+    go (x ∷ xs) eq true true false ef eh ew = reduce false true true false (x ∷ xs) hr ef eh ew eq ∙ sym (app-nil (x ∷ xs)) ∙ sym (reduce-acc true true false (x ∷ xs) ef eh ew eq)
+    go (x ∷ xs) eq true false wr ef eh ew = reduce false true false wr (x ∷ xs) hr ef eh ew eq ∙ sym (app-nil (x ∷ xs)) ∙ sym (reduce-acc true false wr (x ∷ xs) ef eh ew eq)
+    go (x ∷ xs) eq false true true ef eh ew = reduce false false true true (x ∷ xs) hr ef eh ew eq ∙ sym (reduce-acc false true true (x ∷ xs) ef eh ew eq)
+    go (x ∷ xs) eq false true false ef eh ew = reduce false false true false (x ∷ xs) hr ef eh ew eq ∙ sym (app-nil (x ∷ xs)) ∙ sym (reduce-acc false true false (x ∷ xs) ef eh ew eq)
+    go (x ∷ xs) eq false false wr ef eh ew = reduce false false false wr (x ∷ xs) hr ef eh ew eq ∙ sym (app-nil (x ∷ xs)) ∙ sym (reduce-acc false false wr (x ∷ xs) ef eh ew eq)
+
+step-host-count : (cfg : Config) (s : State) (i : In)
+    → qlen (host-accepted-step cfg s i) + host-dropped-step cfg s i ≡ cond i.host-stb 1 0
+unfolding host-accepted-step host-dropped-step qlen
+step-host-count cfg s i = by (eqb s.hold 0) (qempty s.q) i.host-stb (ltb (qlen s.q) cfg.depth) refl refl refl refl
+  where
+    by : (f e hs wr : Bool) → eqb s.hold 0 ≡ f → qempty s.q ≡ e → i.host-stb ≡ hs → ltb (qlen s.q) cfg.depth ≡ wr
+        → qlen (host-accepted-step cfg s i) + host-dropped-step cfg s i ≡ cond i.host-stb 1 0
+    by true true true wr ef ee eh ew = grind only (ef, ee, eh, ew)
+    by true false true true ef ee eh ew = grind only (ef, ee, eh, ew)
+    by true false true false ef ee eh ew = grind only (ef, ee, eh, ew)
+    by false e true true ef ee eh ew = grind only (ef, ee, eh, ew)
+    by false e true false ef ee eh ew = grind only (ef, ee, eh, ew)
+    by f e false wr ef ee eh ew = grind only (ef, ee, eh, ew)
+
+step-cpu-match : (cfg : Config) (s : State) (i : In)
+    → cpu-emitted-step cfg s i ≡ map-strip cfg (cpu-taken-step cfg s i)
+unfolding cpu-emitted-step cpu-taken-step output map-strip
+step-cpu-match cfg s i = by (eqb s.hold 0) (qempty s.q) i.host-stb i.cpu-rdy refl refl refl refl
+  where
+    by : (f e hs cr : Bool) → eqb s.hold 0 ≡ f → qempty s.q ≡ e → i.host-stb ≡ hs → i.cpu-rdy ≡ cr
+        → cpu-emitted-step cfg s i ≡ map-strip cfg (cpu-taken-step cfg s i)
+    by true true false true ef ee eh ec = grind only (ef, ee, eh, ec)
+    by true true false false ef ee eh ec = grind only (ef, ee, eh, ec)
+    by true true true cr ef ee eh ec = grind only (ef, ee, eh, ec)
+    by true false hs cr ef ee eh ec = grind only (ef, ee, eh, ec)
+    by false e hs cr ef ee eh ec = grind only (ef, ee, eh, ec)
+
+pub order-and-conservation : (cfg : Config) (xs : ℕ → In) → ((k : ℕ) → (xs k).rst ≡ false) → (n : ℕ)
+    → (host-emitted cfg init xs n ++ (run-spec cfg init xs n).q ≡ host-accepted cfg init xs n)
+    × ((qlen (host-accepted cfg init xs n) + host-dropped cfg init xs n ≡ host-sent xs n)
+    × (((run-spec cfg init xs n).lost ≡ host-dropped cfg init xs n % 2 ^ 16)
+    × (cpu-emitted cfg init xs n ≡ map-strip cfg (cpu-taken cfg init xs n))))
+unfolding run-spec host-emitted host-accepted host-dropped host-sent cpu-emitted cpu-taken init next host-dropped-step qlen map-strip
+order-and-conservation cfg xs nr zero = (refl, (refl, (refl, refl)))
+order-and-conservation cfg xs nr (suc n) =
+  let ih = order-and-conservation cfg xs nr n in
+  let sn : State = run-spec cfg init xs n in
+  let i : In = xs n in
+  let ord : (host-emitted cfg init xs n ++ host-emitted-step cfg sn i) ++ (next cfg sn i).q ≡ host-accepted cfg init xs n ++ host-accepted-step cfg sn i =
+        append_assoc (host-emitted cfg init xs n) (host-emitted-step cfg sn i) (next cfg sn i).q
+        ∙ ap (λ t. host-emitted cfg init xs n ++ t) (step-host-order cfg sn i (nr n))
+        ∙ sym (append_assoc (host-emitted cfg init xs n) sn.q (host-accepted-step cfg sn i))
+        ∙ ap (λ t. t ++ host-accepted-step cfg sn i) ih.0 in
+  let cnt : qlen (host-accepted cfg init xs n ++ host-accepted-step cfg sn i) + (host-dropped cfg init xs n + host-dropped-step cfg sn i) ≡ host-sent xs n + cond i.host-stb 1 0 =
+        ap (λ x. x + (host-dropped cfg init xs n + host-dropped-step cfg sn i)) (qlen-app (host-accepted cfg init xs n) (host-accepted-step cfg sn i))
+        ∙ grind (ih.1.0, step-host-count cfg sn i) in
+  let lst : (next cfg sn i).lost ≡ (host-dropped cfg init xs n + host-dropped-step cfg sn i) % 2 ^ 16 =
+        step-lost sn i (nr n) ih.1.1.0 in
+  let cpu : cpu-emitted cfg init xs n ++ cpu-emitted-step cfg sn i ≡ map-strip cfg (cpu-taken cfg init xs n ++ cpu-taken-step cfg sn i) =
+        ap (λ t. t ++ cpu-emitted-step cfg sn i) ih.1.1.1
+        ∙ ap (λ t. map-strip cfg (cpu-taken cfg init xs n) ++ t) (step-cpu-match cfg sn i)
+        ∙ sym (map-strip-app cfg (cpu-taken cfg init xs n) (cpu-taken-step cfg sn i)) in
+  (ord, (cnt, (lst, cpu)))
+  where
+    step-lost : (s : State) (i : In) → i.rst ≡ false → s.lost ≡ host-dropped cfg init xs n % 2 ^ 16
+        → (next cfg s i).lost ≡ (host-dropped cfg init xs n + host-dropped-step cfg s i) % 2 ^ 16
+    step-lost s i hr hl = by i.rst (i.host-stb && (not (eqb s.hold 0) || not (qempty s.q)) && not (ltb (qlen s.q) cfg.depth)) refl refl
+      where
+        by : (r d : Bool) → i.rst ≡ r → (i.host-stb && (not (eqb s.hold 0) || not (qempty s.q)) && not (ltb (qlen s.q) cfg.depth)) ≡ d
+            → (next cfg s i).lost ≡ (host-dropped cfg init xs n + host-dropped-step cfg s i) % 2 ^ 16
+        by true d er e = absurd (sym hr ∙ er)
+        by false true er e = grind (er, hl, e)
+        by false false er e = grind (er, hl, e)
+
+-- ---- 5. Zero loss under bounded-latency backpressure (supersedes test_push3_storm_loses_nothing)
+
+-- Host sends at most 1 word every G clocks, and only when ready (seen L clocks late) was true.
+pub record HonorsReady (cfg : Config) (L G : ℕ) (xs : ℕ → In) : Type 0 where
+  pub no-rst : (k : ℕ) → (xs k).rst ≡ false
+  pub g-pos : 0 < G
+  pub spacing : (a b : ℕ) → a < b → (xs a).host-stb ≡ true → (xs b).host-stb ≡ true → a + G ≤ b
+  pub obeys : (k : ℕ) → (xs k).host-stb ≡ true → L ≤ k → (run-spec cfg init xs (k - L)).ready ≡ true
+
+-- Number of host strobes in [a, b).
+unfoldable pub stbs : (ℕ → In) → ℕ → ℕ → ℕ
+stbs xs a zero = 0
+stbs xs a (suc b) = stbs xs a b + cond (leb a b && (xs b).host-stb) 1 0
+
+stbs-zero : (xs : ℕ → In) (a : ℕ) → stbs xs a a ≡ 0
+unfolding stbs
+stbs-zero xs zero = refl
+stbs-zero xs (suc a) = grind (go a (suc a) (omega))
+  where
+    go : (b m : ℕ) → b < m → stbs xs m b ≡ 0
+    go zero m l = refl
+    go (suc b) m l = grind (go b m (omega))
+
+stbs-split : (xs : ℕ → In) (a b : ℕ) → a ≤ b → stbs xs a (suc b) ≡ stbs xs a b + cond (xs b).host-stb 1 0
+unfolding stbs
+stbs-split xs a b l = grind
+
+-- Witness of the last strobe in [a, b): either 0 strobes, or there is a strobe at some last < b with a + G * (k - 1) <= last.
+data StrobeWit (xs : ℕ → In) (G a b : ℕ) : Type 0 where
+  none-st : stbs xs a b ≡ 0 → StrobeWit xs G a b
+  some-st : (last : ℕ) → last < b → (xs last).host-stb ≡ true → 0 < stbs xs a b
+            → a + G * (stbs xs a b - 1) ≤ last → StrobeWit xs G a b
+
+strobe-wit : (xs : ℕ → In) (G : ℕ) → 0 < G
+    → ((u v : ℕ) → u < v → (xs u).host-stb ≡ true → (xs v).host-stb ≡ true → u + G ≤ v)
+    → (a b : ℕ) → StrobeWit xs G a b
+unfolding stbs
+strobe-wit xs G gp sp a zero = none-st refl
+strobe-wit xs G gp sp a (suc b) = by (leb a b && (xs b).host-stb) refl (strobe-wit xs G gp sp a b)
+  where
+    by : (c : Bool) → (leb a b && (xs b).host-stb) ≡ c → StrobeWit xs G a b → StrobeWit xs G a (suc b)
+    by false e (none-st z) = none-st (grind only (e, z))
+    by false e (some-st last l hb pos bd) = some-st last (omega) hb (grind only (e, pos)) (grind only (e, bd))
+    by true e (none-st z) = some-st b (omega) (grind only (e)) (grind only (e, z)) (grind only (e, z))
+    by true e (some-st last l hb pos bd) =
+      let hgap : last + G ≤ b = sp last b l hb (grind only (e)) in
+      some-st b (omega) (grind only (e)) (grind only (e, pos)) (grind only (e, pos, bd, hgap))
+
+-- If a strobe fires at n, then a + G * stbs xs a n <= n (assuming a <= n).
+stbs-before-strobe : (xs : ℕ → In) (G : ℕ) → 0 < G
+    → ((u v : ℕ) → u < v → (xs u).host-stb ≡ true → (xs v).host-stb ≡ true → u + G ≤ v)
+    → (a n : ℕ) → a ≤ n → (xs n).host-stb ≡ true → a + G * stbs xs a n ≤ n
+stbs-before-strobe xs G gp sp a n le hn = go (strobe-wit xs G gp sp a n)
+  where
+    go : StrobeWit xs G a n → a + G * stbs xs a n ≤ n
+    go (none-st z) = grind only (le, z)
+    go (some-st last l hb pos bd) =
+      let hgap : last + G ≤ n = sp last n l hb hn in
+      grind only (pos, bd, hgap)
+
+-- Queue length grows by at most 1 when host-stb is true, and never grows when host-stb is false.
+qlen-next-le : (cfg : Config) (s : State) (i : In) → i.rst ≡ false
+    → qlen (next cfg s i).q ≤ qlen s.q + cond i.host-stb 1 0
+unfolding next qtail qlen
+qlen-next-le cfg s i hr = by i.rst (eqb s.hold 0 && not (qempty s.q)) (i.host-stb && (not (eqb s.hold 0) || not (qempty s.q)) && ltb (qlen s.q) cfg.depth) refl refl refl
+  where
+    qt-le : qlen (qtail s.q) ≤ qlen s.q
+    qt-le = go s.q
+      where
+        go : (q : List ℕ) → qlen (qtail q) ≤ qlen q
+        go [] = omega
+        go (x ∷ xs) = omega
+    by : (r rd wr : Bool) → i.rst ≡ r → (eqb s.hold 0 && not (qempty s.q)) ≡ rd
+        → (i.host-stb && (not (eqb s.hold 0) || not (qempty s.q)) && ltb (qlen s.q) cfg.depth) ≡ wr
+        → qlen (next cfg s i).q ≤ qlen s.q + cond i.host-stb 1 0
+    by true rd wr er _ _ = absurd (sym hr ∙ er)
+    by false true true er erd ew =
+      let h1 : qlen (qtail s.q ++ (i.host-cmd % W ∷ [])) ≡ qlen (qtail s.q) + 1 = qlen-app (qtail s.q) (i.host-cmd % W ∷ []) in
+      grind only (er, erd, ew, h1, qt-le)
+    by false false true er erd ew =
+      let h1 : qlen (s.q ++ (i.host-cmd % W ∷ [])) ≡ qlen s.q + 1 = qlen-app s.q (i.host-cmd % W ∷ []) in
+      grind only (er, erd, ew, h1)
+    by false true false er erd ew = grind only (er, erd, ew, qt-le)
+    by false false false er erd ew = grind only (er, erd, ew)
+
+-- Last clock m <= n where qlen <= threshold.
+record LastBelow (cfg : Config) (xs : ℕ → In) (n : ℕ) : Type 0 where
+  m : ℕ
+  le : m ≤ n
+  bound : qlen (run-spec cfg init xs n).q ≤ (cfg.depth - cfg.slack) + stbs xs m n
+  above : (k : ℕ) → m < k → k ≤ n → cfg.depth - cfg.slack < qlen (run-spec cfg init xs k).q
+
+last-below : (cfg : Config) (xs : ℕ → In) → ((k : ℕ) → (xs k).rst ≡ false) → (n : ℕ) → LastBelow cfg xs n
+unfolding run-spec init qlen
+last-below cfg xs nr zero = record { m = 0; le = omega; bound = omega; above = λ k l u. absurd (grind only (l, u)) }
+last-below cfg xs nr (suc n) = by (leb (qlen (run-spec cfg init xs (suc n)).q) (cfg.depth - cfg.slack)) refl (last-below cfg xs nr n)
+  where
+    by : (b : Bool) → leb (qlen (run-spec cfg init xs (suc n)).q) (cfg.depth - cfg.slack) ≡ b → LastBelow cfg xs n → LastBelow cfg xs (suc n)
+    by true e _ = record
+      { m = suc n
+      ; le = omega
+      ; bound = subst (λ z. qlen (run-spec cfg init xs (suc n)).q ≤ (cfg.depth - cfg.slack) + z) (sym (stbs-zero xs (suc n))) (grind only (e))
+      ; above = λ k l u. absurd (grind only (l, u)) }
+    by false e lb = record
+      { m = lb.m
+      ; le = omega
+      ; bound =
+          let step-le = qlen-next-le cfg (run-spec cfg init xs n) (xs n) (nr n) in
+          let sp = stbs-split xs lb.m n lb.le in
+          grind only (lb.bound, step-le, sp)
+      ; above = λ k l u. byk k (eqb k (suc n)) refl l u }
+      where
+        byk : (k : ℕ) (c : Bool) → eqb k (suc n) ≡ c → lb.m < k → k ≤ suc n → cfg.depth - cfg.slack < qlen (run-spec cfg init xs k).q
+        byk k true ek l u = grind only (e, ek)
+        byk k false ek l u = lb.above k l (grind only (ek, u))
+
+-- If qlen > threshold at clock j (and no reset), then ready is false at clock j + 1.
+ready-low-after : (cfg : Config) (xs : ℕ → In) → ((k : ℕ) → (xs k).rst ≡ false) → (j : ℕ)
+    → cfg.depth - cfg.slack < qlen (run-spec cfg init xs j).q → (run-spec cfg init xs (suc j)).ready ≡ false
+unfolding run-spec next
+ready-low-after cfg xs nr j h = grind only (nr j, h)
+
+-- Zero-loss theorem: whenever G * slack > L + 1 (e.g. for depth=16, slack=8: L <= 6 at G=1, or L <= 14 at G=2),
+-- no host word is ever dropped on any clock n.
+pub no-loss-step : (cfg : Config) (L G : ℕ) (xs : ℕ → In) → HonorsReady cfg L G xs
+    → cfg.slack ≤ cfg.depth → L + 1 < G * cfg.slack → (n : ℕ) → host-dropped-step cfg (run-spec cfg init xs n) (xs n) ≡ 0
+unfolding host-dropped-step
+no-loss-step cfg L G xs hr sd margin n = by (xs n).host-stb refl
+  where
+    by : (hs : Bool) → (xs n).host-stb ≡ hs → host-dropped-step cfg (run-spec cfg init xs n) (xs n) ≡ 0
+    by false eh = grind only (eh)
+    by true eh =
+      let lb : LastBelow cfg xs n = last-below cfg xs hr.no-rst n in
+      let n-lt : n < lb.m + L + 2 = window lb in
+      let sb : lb.m + G * stbs xs lb.m n ≤ n = stbs-before-strobe xs G hr.g-pos hr.spacing lb.m n lb.le eh in
+      let st-lt : stbs xs lb.m n < cfg.slack = div-lt (stbs xs lb.m n) cfg.slack (grind only (sb, n-lt, margin)) in
+      let q-lt : qlen (run-spec cfg init xs n).q < cfg.depth = grind only (lb.bound, st-lt, sd) in
+      grind only (eh, q-lt)
+      where
+        window : (lb : LastBelow cfg xs n) → n < lb.m + L + 2
+        window lb = check (ltb n (lb.m + L + 2)) refl
+          where
+            check : (b : Bool) → ltb n (lb.m + L + 2) ≡ b → n < lb.m + L + 2
+            check true e = grind only (e)
+            check false e =
+              let j : ℕ = n - L - 1 in
+              let hj : suc j ≡ n - L = grind only (e) in
+              let ab : cfg.depth - cfg.slack < qlen (run-spec cfg init xs j).q = lb.above j (grind only (e)) (grind only (e)) in
+              let rl : (run-spec cfg init xs (n - L)).ready ≡ false = subst (λ t. (run-spec cfg init xs t).ready ≡ false) hj (ready-low-after cfg xs hr.no-rst j ab) in
+              let ob : (run-spec cfg init xs (n - L)).ready ≡ true = hr.obeys n eh (grind only (e)) in
+              absurd (sym rl ∙ ob)
+        div-lt : (a b : ℕ) → G * a < G * b → a < b
+        div-lt a b h = check (ltb a b) refl
+          where
+            check : (c : Bool) → ltb a b ≡ c → a < b
+            check true e = grind only (e)
+            check false e = absurd (grind only (e, h, hr.g-pos))
+
+pub no-loss-under-backpressure : (cfg : Config) (L G : ℕ) (xs : ℕ → In) → HonorsReady cfg L G xs
+    → cfg.slack ≤ cfg.depth → L + 1 < G * cfg.slack → (n : ℕ)
+    → (host-dropped cfg init xs n ≡ 0) × ((run-spec cfg init xs n).lost ≡ 0)
+unfolding host-dropped
+no-loss-under-backpressure cfg L G xs hr sd margin n =
+  let hd0 : host-dropped cfg init xs n ≡ 0 = go n in
+  let oc = order-and-conservation cfg xs hr.no-rst n in
+  (hd0, oc.1.1.0 ∙ ap (λ d. d % 2 ^ 16) hd0)
+  where
+    go : (k : ℕ) → host-dropped cfg init xs k ≡ 0
+    go zero = refl
+    go (suc k) = grind (go k, no-loss-step cfg L G xs hr sd margin k)
+

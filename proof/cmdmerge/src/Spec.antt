@@ -1,0 +1,122 @@
+-- SPDX-License-Identifier: MIT
+-- High-level specification of CmdMerge (gateware/sdrsoc/soc.py): the radio's command bus shared by host and CPU.
+-- Read this file to know everything CmdMerge does; Refine.antt proves the Amaranth netlist implements it clock for clock,
+-- and Props.antt proves all safety, ordering, quiet-window and zero-loss properties directly from this specification.
+from Prim.Native.Nat use bit_and, suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+from native.Bits use bit_not
+from native.Bool use eqb, leb, ltb
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌, ◌++◌
+from core.Base use elem
+
+abbrev pub W : ℕ
+W = 2 ^ 32
+
+abbrev pub opc : ℕ → ℕ
+opc w = w / 2 ^ 24 % 2 ^ 8
+
+-- A radio's rules for CmdMerge: FIFO depth, backpressure slack, opcodes that require 3 quiet clocks, and forbidden CPU bits per opcode.
+pub record Config : Type 0 where
+  pub depth : ℕ
+  pub slack : ℕ
+  pub exclusive : ℕ → Bool
+  pub mask : ℕ → ℕ
+
+-- The firmware radio's CmdMerge parameters (gateware/sdrsoc/sim/fwradio.py: FIRMWARE_RADIO).
+unfoldable pub fw-cfg : Config
+fw-cfg = record
+  { depth = 16
+  ; slack = 8
+  ; exclusive = λ o. elem o (21 ∷ 35 ∷ [])
+  ; mask = λ o. cond (eqb o 39) 4 0 }
+
+-- Clear a CPU word's forbidden bits.
+unfoldable pub strip : Config → ℕ → ℕ
+strip cfg w = let u : ℕ = w % W in bit_and u (bit_not 32 (cfg.mask (opc u) % W))
+
+pub record State : Type 0 where
+  pub q : List ℕ          -- queued host words, oldest first (length <= depth)
+  pub hold : ℕ            -- quiet clocks remaining after an exclusive opcode (0..3)
+  pub lost : ℕ            -- dropped host words, mod 2^16
+  pub ready : Bool        -- registered backpressure flag: was length q <= depth - slack
+
+pub record In : Type 0 where
+  pub rst : Bool
+  pub host-cmd : ℕ
+  pub host-stb : Bool
+  pub cpu-cmd : ℕ
+  pub cpu-rdy : Bool
+
+pub record Out : Type 0 where
+  pub out : ℕ
+  pub out-stb : Bool
+  pub out-cpu : Bool
+  pub cpu-take : Bool
+  pub ready : Bool
+  pub lost : ℕ
+  pub level : ℕ
+
+unfoldable pub qlen : List ℕ → ℕ
+qlen [] = 0
+qlen (x ∷ xs) = suc (qlen xs)
+
+unfoldable pub qempty : List ℕ → Bool
+qempty [] = true
+qempty (x ∷ xs) = false
+
+unfoldable pub qhead : List ℕ → ℕ
+qhead [] = 0
+qhead (x ∷ xs) = x
+
+unfoldable pub qtail : List ℕ → List ℕ
+qtail [] = []
+qtail (x ∷ xs) = xs
+
+unfoldable pub init : State
+init = record { q = []; hold = 0; lost = 0; ready = true }
+
+-- Combinational and registered outputs visible on a clock.
+unfoldable pub output : Config → State → In → Out
+output cfg s i =
+  let free : Bool = eqb s.hold 0 in
+  let hasq : Bool = not (qempty s.q) in
+  let w-out : ℕ = cond (free && hasq) (qhead s.q)
+                  (cond (free && i.host-stb) (i.host-cmd % W)
+                  (cond (free && i.cpu-rdy) (strip cfg i.cpu-cmd) 0)) in
+  let stb : Bool = free && (hasq || i.host-stb || i.cpu-rdy) in
+  let from-cpu : Bool = free && qempty s.q && not i.host-stb && i.cpu-rdy in
+  record
+    { out = w-out
+    ; out-stb = stb
+    ; out-cpu = from-cpu
+    ; cpu-take = from-cpu
+    ; ready = s.ready
+    ; lost = s.lost
+    ; level = qlen s.q }
+
+-- Next state after one clock.
+unfoldable pub next : Config → State → In → State
+next cfg s i =
+  cond i.rst init (
+    let free : Bool = eqb s.hold 0 in
+    let hasq : Bool = not (qempty s.q) in
+    let do-read : Bool = free && hasq in
+    let w-en : Bool = i.host-stb && (not free || hasq) in
+    let w-rdy : Bool = ltb (qlen s.q) cfg.depth in
+    let do-write : Bool = w-en && w-rdy in
+    let q1 : List ℕ = cond do-read (qtail s.q) s.q in
+    let q2 : List ℕ = cond do-write (q1 ++ (i.host-cmd % W ∷ [])) q1 in
+    let lost' : ℕ = cond (w-en && not w-rdy) ((s.lost + 1) % 2 ^ 16) s.lost in
+    let o : Out = output cfg s i in
+    let hold' : ℕ = cond o.out-stb (cond (cfg.exclusive (opc o.out)) 3 0)
+                    (cond free 0 (s.hold - 1)) in
+    let ready' : Bool = leb (qlen s.q) (cfg.depth - cfg.slack) in
+    record { q = q2; hold = hold'; lost = lost'; ready = ready' })
+
+-- Running the specification from state s over an input sequence xs.
+unfoldable pub run-spec : Config → State → (ℕ → In) → ℕ → State
+run-spec cfg s xs zero = s
+run-spec cfg s xs (suc n) = next cfg (run-spec cfg s xs n) (xs n)
+
+abbrev pub out-at : Config → State → (ℕ → In) → ℕ → Out
+out-at cfg s xs n = output cfg (run-spec cfg s xs n) (xs n)
