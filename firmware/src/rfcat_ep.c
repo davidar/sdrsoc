@@ -25,6 +25,8 @@
 #endif
 
 #define CMD_PUSH 0x20u
+#define CMD_TX_RESET 0x27u
+#define TXR_CLEAR 1u            /* empty the transmit buffer */
 #define SRC_TX_RESULT 60u
 #define RFC_Q 4u
 #define CLAIM_RETRY_US 1000u
@@ -179,6 +181,13 @@ static void finish(int reason)
     struct req *r = &q[q_head];
     ble_ll_tmr_stop(&tmr);
     if (st == S_AIR) {
+        if (reason == RFC_R_LOST || reason == RFC_R_GUARD) {
+            /* the transmitter refused the GO (its chain was busy with another frame: raw frames go now or never) or
+             * cut the frame: bytes of ours may still be in the buffer, and the owner flag is granted only for an
+             * empty one. Without this the buffer stays taken for every client, OpenThread included, until the
+             * radio is reset. Bit 0 empties the buffer and stops nothing that is on air. */
+            cmd((CMD_TX_RESET << 24) | TXR_CLEAR);
+        }
         otrcp_ext_tx_release();
     }
     st = S_IDLE;
