@@ -319,6 +319,97 @@ static int submit(const struct soc_udp_peer *peer, int msg, const uint8_t *data,
     return RFC_OK;
 }
 
+/* ---- the receiver: the radio's GFSK receiver set from the image at SRX, its frames from the SoC's capture RFC_RX_CAPTURE, each told
+ * to the client that last used the message port as the dongle tells it (NIC_RECV: the data bytes, without the length byte and the
+ * CRC, whatever the CRC says). The capture is looked at every RX_POLL_US: a second frame that ends before then is not heard ------ */
+#define RX_POLL_US 500u
+#define RXC(reg) SOC_X_CAP(RFC_RX_CAPTURE, reg)
+static struct rfc_rx rx;
+static int rx_on;
+static struct ble_ll_tmr rx_tmr;
+static struct ble_npl_event rx_ev;
+
+static int rx_there(void)
+{
+    return soc_rd(SOC_X_SYS_CAPTURES) >= RFC_RX_CAPTURE && soc_rd(RXC(SOC_X_CAP_INFO)) != 0;
+}
+
+static void rx_off(void)
+{
+    if (!rx_on) return;
+    rx_on = 0;
+    ble_ll_tmr_stop(&rx_tmr);
+    cmd((uint32_t)RFC_RX_OP << 24);
+    soc_wr(RXC(SOC_X_CAP_ARM), 2);
+    soc_wr(RXC(SOC_X_CAP_CTRL), 0);
+}
+
+static int rx_on_now(void)
+{
+    rx_off();
+    if (!rx_there()) return RFC_R_NO_RX;
+    int reason = rfc_rx_config(img, RFC_LO_MHZ, &rx);
+    if (reason != RFC_OK) return reason;
+    for (unsigned k = 0; k < 8; k++) cmd(rx.words[k]);
+    soc_wr(RXC(SOC_X_CAP_CTRL), 1);
+    soc_wr(RXC(SOC_X_CAP_ARM), 1);
+    rx_on = 1;
+    rfc_stats.rx_on++;
+    ble_ll_tmr_start(&rx_tmr, ble_ll_tmr_get() + ble_ll_tmr_u2t_up(RX_POLL_US));
+    return RFC_OK;
+}
+
+static void rx_tmr_cb(void *arg)
+{
+    (void)arg;
+    ble_ll_event_add(&rx_ev);
+}
+
+static void rx_event(struct ble_npl_event *ev)
+{
+    (void)ev;
+    if (!rx_on) return;
+    uint32_t st = soc_rd(RXC(SOC_X_CAP_STATUS));
+    if ((st & 3u) == 3u) {
+        static uint8_t f[SOC_RXC_BUF_LEN];
+        uint32_t n = SOC_RXC_STATUS_COUNT(st), cap = SOC_X_CAP_INFO_BYTES(soc_rd(RXC(SOC_X_CAP_INFO)));
+        if (n > cap) n = cap;
+        if (n > sizeof f) n = sizeof f;
+        for (uint32_t k = 0; k < n; k += 4) {
+            uint32_t w = soc_rd(RXC(SOC_X_CAP_BUF) + k);
+            memcpy(f + k, &w, n - k < 4 ? n - k : 4);
+        }
+        soc_wr(RXC(SOC_X_CAP_ARM), 1);
+        uint32_t data = rx.variable ? 1u : 0u, len = rx.variable && n ? f[0] : rx.len, tail = rx.crc ? 2u : 0u;
+        if (!(st & 0x10u) || n < data + len + tail) {
+            rfc_stats.rx_cut++;
+        } else {
+            if (tail) {
+                uint16_t c = rfc_crc16(f, data + len, 0xFFFFu);
+                if (f[data + len] != (uint8_t)(c >> 8) || f[data + len + 1] != (uint8_t)c) rfc_stats.rx_crc_bad++;
+            }
+            if (have_msg_peer) {
+                rfc_stats.rx_frames++;
+                reply(&last_msg_peer, RFC_APP_NIC, RFC_NIC_RECV, f + data, len);
+            } else {
+                rfc_stats.rx_no_peer++;
+            }
+        }
+    }
+    ble_ll_tmr_start(&rx_tmr, ble_ll_tmr_get() + ble_ll_tmr_u2t_up(RX_POLL_US));
+}
+
+/* SRX and the other strobes, by RFST or SYS_RFMODE: the state a client polls (MARCSTATE). TX is per XMIT */
+static void strobe(uint8_t v)
+{
+    int reason = v == RFC_ST_SRX ? rx_on_now() : (rx_off(), RFC_OK);
+    if (reason != RFC_OK && reason != RFC_R_NO_RX) {     /* without a receiver SRX reads as RX and hears nothing, as it did */
+        note(reason);
+        event(reason, "RX");
+    }
+    img[RFC_MARCSTATE] = v == RFC_ST_SRX && (reason == RFC_OK || reason == RFC_R_NO_RX) ? RFC_MARC_RX : RFC_MARC_IDLE;
+}
+
 /* ---- the register space --------------------------------------------------------------------------------------- */
 static uint8_t peek1(uint16_t a)
 {
@@ -334,8 +425,7 @@ static void poke1(uint16_t a, uint8_t v)
     }
     switch (a) {
     case RFC_RFST:
-        /* strobes: the state a client polls (MARCSTATE). TX is per XMIT, RX raw mode is not built: SRX reads as RX */
-        img[RFC_MARCSTATE] = v == RFC_ST_SRX ? RFC_MARC_RX : RFC_MARC_IDLE;
+        strobe(v);
         return;
     default: break;                /* anything else in XDATA: not kept, reads 0 */
     }
@@ -386,10 +476,11 @@ static void sys_msg(const struct soc_udp_peer *peer, uint8_t c, const uint8_t *p
         return;
     }
     case RFC_SYS_RFMODE:
-        if (n >= 1) img[RFC_MARCSTATE] = p[0] == RFC_ST_SRX ? RFC_MARC_RX : RFC_MARC_IDLE;
+        if (n >= 1) strobe(p[0]);
         reply(peer, RFC_APP_SYSTEM, c, p, n);
         return;
     case RFC_SYS_RESET:
+        rx_off();
         rfc_image_reset(img);
         reply(peer, RFC_APP_SYSTEM, c, p, n);
         return;
@@ -439,7 +530,7 @@ static void nic_msg(const struct soc_udp_peer *peer, uint8_t c, const uint8_t *p
         return;
     }
     if (c == RFC_NIC_RECV) {
-        return;                     /* no receive path yet: the client's RFrecv times out */
+        return;                     /* nothing to answer: a frame is told when it comes, and the client's RFrecv waits for that */
     }
     reply(peer, RFC_APP_NIC, c, p, n);
 }
@@ -478,4 +569,6 @@ void rfcat_init(void)
     ble_ll_tmr_init(&tmr, tmr_cb, NULL);
     ble_npl_event_init(&tmr_ev, tmr_event, NULL);
     ble_npl_event_init(&res_ev, res_event, NULL);
+    ble_ll_tmr_init(&rx_tmr, rx_tmr_cb, NULL);
+    ble_npl_event_init(&rx_ev, rx_event, NULL);
 }

@@ -32,7 +32,7 @@ static const char *const names[RFC_R_N] = {
     "ok", "carrier not a whole MHz", "carrier outside the LO window", "outside 2400-2483.5 MHz", "symbol rate",
     "deviation", "modulation (no ASK/OOK/4-FSK)", "FEC", "packet format", "length", "too many bytes", "too long on air",
     "CW-like", "repeat", "transmitter busy", "LO away", "no transmit-buffer owner on this SoC", "guard cut",
-    "lost", "empty", "unsupported"};
+    "lost", "empty", "unsupported", "no receiver on this radio", "no sync word"};
 
 const char *rfc_reason_name(int r) { return (r >= 0 && r < RFC_R_N) ? names[r] : "?"; }
 
@@ -103,6 +103,61 @@ static uint8_t rev8(uint8_t v)
     v = (uint8_t)((v & 0xF0u) >> 4 | (v & 0x0Fu) << 4);
     v = (uint8_t)((v & 0xCCu) >> 2 | (v & 0x33u) << 2);
     return (uint8_t)((v & 0xAAu) >> 1 | (v & 0x55u) << 1);
+}
+
+/* ---- receive: the image as the settings of the radio's receiver (rfcat.h has its words) ----------------------------------- */
+static const uint8_t rx_ratio[4] = {RFC_RX_RATIO_0, RFC_RX_RATIO_1, RFC_RX_RATIO_2, RFC_RX_RATIO_3};
+static const uint8_t rx_mid[4] = {RFC_RX_MID_0, RFC_RX_MID_1, RFC_RX_MID_2, RFC_RX_MID_3};
+
+int rfc_rx_config(const uint8_t *img, int32_t lo_mhz, struct rfc_rx *out)
+{
+    memset(out, 0, sizeof *out);
+    uint8_t mdmcfg2 = img[RFC_MDMCFG2], mdmcfg1 = img[RFC_MDMCFG1], pkt0 = img[RFC_PKTCTRL0];
+    unsigned mod = (mdmcfg2 >> 4) & 7u;
+    if (mod != 0 && mod != 1 && mod != 7) return RFC_R_MOD;
+    if (mdmcfg1 & 0x80u) return RFC_R_FEC;
+    if ((pkt0 & 0x30u) || (pkt0 & 0x08u) || (mdmcfg2 & 0x08u)) return RFC_R_FORMAT;       /* [3]: Manchester */
+    unsigned lcfg = pkt0 & 3u;
+    if (lcfg > 1) return RFC_R_LENGTH;
+    /* the carrier, as rfc_build has it, but anywhere in the window */
+    uint32_t freq = (uint32_t)img[RFC_FREQ2] << 16 | (uint32_t)img[RFC_FREQ1] << 8 | img[RFC_FREQ0];
+    uint32_t chanspc = (256u + img[RFC_MDMCFG0]) << (mdmcfg1 & 3u);
+    int64_t fu = (int64_t)freq * 4 + (int64_t)img[RFC_CHANNR] * chanspc + (int64_t)(int8_t)img[RFC_FSCTRL0] * 16;
+    int64_t hz = ((fu * 24000000 + (1 << 17)) >> 18) - (int64_t)lo_mhz * 1000000;
+    if (hz > RFC_WINDOW_MHZ * 1000000 || hz < -RFC_WINDOW_MHZ * 1000000) return RFC_R_WINDOW;
+    out->hz = (int32_t)hz;
+    int64_t num = hz * 4294967296ll;
+    uint32_t inc = (uint32_t)((num + (num < 0 ? -(RFC_RX_SAMPLE_HZ / 2) : RFC_RX_SAMPLE_HZ / 2)) / RFC_RX_SAMPLE_HZ);
+    unsigned rate = 4;
+    uint64_t dbps = ((uint64_t)(256u + img[RFC_MDMCFG3]) << (img[RFC_MDMCFG4] & 15u)) * 24000000u >> 28;
+    for (unsigned k = 0; k < 4; k++) {
+        uint64_t r = rate_bps[k];
+        if (dbps * 100 >= r * 99 && dbps * 100 <= r * 101) rate = k;
+    }
+    if (rate > 3 || rx_ratio[rate] > 15) return RFC_R_RATE;
+    /* the sync word: SYNC1 SYNC0, once (16 bits) or twice (30/32) */
+    unsigned sm = mdmcfg2 & 3u;
+    if (sm == 0) return RFC_R_SYNC;
+    unsigned sbits = sm == 3 ? 32u : 16u;
+    uint8_t b[4] = {img[RFC_SYNC1], img[RFC_SYNC0], img[RFC_SYNC1], img[RFC_SYNC0]};
+    uint32_t sync = 0;
+    for (unsigned k = 0; k < sbits; k++) sync |= (uint32_t)((b[k >> 3] >> (7 - (k & 7))) & 1u) << k;
+    out->crc = (pkt0 >> 2) & 1u;
+    out->variable = lcfg == 1;
+    out->len = img[RFC_PKTLEN];
+    uint32_t most = out->len + (out->variable ? 1u : 0u) + (out->crc ? 2u : 0u);
+    if (most == 0 || (!out->variable && out->len == 0)) return RFC_R_LENGTH;
+    uint32_t op = (uint32_t)RFC_RX_OP << 24;
+    out->words[0] = op | 1u << 20 | (inc & 0xFFFFu);
+    out->words[1] = op | 2u << 20 | (inc >> 16);
+    out->words[2] = op | 3u << 20 | (sync & 0xFFFFu);
+    out->words[3] = op | 4u << 20 | (sync >> 16);
+    out->words[4] = op | 5u << 20 | ((pkt0 & 0x40u) ? 0x108u | 0x00Fu << 9 : 0u);
+    out->words[5] = op | 6u << 20 | most;
+    out->words[6] = op | 7u << 20 | 0xFFu | (out->crc ? 2u : 0u) << 8;
+    out->words[7] = op | 1u | (uint32_t)rx_ratio[rate] << 4 | (uint32_t)RFC_RX_GAIN << 8 | 1u << 11 | (out->variable ? 0u : 1u << 12) |
+                    (uint32_t)rx_mid[rate] << 13 | (sbits == 16 ? 1u << 14 : 0u);
+    return RFC_OK;
 }
 
 int rfc_build(const uint8_t *img, int32_t lo_mhz, const uint8_t *data, uint32_t dlen,

@@ -158,6 +158,42 @@ int main(void)
     r = rfc_build(img, 2440, l0, 4, 0, 0, 0, &f);
     CHECK(r == RFC_OK && f.n == 3, "len0 fixed n %u", f.n);
 
+    /* ---- receive: the receiver's words for the image */
+    struct rfc_rx x;
+    remote_like(img);
+    CHECK(rfc_rx_config(img, 2440, &x) == RFC_R_SYNC, "rx without a sync word");
+    img[RFC_MDMCFG2] = 0x13;          /* GFSK, 30 of 32 sync bits */
+    img[RFC_SYNC1] = 0xD3; img[RFC_SYNC0] = 0x91;
+    img[RFC_PKTCTRL0] = 0x45;         /* whitening, CRC, variable length */
+    img[RFC_PKTLEN] = 60;
+    set_freq(img, 2441.5e6);
+    r = rfc_rx_config(img, 2440, &x);
+    /* 1.5 MHz above the LO at 60 MS/s: 2^32 / 40 = 107374182 a sample (FREQ's step is 366 Hz) */
+    uint32_t inc = (x.words[0] & 0xFFFF) | (x.words[1] & 0xFFFF) << 16;
+    CHECK(r == RFC_OK && x.hz > 1499800 && x.hz < 1500200 && inc > 107374182u - 15000u && inc < 107374182u + 15000u, "rx inc %u hz %d", inc, x.hz);
+    /* D3 91 D3 91, the first bit on air (D3's bit 7) in bit 0: CB 89 CB 89 from the low byte */
+    CHECK((x.words[2] & 0xFFFFF) == 0x89CB && (x.words[3] & 0xFFFFF) == 0x89CB, "rx sync %x %x", x.words[2], x.words[3]);
+    CHECK((x.words[4] & 0xFFFFF) == (0x108u | 0x00Fu << 9) && (x.words[5] & 0xFFFFF) == 63 && (x.words[6] & 0xFFFFF) == 0x2FF, "rx framing");
+    /* on, ratio code 6 (2 MS/s), a byte's bit 7 first, variable, midpoints (1 Mbit/s) */
+    CHECK(x.words[7] == ((uint32_t)RFC_RX_OP << 24 | 1u | 6u << 4 | 1u << 11 | 1u << 13) && x.variable && x.crc, "rx control %x", x.words[7]);
+    for (int k = 0; k < 8; k++) CHECK(x.words[k] >> 24 == RFC_RX_OP && ((x.words[k] >> 20) & 15) == (unsigned)((k + 1) & 7), "rx word %d", k);
+    img[RFC_MDMCFG2] = 0x12;          /* 16 sync bits */
+    img[RFC_PKTCTRL0] = 0x00;         /* fixed, no CRC, no whitening */
+    img[RFC_MDMCFG4] = 0x0D;          /* 250 kbit/s (DRATE_E 13, M 85: 249.8 k) */
+    set_freq(img, 2415e6);
+    r = rfc_rx_config(img, 2440, &x);
+    CHECK(r == RFC_OK && (x.words[2] & 0xFFFFF) == 0x89CB && (x.words[3] & 0xFFFFF) == 0 && !x.variable && !x.crc && x.len == 60, "rx 16-bit sync");
+    CHECK((x.words[7] & 0xFFFFF) == (1u | 10u << 4 | 1u << 11 | 1u << 12 | 1u << 14) && (x.words[4] & 0xFFFFF) == 0 && (x.words[5] & 0xFFFFF) == 60, "rx fixed %x", x.words[7]);
+    inc = (x.words[0] & 0xFFFF) | (x.words[1] & 0xFFFF) << 16;
+    CHECK(x.hz < -24999000 && x.hz > -25001000 && (int32_t)inc < 0, "rx below the LO %d", x.hz);
+    set_freq(img, 2470e6);
+    CHECK(rfc_rx_config(img, 2440, &x) == RFC_R_WINDOW, "rx window");
+    set_freq(img, 2415e6);
+    img[RFC_MDMCFG4] = 0x0A;          /* 31 kbit/s */
+    CHECK(rfc_rx_config(img, 2440, &x) == RFC_R_RATE, "rx rate");
+    img[RFC_MDMCFG4] = 0x0D; img[RFC_MDMCFG2] = 0x32;   /* ASK/OOK */
+    CHECK(rfc_rx_config(img, 2440, &x) == RFC_R_MOD, "rx modulation");
+
     printf("%s (%d failures)\n", fails ? "FAIL" : "ALL PASS", fails);
     return fails != 0;
 }

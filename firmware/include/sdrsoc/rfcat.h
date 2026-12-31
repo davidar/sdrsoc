@@ -96,6 +96,8 @@ enum rfc_reason {
     RFC_R_LOST,          /* the transmitter never went idle after the frame */
     RFC_R_EMPTY,         /* nothing to send */
     RFC_R_UNSUPPORTED,   /* a command this endpoint does not implement */
+    RFC_R_NO_RX,         /* this radio has no receiver for it (no capture RFC_RX_CAPTURE) */
+    RFC_R_SYNC,          /* receive without a sync word: nothing to find a frame by */
     RFC_R_N
 };
 
@@ -132,6 +134,24 @@ int rfc_build(const uint8_t *img, int32_t lo_mhz, const uint8_t *data, uint32_t 
               uint32_t len, uint32_t repeat, uint32_t offset, struct rfc_frame *out);
 uint16_t rfc_crc16(const uint8_t *p, uint32_t n, uint16_t crc);   /* x16 + x15 + x2 + 1, MSB first (DN502) */
 void rfc_pn9(uint8_t *p, uint32_t n);                             /* XOR with the PN9 sequence from all ones (DN509) */
+/* The receiver's settings for the image: the radio's command words, to send in this order (the last switches it on), and what the
+ * endpoint must know of the frames it gets. RFC_OK or the reason it cannot hear this (RFC_R_...); the carrier may be anywhere in
+ * the window. The words (opcode [31:24], field [23:20], value [19:0]):
+ *   1, 2  phase increment [15:0], [31:16]: (carrier - LO) / SAMPLE_HZ turns a sample, as a fraction of 2^32, taken out
+ *   3, 4  the sync word, [15:0] and [31:16], bit k = the k-th on air
+ *   5     whitening: [8:0] mask, [17:9] seed of a right-shifting LFSR (PN9: 0x108, 0x00F), 0 = none
+ *   6     [9:0] bytes of a fixed frame, or the most of a variable one; [13:10] where the length byte is
+ *   7     [7:0] the length byte's mask, [15:8] bytes after those it counts
+ *   0     [0] on, [7:4] ratio code, [10:8] gain code, [11] a byte's bit 7 first, [12] fixed length, [13] midpoints,
+ *         [14] the sync word has 16 bits */
+struct rfc_rx {
+    uint32_t words[8];
+    uint8_t variable;                 /* the first byte is the length of what follows it */
+    uint8_t crc;                      /* two CRC bytes end the frame */
+    uint16_t len;                     /* fixed: the data bytes */
+    int32_t hz;                       /* the carrier from the LO */
+};
+int rfc_rx_config(const uint8_t *img, int32_t lo_mhz, struct rfc_rx *out);
 const char *rfc_reason_name(int r);
 void rfc_image_reset(uint8_t *img);                               /* SWRS055G 13.18 reset values (+ PARTNUM, MARCSTATE) */
 
@@ -139,6 +159,9 @@ void rfc_image_reset(uint8_t *img);                               /* SWRS055G 13
 struct rfc_stats {
     uint32_t msgs, bad_msgs, replies, xmit, sent, refused, pdus, busy_retries, guard, lost, events;
     uint32_t reasons[RFC_R_N];
+    uint32_t rx_on, rx_frames, rx_crc_bad, rx_cut, rx_no_peer;   /* receive: switched on, frames told to the client, of them with a
+                                                                    wrong CRC, frames cut at the longest length (not told), and frames
+                                                                    with nobody to tell */
 };
 extern struct rfc_stats rfc_stats;
 void rfcat_init(void);

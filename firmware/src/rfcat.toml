@@ -11,3 +11,16 @@ RUN_US = 160                    # a frame that holds one frequency for longer, i
 # A frame whose deviation code is below the floor for its rate: modulation index (2 x deviation / symbol rate) under 0.25. A step of the
 # code is 250/64 kHz. By the rate code of the radio's raw transmit command: 1 Mbit/s, 2 Mbit/s, 500 kbit/s, 250 kbit/s
 DEV_MIN = [32, 64, 16, 8]
+
+# The radio's GFSK receiver with run-time framing, if it has one (rfcat_bits.c rfc_rx_config has its command words): a down-converter
+# of SAMPLE_HZ / ratio, four samples a symbol into the receiver, or two with its midpoints between them. The firmware hears its frames
+# through the SoC's capture number CAPTURE (X_SYS_CAPTURES says whether there is one).
+[rx]
+OP = 0x63                       # the opcode of its words
+CAPTURE = 1
+SAMPLE_HZ = 60000000
+# by the rate code of the transmit command (1 Mbit/s, 2 Mbit/s, 500 kbit/s, 250 kbit/s): the down-converter's ratio code, 255 where
+# it has none, and whether the midpoints are on
+RATIO = [6, 255, 6, 10]
+MID = [1, 0, 0, 0]
+GAIN = 0                        # the down-converter's gain code
