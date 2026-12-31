@@ -269,6 +269,47 @@ def test_ot_rcp_firmware_takes_the_sof_latency_from_flags2():
     assert got["chan"] - got["zfold"] in (4, 5), got
 
 
+def test_ot_rcp_firmware_acknowledges_from_the_receive_interrupt():
+    """A SWACK=1 firmware on a radio that shows the Thread block: a 2006 data frame with AR for our short address is
+    answered by the receive interrupt through the timed transmitter (CLEAR, the PHR and the 3 bytes, the slot, the
+    time), armed for 192 us after the frame's last symbol as counted from the SOF stamp, and the frame is forwarded
+    with "acknowledged with Frame Pending" (the source-match table is off). Prints how long after the EOF the core
+    had armed it: on air that has to be under 192 us."""
+    fw = firmware("SDRSOC_OTRCP_SWACK_FW")
+    sp = lambda tid, *b: hdlc.frame(bytes([0x80 | tid, *b]))
+    t0, step = 200000, 30000
+    reqs = [sp(1, 0x03, 0x20, 0x01),                    # PHY_ENABLED
+            sp(2, 0x03, 0x36, 0x34, 0x12),              # MAC_15_4_PANID 0x1234
+            sp(3, 0x03, 0x35, 0x21, 0x43),              # MAC_15_4_SADDR 0x4321
+            sp(4, 0x03, 0x21, 11),                      # PHY_CHAN 11 (slot 0)
+            sp(5, 0x03, 0x37, 0x01)]                    # MAC_RAW_STREAM_ENABLED
+    psdu = struct.pack("<HBHHH", 0x8861, 33, 0x1234, 0x4321, 0x5400) + bytes(20)
+    psdu += hdlc.psdu_fcs(psdu)
+    t_sof = t0 + step * (len(reqs) + 1)
+    stim = B.frame(t_sof, 0, psdu, rssi=60, ar=True)
+    t_eof = stim[-1][0]
+    for k, q in enumerate(reqs):
+        stim += B.req(t0 + step * k, q)
+    r = B.run(stim, t_sof + 120000, firmware=fw, zthread=True)
+    zt = [(c, w) for c, w in r["cmds"] if w >> 24 in (0x58, 0x59, 0x5A) and c > t_sof]
+    ops = [w >> 24 for _c, w in zt]
+    assert ops == [0x5A, 0x58, 0x58, 0x5A, 0x59], [hex(w) for _c, w in zt]
+    assert zt[0][1] & 0x20000 and zt[3][1] & 0x30F == 0, [hex(w) for _c, w in zt]      # CLEAR; slot 0, no CCA, no ACK wait
+    sent = b"".join(struct.pack("<I", w)[:3] for _c, w in zt[1:3])
+    assert sent[:4] == bytes([5, 0x12, 0x00, 33]), sent.hex()                          # PHR, FC with Frame Pending, seq
+    # the time: SOF stamp (the bench's sample count, a stamp every second clock) - the latency, PHR + PSDU, 192 us, the
+    # transmitter's own latency; the bench's count starts a few clocks after its clock 0
+    want = t_sof // 2 - F.SOF_LATENCY_CHAN + (len(psdu) + 1) * 1920 + 192 * 60 - 6
+    got = zt[4][1] & 0xFFFFFF
+    assert -8 <= got - want <= 0, (got, want)
+    frames = [f for d in B.replies(r) for f in hdlc.unframe(d)]
+    raw = [f for f in frames if len(f) > 3 and f[1] == 0x06 and f[2] == 0x71]
+    assert len(raw) == 1 and psdu in raw[0], frames
+    k = raw[0].index(psdu) + len(psdu)
+    assert struct.unpack_from("<H", raw[0], k + 2)[0] & 0x10, raw[0].hex()             # SPINEL_MD_FLAG_ACKED_FP
+    print("armed %d clocks = %.1f us after the EOF" % (zt[4][0] - t_eof, (zt[4][0] - t_eof) / 120))
+
+
 PAINT = 0xA5C3_5A3C
 
 

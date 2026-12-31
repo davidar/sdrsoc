@@ -18,6 +18,8 @@ BUILD = REPO / "gateware" / "build"
 # variable -> (default place under firmware/, how to build it there)
 FIRMWARE = {
     "SDRSOC_OTRCP_FW": ("build/rv32-ot/nimble-otrcp.bin", "make -C firmware otrcp-libs rv32-otrcp"),
+    "SDRSOC_OTRCP_SWACK_FW": ("build/swack/rv32-ot/nimble-otrcp.bin", "make -C firmware otrcp-libs rv32-otrcp "
+                              "OUT=$PWD/firmware/build/swack SWACK=1"),
     "SDRSOC_JOINT_FW": ("build/full/rv32-ot/nimble-otrcp.bin", "make -C firmware otrcp-libs rv32-otrcp OUT=$PWD/firmware/build/full "
                         "CORESTAT=1 MBOX_CHUNK=16 STAGE=2 PLAIN_FIT=1 TX_FIT=\"25 450\""),
 }

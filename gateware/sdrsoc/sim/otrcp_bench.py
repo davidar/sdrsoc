@@ -24,8 +24,8 @@ KINDS = dict(cmd=1, sof=2, byte=3, eof=4, energy=5, mac=6, ack=7, state=8, rxgai
 
 
 class OtrSoc(Elaboratable):
-    def __init__(self, firmware):
-        self.soc = Soc(firmware, radio=FIRMWARE_RADIO, otrcp=True, trng="model")
+    def __init__(self, firmware, zthread=False):
+        self.soc = Soc(firmware, radio=FIRMWARE_RADIO, otrcp=True, zthread=zthread, trng="model")
         s = self.soc
         self.zd = Signal(8 * NZ, name="zd"); self.zr = Signal(8 * NZ, name="zr"); self.ze = Signal(8 * NZ, name="ze")
         self.ports = [s.host_cmd, s.host_stb, s.host_ready, s.cmd_out, s.cmd_out_stb, s.word, s.valid,
@@ -99,8 +99,8 @@ endmodule
 
 
 @functools.cache
-def build(firmware):
-    top = OtrSoc(firmware)
+def build(firmware, zthread=False):
+    top = OtrSoc(firmware, zthread)
     with lock(BUILD / "otrcp"):
         tb = BUILD / "otrcp" / "tb.v"
         if not tb.exists() or tb.read_text() != TB: tb.write_text(TB)
@@ -114,11 +114,12 @@ def stim_line(at, kind, slot=0, data=0):
 START = 20                     # the host's op_control run word (after reset, as on hardware)
 
 
-def run(stim, cycles, firmware=None, dump=False):
+def run(stim, cycles, firmware=None, dump=False, zthread=False):
     """stim: [(clock, kind, slot, data)], at most one entry per clock (applied in clock order). firmware: the RAM
     image (default the stub). dump: also return the RAM's
-    words at the end (`ram`, a list)."""
-    exe = build(firmware or programs.build("otrcp_stub"))
+    words at the end (`ram`, a list). zthread: X_OTR_CAPS shows the Thread block (the bench has none: its command
+    words come out with the rest)."""
+    exe = build(firmware or programs.build("otrcp_stub"), zthread)
     stim = sorted([(START, "cmd", 0, word(FIRMWARE_RADIO.op_control, 1))] + list(stim), key=lambda e: e[0])
     with tempfile.TemporaryDirectory(prefix="otrcp-") as w:
         w = Path(w)
