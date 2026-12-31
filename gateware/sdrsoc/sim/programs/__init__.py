@@ -13,7 +13,7 @@ FW = REPO / "firmware"; DRV = FW / "ble/driver/src"
 GEN = BUILD / "programs/gen"
 INC = [HERE, GEN, FW / "include", FW / "otrcp/include", DRV]
 CCM = [DRV / "ccm_hw.c", DRV / "ble_ccm.c"]
-PROGRAMS = {"hello": [], "irqlat": [], "selftest": [], "trngdump": [], "otrcp_stub": [], "ccmtime": CCM, "ccmport": CCM}
+PROGRAMS = {"hello": [], "irqlat": [], "selftest": [], "captures": [], "trngdump": [], "otrcp_stub": [], "ccmtime": CCM, "ccmport": CCM}
 FLAGS = ["-march=rv32imac_zicsr", "-mabi=ilp32", "-Os", "-ffreestanding", "-nostdlib", "-Wall", "-Wextra", "-specs=picolibc.specs",
          "-nostartfiles", "-DSOC_AES_HW", *(f"-D{n}={getattr(F, n)}u" for n in ("OP_PUSH", "OP_PUSH3", "OP_GO", "SRC_MAC"))]
 

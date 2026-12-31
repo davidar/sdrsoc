@@ -74,6 +74,25 @@
    SOC_RXC_BUF             R: 264 bytes: PDU header, length, payload [, MIC], as dewhitened bytes */
 #define SOC_RXC_BUF_LEN     264
 
+/* ---- The radio's other captures: one for each receiver, or group of receivers, that the radio lists besides the BLE positions.
+ * SOC_X_SYS_CAPTURES says how many there are (0 on a radio without any). Capture k, 1 up, has the registers of the BLE capture
+ * at SOC_X_CAP(k, SOC_X_CAP_...), and works the same way, but for its interrupt: SOC_X_IRQ_CAP is up while any of them that is
+ * enabled is done, and comes down when it is armed again or stopped. Which capture hears what is the radio's to say. -------------- */
+/* SOC_X_SYS_CAPTURES      R: [3:0] how many
+     SOC_X_IRQ_CAP         level: an enabled capture is done
+   SOC_X_CAP_CTRL          RW: [0] enable, [12:8] position, [16] windowed
+   SOC_X_CAP_OPEN          RW: [23:0] stamp
+   SOC_X_CAP_CLOSE         RW: [23:0] stamp
+   SOC_X_CAP_ARM           W: [0] arm, [1] disarm
+   SOC_X_CAP_STATUS        R: as SOC_RXC_STATUS (SOC_RXC_STATUS_COUNT gives the bytes); [4] is what the receiver said at the end
+   SOC_X_CAP_SOF           R: [23:0] stamp
+   SOC_X_CAP_EOF           R: [23:0] stamp
+   SOC_X_CAP_RSSI          R: [15:0] the receiver's code
+   SOC_X_CAP_INFO          R: [5:0] positions, [17:8] bytes the buffer holds, [27:24] kind (0: a frame at a time); 0: no such capture
+   SOC_X_CAP_BUF           R: the frame's bytes */
+#define SOC_X_CAP(k, reg)   ((reg) + 0x800u * ((k) - 1))
+#define SOC_X_CAP_INFO_BYTES(info) (((info) >> 8) & 0x3FFu)
+
 /* ---- BleTimedTx results (source 55 kind 3 + kind 2 word pairs, taken off the packet stream into a FIFO) ------ */
 /* SOC_TXR_POP             R: [31] valid, [23:16] status (SOC_ST_*), [15:8] arm seq; pops
    SOC_TXR_T               R: [23:0] T of the popped result */

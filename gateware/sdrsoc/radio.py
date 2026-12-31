@@ -12,6 +12,29 @@ the radio's own stay outside: they are the radio's side of the port.
 from dataclasses import dataclass, fields
 
 
+CAPTURE_KINDS = ("frame",)         # "frame": one frame at a time into a buffer the CPU reads, then armed again
+CAPTURES_MAX = 8                   # IO pages 10-13 hold them, two a page
+CAPTURE_BUF_MAX = 508              # bytes: the count has 9 bits and the buffer is whole words
+
+
+@dataclass(frozen=True, kw_only=True)
+class CapturePort:
+    """One more receive capture, for receivers that are not BLE positions: the radio lists what it has, Soc builds a capture for each
+    (Soc.captures[name] holds its inputs) and the firmware finds them by index, 1 up, in the order given (X_SYS_CAPTURES counts them)."""
+    name: str                        # of the ports: cap_<name>_sof ...
+    positions: int                   # receivers it chooses among (1-32)
+    buf_len: int = 264               # bytes of a frame it holds
+    kind: str = "frame"
+
+    def __post_init__(self):
+        def need(ok, what):
+            if not ok: raise ValueError("CapturePort: " + what)
+        need(self.name.isidentifier() and self.name == self.name.lower(), "name: a lower-case identifier")
+        need(1 <= self.positions <= 32, "1-32 positions")
+        need(4 <= self.buf_len <= CAPTURE_BUF_MAX and self.buf_len % 4 == 0, "buf_len: whole words, %d bytes at most" % CAPTURE_BUF_MAX)
+        need(self.kind in CAPTURE_KINDS, "kind: one of %s" % (CAPTURE_KINDS,))
+
+
 @dataclass(frozen=True, kw_only=True)
 class RadioPort:
     # ---- time
@@ -20,6 +43,7 @@ class RadioPort:
     # ---- receivers
     ble_positions: int               # rx_sof / rx_stb / ... (0-32: SOC_RXC_CTRL's slot field has 5 bits)
     zigbee_slots: int                # 802.15.4: z_sof / ... with Soc(otrcp=True) (1-12: three energy words of four)
+    captures: tuple = ()             # CapturePorts: more captures than the BLE one, for any other receivers (none: nothing is built)
     # ---- opcodes of the host's words to the SoC itself
     op_mailbox: int                  # a byte for the CPU's mailbox
     op_control: int                  # run / hold, status report
@@ -58,6 +82,9 @@ class RadioPort:
         need(self.clocks_per_us > 1, "clocks_per_us must be at least 2")
         need(0 <= self.ble_positions <= 32, "0-32 BLE positions")
         need(1 <= self.zigbee_slots <= 12, "1-12 802.15.4 slots")
+        need(all(isinstance(c, CapturePort) for c in self.captures), "captures: CapturePorts")
+        need(len(self.captures) <= CAPTURES_MAX, "%d captures at most" % CAPTURES_MAX)
+        need(len({c.name for c in self.captures}) == len(self.captures), "two captures have one name")
         own = self.host_ops
         radio = (*self.exclusive_ops, *self.buffer_ops, *self.guard_ops, self.guard_config_op, *(o for r in self.guard_op_ranges for o in r))
         need(all(0 <= o <= 0xFF for o in own + radio), "opcodes have 8 bits")

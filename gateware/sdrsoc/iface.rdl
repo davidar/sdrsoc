@@ -61,8 +61,9 @@ addrmap sdrsoc {
             field { desc = "the Spinel mailbox to the host is less than half full"; } X_IRQ_SMBX_TX[19:19];
             field { desc = "edge: the LO-away bit changed"; } X_IRQ_OTR_LO[20:20];
             field { desc = "edge: the core lost the transmit buffer"; } X_IRQ_OTR_LAPSE[21:21];
+            field { desc = "with RadioPort.captures: one of them is done (a frame, or its window closed) and enabled"; } X_IRQ_CAP[22:22];
         } IRQ_PEND @0x00;
-        reg { desc = "Which of them interrupt the core. Bits 16-21 with otrcp=True only."; field { sw=rw; hw=r; } enable[21:0] = 0; } IRQ_EN @0x04;
+        reg { desc = "Which of them interrupt the core. Bits 16-21 with otrcp=True only, bit 22 with captures only."; field { sw=rw; hw=r; } enable[22:0] = 0; } IRQ_EN @0x04;
         reg { desc = "A one clears a latched edge."; field { sw=w; hw=r; } clear[21:0]; } IRQ_ACK @0x08;
         reg { desc = "Which SoC this is. A historical value."; field { hw=na; } value[31:0] = 0x6D675343; } SYS_ID @0x10;
         reg { field { sw=rw; hw=r; } value[31:0] = 0; } SYS_SCRATCH @0x14;
@@ -79,6 +80,9 @@ addrmap sdrsoc {
             field { sw=rw; hw=r; desc = "read: one toggle per index"; } feed[3:0];
             field { hw=na; } present[8:8] = 1;
         } X_SYS_WDT_FEED @0x30;
+        reg { desc = "How many captures the radio has besides the BLE one (RadioPort.captures); 0 without any.";
+            field { hw=na; } count[3:0];
+        } X_SYS_CAPTURES @0x34;
     } sys @0x80000000;
 
     addrmap {
@@ -131,6 +135,32 @@ addrmap sdrsoc {
         reg { desc = "The receiver's signal strength code"; field {} code[15:0]; } RXC_RSSI @0x1C;
         reg { desc = "Header, length, payload, as dewhitened bytes; 264 at most"; field {} bytes[31:0]; } RXC_BUF[66] @0x400;
     } rxc @0x80004000;
+
+    addrmap {
+        desc = "The radio's other captures (RadioPort.captures), each as the BLE one: these are the registers of capture 1; capture k is 0x800 * (k - 1) above";
+        window_size = 0x4000; bad_write = "ignored"; bad_read = "zero";
+        default sw = r; default hw = w;
+        reg { field { sw=rw; hw=r; desc = "also: X_IRQ_CAP is up while this capture is done"; } enable[0:0] = 0;
+            field { sw=rw; hw=r; desc = "the receiver's position"; } slot[12:8] = 0;
+            field { sw=rw; hw=r; } windowed[16:16] = 0; } X_CAP_CTRL @0x00;
+        reg { field { sw=rw; hw=r; } stamp[23:0] = 0; } X_CAP_OPEN @0x04;
+        reg { field { sw=rw; hw=r; } stamp[23:0] = 0; } X_CAP_CLOSE @0x08;
+        reg { field { sw=w; hw=r; } arm[0:0]; field { sw=w; hw=r; } disarm[1:1]; } X_CAP_ARM @0x0C;
+        reg { field { desc = "0 idle, 1 armed, 2 receiving, 3 done"; } state[1:0];
+            field { desc = "bit 8 of the byte count"; } count_hi[3:3];
+            field { desc = "the receiver's own verdict at the frame's end"; } crc_ok[4:4];
+            field { desc = "the window closed without a frame"; } wfr[5:5];
+            field { desc = "bytes in X_CAP_BUF, bits 7:0"; } count[15:8];
+            field { counter; kind = kind_e::normal; why = "frames that ended while the capture was not armed"; } dropped[31:16]; } X_CAP_STATUS @0x10;
+        reg { field {} stamp[23:0]; } X_CAP_SOF @0x14;
+        reg { field {} stamp[23:0]; } X_CAP_EOF @0x18;
+        reg { field {} code[15:0]; } X_CAP_RSSI @0x1C;
+        reg { desc = "What this capture is; 0 where there is none";
+            field { hw=na; desc = "receivers it chooses among"; } positions[5:0];
+            field { hw=na; desc = "bytes its buffer holds"; } bytes[17:8];
+            field { hw=na; desc = "0: one frame at a time"; } kind[27:24]; } X_CAP_INFO @0x20;
+        reg { desc = "The frame's bytes as its receiver gave them; X_CAP_INFO says how many fit"; field {} bytes[31:0]; } X_CAP_BUF[127] @0x400;
+    } cap @0x8000A000;
 
     addrmap {
         desc = "Results of timed BLE transmissions"; window_size = 0x1000; bad_write = "ignored"; bad_read = "zero";

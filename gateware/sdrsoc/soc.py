@@ -34,7 +34,8 @@ from amaranth.lib.fifo import SyncFIFOBuffered, SyncFIFO
 from pathlib import Path
 
 from . import cores, iface
-from .radio import RadioPort
+from types import SimpleNamespace
+from .radio import CAPTURE_BUF_MAX, CAPTURE_KINDS, CAPTURES_MAX, RadioPort
 
 KIND_DATA, KIND_EOP, KIND_REPORT = 1, 2, 3
 REP_STATUS, REP_DBG_LO, REP_DBG_HI = 0, 1, 2
@@ -54,7 +55,7 @@ NET_PAGE = iface.page("net")                     # Soc(net=True): the external I
 RAM_BASE, IO_BASE = 0x0000_0000, iface.IO_BASE
 # Offsets from IO_BASE, from iface.rdl. regs.h has the SOC_* names as they are, and those X_* that the firmware uses as SOC_X_*. IO page 9
 # is otrcp_regs.MAP.
-MAP = iface.offsets("sys", "tmr", "mbx", "cmd", "rxc", "txr", "rng", "aes", "net")
+MAP = iface.offsets("sys", "tmr", "mbx", "cmd", "rxc", "txr", "rng", "aes", "net", "cap")
 # SOC_IRQ_* bits (regs.h) and this SoC's extras
 IRQ_RX_HDR, IRQ_RX_END, IRQ_RX_WFR, IRQ_TX_RES, IRQ_MBOX_RX, IRQ_MBOX_TX = (
     iface.IRQ["IRQ_" + n] for n in ("RX_HDR", "RX_END", "RX_WFR", "TX_RES", "MBOX_RX", "MBOX_TX"))
@@ -63,6 +64,12 @@ X_IRQ_NET_RX = iface.IRQ["X_IRQ_NET_RX"]         # level: the network block has 
 X_IRQ_GENERIC0 = iface.IRQ["X_IRQ_GENERIC"]      # the first of 8: Soc.irq lines, rising edges latched (W1C by IRQ_ACK)
 LATCHED = (1 << IRQ_RX_HDR) | (1 << IRQ_RX_END) | (1 << IRQ_RX_WFR) | (0xFF << X_IRQ_GENERIC0)
 RXC_BUF_LEN = 4 * iface.REG["RXC_BUF"].n
+# a capture's registers from its CTRL: the BLE one's (SOC_RXC_*) and, CAP_STEP apart, the radio's others (X_CAP_*), which add INFO
+CAP_REG = {n: MAP["X_CAP_" + n] - MAP["X_CAP_CTRL"] for n in ("CTRL", "OPEN", "CLOSE", "ARM", "STATUS", "SOF", "EOF", "RSSI", "INFO", "BUF")}
+assert all(MAP["SOC_RXC_" + n] - MAP["SOC_RXC_CTRL"] == o for n, o in CAP_REG.items() if n != "INFO")
+CAP_STEP = 0x800
+assert 4 * iface.REG["X_CAP_BUF"].n == CAPTURE_BUF_MAX and CAP_REG["BUF"] + CAPTURE_BUF_MAX <= CAP_STEP
+assert MAP["X_CAP_CTRL"] + CAP_STEP * CAPTURES_MAX == MAP["X_CAP_CTRL"] + iface.MAP.windows["cap"].size
 # X_SYS_STATUS bits (driven by the radio): [0] the BLE TX scale is present (BLE_SET [21:16] = attenuation in dB). The firmware reads it before believing its own attenuation.
 X_SYS_STATUS_BLE_TXSCALE = iface.bits("X_SYS_STATUS", "ble_txscale")
 # [1] the timed BLE transmitter's bank takes a whole 257-byte frame and every arm command empties it (without the bit:
@@ -202,6 +209,8 @@ class Soc(Elaboratable):
       now (24), now_stb    In   the radio's sample stamp and its input strobe (one per sample)
       adc_lsb              In   not used (it was noise for the RNG)
       rx_sof/rx_stb/rx_data/rx_eof/rx_crc/rx_rssi  In  per BLE position (radio.ble_positions of them), for the RX capture
+      captures[name].sof/stb/data/eof/crc/rssi     In  the same for each CapturePort of radio.captures, which gets a capture of its
+                           own (ports cap_<name>_sof ...; registers X_CAP_* of capture 1 up, X_SYS_CAPTURES, X_IRQ_CAP)
       ll_word/ll_stb       In   the radio's packet words as they leave it, for the TX-result FIFO (radio.src_ble_result)
       irq (8), status (32) In; gpio_out (32) Out
       word (32) / valid Out, ready In: the SoC's packet words, for the lowest-priority slot of the radio's output
@@ -254,6 +263,11 @@ class Soc(Elaboratable):
         self.rx_sof = Signal(nble); self.rx_stb = Signal(nble); self.rx_eof = Signal(nble); self.rx_crc = Signal(nble)
         self.rx_data = [Signal(8, name=f"rx_data{k}") for k in range(nble)]
         self.rx_rssi = [Signal(16, name=f"rx_rssi{k}") for k in range(nble)]
+        self.captures = {c.name: SimpleNamespace(                    # In: as rx_*, for each of radio.captures
+            sof=Signal(c.positions, name=f"cap_{c.name}_sof"), stb=Signal(c.positions, name=f"cap_{c.name}_stb"),
+            eof=Signal(c.positions, name=f"cap_{c.name}_eof"), crc=Signal(c.positions, name=f"cap_{c.name}_crc"),
+            data=[Signal(8, name=f"cap_{c.name}_data{k}") for k in range(c.positions)],
+            rssi=[Signal(16, name=f"cap_{c.name}_rssi{k}") for k in range(c.positions)]) for c in radio.captures}
         self.ll_word = Signal(32); self.ll_stb = Signal()
         self.irq = Signal(8); self.status = Signal(32); self.gpio_out = Signal(32)
         self.word = Signal(32); self.valid = Signal(); self.ready = Signal()
@@ -305,7 +319,8 @@ class Soc(Elaboratable):
 
     def ports(self):
         return [self.host_cmd, self.host_stb, self.host_ready, self.host_lost, self.cmd_out, self.cmd_out_stb, self.now, self.now_stb, self.adc_lsb,
-                self.rx_sof, self.rx_stb, self.rx_eof, self.rx_crc, *self.rx_data, *self.rx_rssi, self.ll_word,
+                self.rx_sof, self.rx_stb, self.rx_eof, self.rx_crc, *self.rx_data, *self.rx_rssi,
+                *(s for x in self.captures.values() for s in (x.sof, x.stb, x.eof, x.crc, *x.data, *x.rssi)), self.ll_word,
                 self.ll_stb, self.irq, self.status, self.gpio_out, self.word, self.valid, self.ready, self.run,
                 self.halted] + (self.xio_ports() if self.net else []) + (self.xb_ports() if self.eb else []) \
             + (self.otr_ports() if self.otrcp else []) + ([self.wdt_feed] if self.wdt_feed_on else [])
@@ -463,59 +478,83 @@ class Soc(Elaboratable):
         cmd_wr = wr & at("SOC_CMD")
         m.d.comb += [cmdf.w_data.eq(wdat), cmdf.w_en.eq(cmd_wr & cmdf.w_rdy)]
 
-        # ---- RX capture: one BLE position's frame into a 264-byte buffer ---------------------------------------
-        n = P.ble_positions
-        rxc_en = Signal(); rxc_slot = Signal(5); rxc_win = Signal(); rxc_open = Signal(24); rxc_close = Signal(24)
-        with m.If(wr & at("SOC_RXC_CTRL")):
-            m.d.soc += [rxc_en.eq(wdat[0]), rxc_slot.eq(wdat[8:13]), rxc_win.eq(wdat[16])]
-        with m.If(wr & at("SOC_RXC_OPEN")): m.d.soc += rxc_open.eq(wdat[0:24])
-        with m.If(wr & at("SOC_RXC_CLOSE")): m.d.soc += rxc_close.eq(wdat[0:24])
-        # the selected position's signals, registered (one clock behind the receiver; stamps taken here too)
-        s_sof = Signal(); s_stb = Signal(); s_eof = Signal(); s_crc = Signal(); s_data = Signal(8); s_rssi = Signal(16)
-        sel = rxc_slot
-        m.d.sync += [s_sof.eq(Array(self.rx_sof)[sel] if n else 0), s_stb.eq(Array(self.rx_stb)[sel] if n else 0),
-                     s_eof.eq(Array(self.rx_eof)[sel] if n else 0), s_crc.eq(Array(self.rx_crc)[sel] if n else 0),
-                     s_data.eq(Array(self.rx_data)[sel] if n else 0), s_rssi.eq(Array(self.rx_rssi)[sel] if n else 0)]
-        IDLE, ARMED, RECV, DONE = 0, 1, 2, 3
-        rxc_state = Signal(2); rxc_crc = Signal(); rxc_wfr = Signal(); rxc_cnt = Signal(9); rxc_drop = Signal(16)
-        rxc_sof_t = Signal(24); rxc_eof_t = Signal(24); rxc_rssi = Signal(16)
-        set_hdr = Signal(); set_end = Signal(); set_wfr = Signal()
-        m.submodules.rxbuf = rxbuf = memory.Memory(shape=32, depth=(RXC_BUF_LEN + 3) // 4, init=[])
-        bw = rxbuf.write_port(granularity=8); br = rxbuf.read_port()
-        m.d.comb += [bw.addr.eq(rxc_cnt[2:]), bw.data.eq(Cat(s_data, s_data, s_data, s_data))]
-        now_d = Signal(24)                        # `now` aligned with the registered receiver signals
-        m.d.sync += now_d.eq(self.now)
-        in_win = Signal()
-        m.d.comb += in_win.eq(((now_d - rxc_open)[:24] < (rxc_close - rxc_open)[:24]))
-        arm = wr & at("SOC_RXC_ARM")
-        with m.If(arm & wdat[1]):
-            m.d.soc += rxc_state.eq(IDLE)
-        with m.Elif(arm & wdat[0]):
-            m.d.soc += [rxc_state.eq(ARMED), rxc_cnt.eq(0), rxc_crc.eq(0), rxc_wfr.eq(0)]
-        with m.Elif(rxc_en):
-            with m.Switch(rxc_state):
-                with m.Case(ARMED):
-                    with m.If(s_sof & (~rxc_win | in_win)):
-                        m.d.soc += [rxc_state.eq(RECV), rxc_sof_t.eq(now_d), rxc_rssi.eq(s_rssi), rxc_cnt.eq(0)]
-                    with m.Elif(rxc_win & (now_d == rxc_close)):
-                        m.d.soc += [rxc_state.eq(DONE), rxc_wfr.eq(1)]
-                        m.d.comb += set_wfr.eq(1)
-                    with m.If(s_eof):
-                        m.d.soc += rxc_drop.eq(rxc_drop + 1)
-                with m.Case(RECV):
-                    with m.If(s_stb & (rxc_cnt < RXC_BUF_LEN)):
-                        m.d.comb += bw.en.eq(1 << rxc_cnt[:2])
-                        m.d.soc += rxc_cnt.eq(rxc_cnt + 1)
-                        m.d.comb += set_hdr.eq(rxc_cnt == 1)
-                    with m.If(s_eof):
-                        m.d.soc += [rxc_state.eq(DONE), rxc_crc.eq(s_crc), rxc_eof_t.eq(now_d)]
-                        m.d.comb += set_end.eq(1)
-                with m.Default():
-                    with m.If(s_eof):
-                        m.d.soc += rxc_drop.eq(rxc_drop + 1)
-        buf_rd = rd & (page == (MAP["SOC_RXC_BUF"] >> 12)) & (widx >= ((MAP["SOC_RXC_BUF"] & 0xFFF) >> 2))
-        m.d.comb += br.addr.eq(widx - ((MAP["SOC_RXC_BUF"] & 0xFFF) >> 2))
-        was_buf = Signal()
+        # ---- RX captures: one position's frame into a buffer -----------------------------------------------------------
+        # The BLE one (SOC_RXC_*, RXC_BUF_LEN bytes, IRQ_RX_*), then one for each of RadioPort.captures (X_CAP_* at CAP_STEP apart)
+        def capture(p, rx, n, base, buf_len):
+            """rx: (sof, stb, eof, crc, data, rssi) of n positions; base: its CTRL register's offset from IO_BASE. The names are the
+            BLE capture's own (p "rxc"), which netlists and proofs have used"""
+            def reg(k, name="CTRL"):
+                a = base + CAP_REG[name] + 4 * k
+                return (page == (a >> 12)) & (widx == ((a & 0xFFF) >> 2))
+            sig = lambda name, *a: Signal(*a, name=f"{p}_{name}")
+            loc = lambda name, *a: Signal(*a, name=name if p == "rxc" else f"{p}_{name}")
+            rxc_en = sig("en"); rxc_slot = sig("slot", 5); rxc_win = sig("win"); rxc_open = sig("open", 24); rxc_close = sig("close", 24)
+            with m.If(wr & reg(0)):
+                m.d.soc += [rxc_en.eq(wdat[0]), rxc_slot.eq(wdat[8:13]), rxc_win.eq(wdat[16])]
+            with m.If(wr & reg(0, "OPEN")): m.d.soc += rxc_open.eq(wdat[0:24])
+            with m.If(wr & reg(0, "CLOSE")): m.d.soc += rxc_close.eq(wdat[0:24])
+            # the selected position's signals, registered (one clock behind the receiver; stamps taken here too)
+            s_sof = loc("s_sof"); s_stb = loc("s_stb"); s_eof = loc("s_eof"); s_crc = loc("s_crc"); s_data = loc("s_data", 8); s_rssi = loc("s_rssi", 16)
+            sel = rxc_slot
+            m.d.sync += [x.eq(Array(y)[sel] if n else 0) for x, y in zip((s_sof, s_stb, s_eof, s_crc, s_data, s_rssi), rx)]
+            IDLE, ARMED, RECV, DONE = 0, 1, 2, 3
+            rxc_state = sig("state", 2); rxc_crc = sig("crc"); rxc_wfr = sig("wfr"); rxc_cnt = sig("cnt", 9); rxc_drop = sig("drop", 16)
+            rxc_sof_t = sig("sof_t", 24); rxc_eof_t = sig("eof_t", 24); rxc_rssi = sig("rssi", 16)
+            set_hdr = loc("set_hdr"); set_end = loc("set_end"); set_wfr = loc("set_wfr")
+            rxbuf = memory.Memory(shape=32, depth=(buf_len + 3) // 4, init=[])
+            m.submodules["rxbuf" if p == "rxc" else p + "_buf"] = rxbuf
+            bw = rxbuf.write_port(granularity=8); br = rxbuf.read_port()
+            m.d.comb += [bw.addr.eq(rxc_cnt[2:]), bw.data.eq(Cat(s_data, s_data, s_data, s_data))]
+            now_d = loc("now_d", 24)                  # `now` aligned with the registered receiver signals
+            m.d.sync += now_d.eq(self.now)
+            in_win = loc("in_win")
+            m.d.comb += in_win.eq(((now_d - rxc_open)[:24] < (rxc_close - rxc_open)[:24]))
+            arm = wr & reg(0, "ARM")
+            with m.If(arm & wdat[1]):
+                m.d.soc += rxc_state.eq(IDLE)
+            with m.Elif(arm & wdat[0]):
+                m.d.soc += [rxc_state.eq(ARMED), rxc_cnt.eq(0), rxc_crc.eq(0), rxc_wfr.eq(0)]
+            with m.Elif(rxc_en):
+                with m.Switch(rxc_state):
+                    with m.Case(ARMED):
+                        with m.If(s_sof & (~rxc_win | in_win)):
+                            m.d.soc += [rxc_state.eq(RECV), rxc_sof_t.eq(now_d), rxc_rssi.eq(s_rssi), rxc_cnt.eq(0)]
+                        with m.Elif(rxc_win & (now_d == rxc_close)):
+                            m.d.soc += [rxc_state.eq(DONE), rxc_wfr.eq(1)]
+                            m.d.comb += set_wfr.eq(1)
+                        with m.If(s_eof):
+                            m.d.soc += rxc_drop.eq(rxc_drop + 1)
+                    with m.Case(RECV):
+                        with m.If(s_stb & (rxc_cnt < buf_len)):
+                            m.d.comb += bw.en.eq(1 << rxc_cnt[:2])
+                            m.d.soc += rxc_cnt.eq(rxc_cnt + 1)
+                            m.d.comb += set_hdr.eq(rxc_cnt == 1)
+                        with m.If(s_eof):
+                            m.d.soc += [rxc_state.eq(DONE), rxc_crc.eq(s_crc), rxc_eof_t.eq(now_d)]
+                            m.d.comb += set_end.eq(1)
+                    with m.Default():
+                        with m.If(s_eof):
+                            m.d.soc += rxc_drop.eq(rxc_drop + 1)
+            b0 = base + CAP_REG["BUF"]
+            w0 = (b0 & 0xFFF) >> 2
+            buf_rd = rd & (page == (b0 >> 12)) & (widx >= w0)
+            if p != "rxc":                        # the BLE capture's buffer has the rest of its page; these have neighbours
+                buf_rd = buf_rd & (widx < w0 + rxbuf.depth)
+            m.d.comb += br.addr.eq(widx - w0)
+            was_buf = loc("was_buf")
+            return dict(set=(set_hdr, set_end, set_wfr), buf_rd=buf_rd, was_buf=was_buf, data=br.data, done=rxc_en & (rxc_state == DONE),
+                        read={"CTRL": Cat(rxc_en, C(0, 7), rxc_slot, C(0, 3), rxc_win), "OPEN": rxc_open, "CLOSE": rxc_close,
+                              "STATUS": Cat(rxc_state, C(0, 1), rxc_cnt[8], rxc_crc, rxc_wfr, C(0, 2), rxc_cnt[:8], rxc_drop),
+                              "SOF": rxc_sof_t, "EOF": rxc_eof_t, "RSSI": rxc_rssi})
+
+        rxc = capture("rxc", (self.rx_sof, self.rx_stb, self.rx_eof, self.rx_crc, self.rx_data, self.rx_rssi), P.ble_positions,
+                      MAP["SOC_RXC_CTRL"], RXC_BUF_LEN)
+        set_hdr, set_end, set_wfr = rxc["set"]; buf_rd = rxc["buf_rd"]; was_buf = rxc["was_buf"]; br_data = rxc["data"]
+        caps = []                                 # RadioPort.captures: (port, its capture, its CTRL offset)
+        for k, c in enumerate(P.captures):
+            x = self.captures[c.name]
+            base = MAP["X_CAP_CTRL"] + CAP_STEP * k
+            caps.append((c, capture("cap_" + c.name, (x.sof, x.stb, x.eof, x.crc, x.data, x.rssi), c.positions, base, c.buf_len), base))
 
         # ---- TX results: src_ble_result TIME (kind 3) + result (kind 2) pairs -> FIFO ------------------------------
         m.submodules.txr = txr = DomainRenamer("soc")(SyncFIFO(width=40, depth=TXR_DEPTH))
@@ -605,7 +644,7 @@ class Soc(Elaboratable):
         otr = self._otrcp(m, rd, wr, wdat, page, widx, run, hit) if self.otrcp else None
 
         # ---- interrupt controller ------------------------------------------------------------------------------
-        nirq = 22 if self.otrcp else 16           # otrcp: bits 16-21 (otrcp_regs.X_IRQ_*)
+        nirq = 23 if caps else 22 if self.otrcp else 16           # otrcp: bits 16-21 (otrcp_regs.X_IRQ_*); captures: bit 22
         latched = Signal(nirq); irq_en = Signal(nirq)
         ack = Mux(wr & at("SOC_IRQ_ACK"), wdat[0:nirq], 0)
         rise = self.irq & ~irq_prev
@@ -620,6 +659,10 @@ class Soc(Elaboratable):
                      cmdf.level == 0, self.xio_irq if self.net else C(0, 1), C(0, 8))
         if self.otrcp:
             levels = Cat(levels, otr["irq_level"], C(0, 2))
+        if caps:
+            cap_done = Signal()
+            m.d.comb += cap_done.eq(Cat(*(x["done"] for _c, x, _b in caps)).any())
+            levels = Cat(levels, C(0, 22 - len(levels)), cap_done)
         m.d.comb += pend.eq(latched | levels)
         m.d.soc += meip.eq((pend & irq_en).any())
 
@@ -635,6 +678,7 @@ class Soc(Elaboratable):
                          self.xio_re.eq(rd & xsel)]
             m.d.sync += was_xio.eq(rd & xsel)
         m.d.sync += [io_ack.eq(io_go & ~stall), was_buf.eq(buf_rd)]
+        m.d.sync += [x["was_buf"].eq(x["buf_rd"]) for _c, x, _b in caps]
         rdata = Signal(32)
         with m.If(rd):
             with m.Switch(Cat(widx, page)):
@@ -654,10 +698,13 @@ class Soc(Elaboratable):
                 case("SOC_MBX_RX_LEVEL", rxf.level); case("SOC_MBX_TX_SPACE", TX_DEPTH - txf.level)
                 case("X_MBX_TX_SPACING", spacing); case("X_MBX_RX_DROPPED", rx_dropped)
                 case("SOC_CMD_SPACE", CMD_DEPTH - cmdf.level)
-                case("SOC_RXC_CTRL", Cat(rxc_en, C(0, 7), rxc_slot, C(0, 3), rxc_win))
-                case("SOC_RXC_OPEN", rxc_open); case("SOC_RXC_CLOSE", rxc_close)
-                case("SOC_RXC_STATUS", Cat(rxc_state, C(0, 1), rxc_cnt[8], rxc_crc, rxc_wfr, C(0, 2), rxc_cnt[:8], rxc_drop))
-                case("SOC_RXC_SOF", rxc_sof_t); case("SOC_RXC_EOF", rxc_eof_t); case("SOC_RXC_RSSI", rxc_rssi)
+                for name in ("CTRL", "OPEN", "CLOSE", "STATUS", "SOF", "EOF", "RSSI"): case("SOC_RXC_" + name, rxc["read"][name])
+                if caps: case("X_SYS_CAPTURES", len(caps))
+                for c, x, base in caps:
+                    for name, value in (x["read"] | {"INFO": c.positions | c.buf_len << 8 | CAPTURE_KINDS.index(c.kind) << 24}).items():
+                        a = base + CAP_REG[name]
+                        with m.Case(((a & 0xFFF) >> 2) | ((a >> 12) << 10)):
+                            m.d.sync += rdata.eq(value)
                 case("SOC_TXR_POP", Cat(C(0, 8), txr.r_data[0:16], C(0, 7), txr.r_rdy))
                 case("SOC_TXR_T", txr_t_pop)
                 case("SOC_RNG", Cat(rngf.r_data, C(0, 23), rngf.r_rdy))
@@ -684,9 +731,10 @@ class Soc(Elaboratable):
             m.d.sync += was_obuf.eq(otr["buf_rd"])
             rdata_x = Mux(was_obuf, otr["buf_data"], rdata_x)
         if self.net:
-            m.d.comb += io_rdata.eq(Mux(was_buf, br.data, Mux(was_xio, self.xio_rdata, rdata_x)))
-        else:
-            m.d.comb += io_rdata.eq(Mux(was_buf, br.data, rdata_x))
+            rdata_x = Mux(was_xio, self.xio_rdata, rdata_x)
+        for _c, x, _b in caps:
+            rdata_x = Mux(x["was_buf"], x["data"], rdata_x)
+        m.d.comb += io_rdata.eq(Mux(was_buf, br_data, rdata_x))
         # SOC_TXR_POP [23:8] = the result word's payload [23:8] (status, seq), as regs.h has it
 
         # RXC_STATUS [15:8] is the byte count's low 8 bits as regs.h has it; [3] (unused there) is its bit 8, since

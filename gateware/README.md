@@ -82,6 +82,12 @@ One field is about safety. The core shares the command bus, so whatever a comman
 `cpu_forbidden_bits` lists the bits that `CmdMerge` clears in every word from the core, such as one that lifts a transmit limit. A
 `RadioPort` without the field is refused; a radio with nothing to protect says so with an empty tuple.
 
+A receiver that is not a BLE position needs no change here. The radio lists it: `RadioPort(captures=(CapturePort(name="aux", positions=2), ...))`,
+and `Soc` builds a capture for each, with the BLE capture's registers and a buffer of its own (`buf_len`, 264 bytes unless said, 508 at most).
+`Soc.captures["aux"]` holds its inputs (`sof`, `stb`, `data`, `eof`, `crc`, `rssi`, as `rx_*`). The firmware reads `X_SYS_CAPTURES` for how
+many there are, finds capture k (1 up, in the order listed) at `SOC_X_CAP(k, ...)`, and may wait on `X_IRQ_CAP`. Eight at most. Without
+`captures` the netlist is the one it was. A capture holds one frame at a time (`kind="frame"`, the only kind so far).
+
 The firmware has its radio's numbers compiled in (`../firmware/include/sdrsoc/regs.h`, `../firmware/otrcp/radio.toml`, `../firmware/src/rfcat.toml`): 60 MS/s, 29 BLE channels, 11 of 802.15.4. For another radio
 they have to change there too.
 

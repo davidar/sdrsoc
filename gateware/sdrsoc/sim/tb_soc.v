@@ -19,6 +19,10 @@ module tb;
   reg [28:0] rx_sof = 0, rx_stb = 0, rx_eof = 0, rx_crc = 0; reg [7:0] rx_data12 = 0;
   wire [31:0] word, cmd_out; wire valid, cmd_out_stb;
   reg [31:0] ll_word = 0; reg ll_stb = 0;
+`ifdef CAPS
+  // frames for the captures "aux" (position 1) and "small", 300 clocks after each BLE frame's start: a byte every 64 clocks, 12 of them
+  reg [1:0] a_sof = 0, a_stb = 0, a_eof = 0; reg [7:0] a_data = 0; reg s_sof = 0, s_stb = 0, s_eof = 0;
+`endif
   reg [28:0] l_sof = 0, l_stb = 0, l_eof = 0, l_crc = 0; reg [7:0] l_data = 0;
 `ifdef REPLY
   reg [7:0] reply [0:63]; initial $readmemh("reply.hex", reply);
@@ -100,6 +104,17 @@ module tb;
         if (rel == 1000) begin rx_eof[12] <= 1; rx_crc[12] <= 1; $display("E %0d", cyc); end
       end
     end
+`ifdef CAPS
+    a_sof <= 0; a_stb <= 0; a_eof <= 0; s_sof <= 0; s_stb <= 0; s_eof <= 0;
+    if (cyc >= `FRAME0 + 300) begin
+      f = (cyc - `FRAME0 - 300) / `FRAME_EVERY; rel = (cyc - `FRAME0 - 300) % `FRAME_EVERY;
+      if (f < `FRAMES) begin
+        if (rel == 0) begin a_sof[1] <= 1; s_sof <= 1; end
+        if (rel > 0 && rel <= 768 && rel % 64 == 0) begin a_stb[1] <= 1; s_stb <= 1; a_data <= 8'h80 + rel / 64; end
+        if (rel == 800) begin a_eof[1] <= 1; s_eof <= 1; end
+      end
+    end
+`endif
     if (valid) $display("W %0d %08x", cyc, word);
     if (cmd_out_stb) $display("C %0d %08x", cyc, cmd_out);
 `ifdef TRACE
@@ -113,6 +128,11 @@ module tb;
            .rx_sof(rx_sof | l_sof), .rx_stb(rx_stb | l_stb), .rx_eof(rx_eof | l_eof), .rx_crc(rx_crc | l_crc),
            .rx_data0(l_data), .rx_rssi0(16'h1234), .rx_data12(rx_data12 | l_data), .rx_rssi12(16'h1234), .ll_word(ll_word), .ll_stb(ll_stb),
            .irq(8'h00), .status(32'h0), .gpio_out(), .word(word), .valid(valid), .ready(1'b1), .run(), .halted()
+`ifdef CAPS
+           , .cap_aux_sof(a_sof), .cap_aux_stb(a_stb), .cap_aux_eof(a_eof), .cap_aux_crc(a_eof), .cap_aux_data0(8'h00), .cap_aux_data1(a_data),
+           .cap_aux_rssi0(16'h0), .cap_aux_rssi1(16'h4321), .cap_small_sof(s_sof), .cap_small_stb(s_stb), .cap_small_eof(s_eof),
+           .cap_small_crc(1'b0), .cap_small_data0(a_data), .cap_small_rssi0(16'h1)
+`endif
 `ifdef NET
            , .i_data(netw[np][31:0]), .i_last(netw[np][32]), .i_valid(n_busy), .i_ready(n_ready), .i_len(netw[np][63:48]),
            .o_data(n_odata), .o_last(n_olast), .o_valid(n_ovalid), .o_ready(1'b1)

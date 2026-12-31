@@ -39,6 +39,20 @@ def test_numbers_the_gateware_cannot_carry_refuse(bad):
     with pytest.raises(ValueError, match="RadioPort: "): dataclasses.replace(EX, **bad)
 
 
+def test_the_captures_a_radio_lists():
+    from sdrsoc.radio import CapturePort as C
+    for bad in (dict(name="A"), dict(name="a b"), dict(positions=0), dict(positions=33), dict(buf_len=6), dict(buf_len=512), dict(kind="ring")):
+        with pytest.raises(ValueError, match="CapturePort: "): C(**(dict(name="a", positions=1) | bad))
+    a = C(name="a", positions=1)
+    for bad in ((a, a), [a], ("a",), tuple(C(name="c%d" % k, positions=1) for k in range(9))):
+        with pytest.raises(ValueError, match="RadioPort: "): dataclasses.replace(EX, captures=bad)
+    soc = Soc([], radio=dataclasses.replace(EX, captures=(a, C(name="b", positions=3))))
+    assert [s.name for s in soc.ports() if s.name.startswith("cap_")] == [
+        "cap_a_sof", "cap_a_stb", "cap_a_eof", "cap_a_crc", "cap_a_data0", "cap_a_rssi0", "cap_b_sof", "cap_b_stb", "cap_b_eof", "cap_b_crc",
+        "cap_b_data0", "cap_b_data1", "cap_b_data2", "cap_b_rssi0", "cap_b_rssi1", "cap_b_rssi2"]
+    assert not Soc([], radio=EX).captures
+
+
 @pytest.mark.parametrize("k", [{}, dict(otrcp=True, zthread=True, net=True, eb=True, aes="aesccm", wdt_feed=True)], ids=["plain", "all"])
 def test_soc_elaborates_for_the_example_radio(k):
     s = Soc([1, 2, 3], ram_words=256, radio=EX, **k)

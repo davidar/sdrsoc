@@ -32,13 +32,13 @@ def offsets(*windows):
 
 def regs_map_h():
     """The text of regs_map.h, which regs.h includes: every register's offset and the interrupts' bits, without page 9 and its bits (16
-    and up), whose header otrcp_regs.py makes. fwheaders.py writes it when the firmware is built."""
+    to 21), whose header otrcp_regs.py makes. fwheaders.py writes it when the firmware is built."""
     out = ["/* SPDX-License-Identifier: MIT */", "/* Generated from the SoC's register description (gateware/sdrsoc/iface.rdl). Offsets from SOC_MMIO_BASE. */",
            "#ifndef SDRSOC_REGS_MAP_H", "#define SDRSOC_REGS_MAP_H", "#define %-28s %d" % ("SOC_IFACE_VERSION", VERSION)]
     for w in (w for w in MAP.windows if w != "otr"):
         out += ["", "/* %s */" % MAP.windows[w].desc]
         for r in MAP.registers(w): out.append("#define %-28s 0x%04X" % ("SOC_" + r.name, offset(r.name)))
-        if w == "sys": out += ["#define %-28s (1u << %d)" % ("  SOC_" + f.name, f.lo) for f in REG["IRQ_PEND"].fields.values() if f.width == 1 and f.lo < 16]
+        if w == "sys": out += ["#define %-28s (1u << %d)" % ("  SOC_" + f.name, f.lo) for f in REG["IRQ_PEND"].fields.values() if f.width == 1 and not 16 <= f.lo < 22]
     return "\n".join(out + ["#endif", ""])
 
 

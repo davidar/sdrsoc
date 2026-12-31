@@ -70,6 +70,23 @@ def test_selftest_timer_rng_cmd_spacing_capture_aes_and_debug():
     assert dbg[-2][1] & 2                                              # haltIt read back after the halt write
 
 
+def test_a_radio_with_more_captures():
+    """two more captures (soc_vsim.CAPTURES) hear their own frames while the BLE one hears its own"""
+    words, merged, eofs = run([(20, CTL_RUN)], cycles=90000, program="captures", frames=(3, 20000, 20000), captures=True)
+    got = {p[:1]: struct.unpack("<%dI" % (len(p) // 4), p[1:]) for _, p, _ in packets(words)[0]}
+    assert got[b"N"] == (2, 2 | 264 << 8, 1 | 8 << 8, 0)
+    st, sof, eof, rssi, b0, b1, b2, pend, pend_after = got[b"C"]
+    assert st & 3 == 3 and st & 0x10 and S.iface.REG["X_CAP_STATUS"].decode(st)["dropped"] == 0 and (st >> 8) & 0xFF == 12 and rssi == 0x4321
+    assert struct.pack("<III", b0, b1, b2) == bytes(range(0x81, 0x8D)) and (eof - sof) % (1 << 24) == 400
+    cap = 1 << S.iface.IRQ["X_IRQ_CAP"]
+    assert pend & cap and not pend_after & cap and pend & (1 << S.IRQ_RX_END)     # the BLE frame ended while this one was coming in
+    st, b0, b1, b2 = got[b"B"]
+    assert st & 3 == 3 and (st >> 8) & 0xFF == 10 and struct.pack("<III", b0, b1, b2)[:10] == bytes(range(0x41, 0x4B))
+    st, b0, b1, st2, past = got[b"D"]
+    assert st & 3 == 3 and not st & 0x10 and (st >> 8) & 0xFF == 8 and st >> 16 == 0 and struct.pack("<II", b0, b1) == bytes(range(0x81, 0x89))
+    assert st2 >> 16 == 1 and past == 0
+
+
 def test_rx_end_to_ble_at_latency():
     """The T_IFS path's fixed cost: receiver EOF -> capture IRQ -> trivial handler -> BLE_AT on the radio's command
     bus (irqlat.c). Five frames; the first pays the I-cache misses."""
