@@ -33,6 +33,9 @@
 #include "sdrsoc/rxcal.h"
 #include "sdrsoc/corestat.h"
 #include "otrcp.h"
+#ifdef SOC_OTR_SWACK
+#include "swack.h"
+#endif
 #ifdef SOC_CORESTAT
 void otrcp_cs_rx(uint32_t eof_us);    /* system.c */
 void otrcp_cs_go(void);
@@ -127,6 +130,39 @@ static uint32_t zt_t_sfd;             /* the timed frame's end of SFD (radio clo
 static void zt_go(void);
 static bool hold_for_enh(otInstance *aInstance, unsigned slot);
 
+#ifdef SOC_OTR_SWACK
+/* ---- acknowledgements from this firmware (SWACK=1; include/swack.h) ---------------------------------------------------
+ * The gateware's automatic acknowledgement stays off. The receive interrupt takes each frame off the ring into the
+ * queue below, and for a frame that asks for one builds the acknowledgement (2006 form, or the Enhanced one with its
+ * security, CSL IE and link-metrics IE) and arms it on the Thread block's timed transmitter for 192 us after the
+ * frame's end. The loop then forwards the frame with what was sent. Needs the Thread block (CAPS ZTHREAD): without
+ * it swack_on stays false and everything is as in a build without SWACK.
+ * Not answered, and counted: a frame that arrives while a timed frame of ours is armed or being loaded (swack_busy:
+ * the transmitter holds one frame), and one the queue has no room for (swq_full). A frame of ours waits for an
+ * armed acknowledgement to leave the air first (swack_wait), so an acknowledgement's result always comes before the
+ * result of a frame of ours armed after it. */
+#define SWQ_N 4u
+struct swq_e {
+    uint32_t d, sof_us, fcnt;             /* the descriptor, SOF on the core's timer; the acknowledgement's counter */
+    uint8_t acked, fp, secured, kidx;     /* acked: 0 none, 1 the 2006 form, 2 Enhanced */
+    uint8_t psdu[128];
+};
+static struct swq_e swq[SWQ_N];
+static volatile uint8_t swq_w, swq_r;     /* counters; the interrupt writes swq_w, the loop swq_r */
+static bool swack_on;
+static volatile bool zt_loading;          /* the loop is filling the timed transmitter's buffer */
+static volatile uint8_t swack_armed;      /* acknowledgements armed whose result has not been read */
+static volatile uint32_t swack_until;     /* SOC_TMR_US when the last one armed has left the air */
+#define SWACK_AHEAD_US 4000               /* no acknowledgement ends later than this after it was armed */
+#define SWACK_STALE_US 100000             /* a result not read this long after: taken as lost */
+static struct aes128 swack_key[3];        /* previous, current, next: as mac_keys */
+static bool swack_rx_isr(void);
+static void swack_wait(void);
+#define RX_QUEUED swack_on
+#else
+#define RX_QUEUED false
+#endif
+
 /* energy scan */
 static bool ed_on;
 static struct hal_timer ed_timer;
@@ -134,9 +170,21 @@ static volatile uint8_t ed_timer_fired;
 
 static void cmd(uint32_t w)
 {
+#ifdef SOC_OTR_SWACK
+    for (;;) {                        /* the receive interrupt writes command words too: the check and the write as one */
+        uint32_t s = soc_irq_save();
+        if (soc_rd(SOC_CMD_SPACE) != 0) {
+            soc_wr(SOC_CMD, w);
+            soc_irq_restore(s);
+            return;
+        }
+        soc_irq_restore(s);
+    }
+#else
     while (soc_rd(SOC_CMD_SPACE) == 0) {
     }
     soc_wr(SOC_CMD, w);
+#endif
 }
 
 static void cfg(unsigned n, uint8_t v)
@@ -150,7 +198,16 @@ static void cfg(unsigned n, uint8_t v)
 
 static bool pend_all(void) { return !src_enabled; }
 static void cfg_mac(bool csma) { cfg(CFG_MAC, CFG_MAC_BASE | (csma ? 1u : 0u) | (pend_all() ? 2u : 0u)); }
-static void update_ack(void) { cfg(CFG_ACK, (state != OT_RADIO_STATE_DISABLED && !promisc) ? 1 : 0); }
+static void update_ack(void)
+{
+#ifdef SOC_OTR_SWACK
+    if (swack_on) {
+        cfg(CFG_ACK, 0);
+        return;
+    }
+#endif
+    cfg(CFG_ACK, (state != OT_RADIO_STATE_DISABLED && !promisc) ? 1 : 0);
+}
 
 static void ztx_ack_table(uint8_t ch);
 static void probes_write(bool luts_only_if_moved);
@@ -583,6 +640,11 @@ static void zt_flags(void)
 {
     uint16_t f = SOC_ZT_FL_ENH | SOC_ZT_FL_FP_DATA | (keys_set ? SOC_ZT_FL_SEC : 0) |
                  (csl_period ? (SOC_ZT_FL_CSL | SOC_ZT_FL_CSL_ALL) : 0);
+#ifdef SOC_OTR_SWACK
+    if (swack_on) {
+        f = SOC_ZT_FL_FP_DATA;        /* the acknowledgements are made here */
+    }
+#endif
     zt_cfg(SOC_ZT_F_PERIOD, csl_period);
     zt_cfg(SOC_ZT_F_FLAGS, f);
     zt_flags_now = f;
@@ -599,6 +661,13 @@ static void zt_keys(void)
         }
         zt_cfg(SOC_ZT_F_KIDX, (unsigned)slot_of[k] << 8 | idx[k]);
     }
+#ifdef SOC_OTR_SWACK
+    uint32_t s = soc_irq_save();
+    for (unsigned k = 0; k < 3; k++) {
+        aes128_init(&swack_key[k], mac_keys[k]);
+    }
+    soc_irq_restore(s);
+#endif
 }
 
 /* a radio-clock time (us, low 32 bits) -> the 24-bit sample stamp; false while the samples stop. One CLK_LO read
@@ -639,6 +708,11 @@ static uint8_t lut_value(unsigned sel, int32_t dbm)
 
 static void probes_write(bool luts_only_if_moved)
 {
+#ifdef SOC_OTR_SWACK
+    if (swack_on) {
+        return;                       /* the IE is made here, from `probes` */
+    }
+#endif
     int32_t z = soc_rxcal_z_q8(channel);
     uint8_t want = 0;
     for (unsigned k = 0; k < SOC_ZT_N_IE / 2; k++) {
@@ -798,8 +872,14 @@ static bool tx_security(otRadioFrame *f)
         return false;                 /* OpenThread leaves only key id mode 1 with a frame counter to the radio */
     }
     if (!f->mInfo.mTxInfo.mIsHeaderUpdated) {
-        uint32_t c = fc_next + FC_GAP;
+#ifdef SOC_OTR_SWACK
+        uint32_t s = soc_irq_save();  /* the receive interrupt takes counters for its acknowledgements */
+#endif
+        uint32_t c = fc_next + (RX_QUEUED ? 0 : FC_GAP);   /* no gap to keep from a counter the gateware advances */
         fc_next = c + 1;
+#ifdef SOC_OTR_SWACK
+        soc_irq_restore(s);
+#endif
         zt_fcnt();
         p[o + 1] = (uint8_t)c;
         p[o + 2] = (uint8_t)(c >> 8);
@@ -901,6 +981,13 @@ void otrcp_radio_init(void)
     flags2 = soc_rd(SOC_X_OTR_FLAGS2);
     sof_latency = (flags2 & SOC_OTR_FLAGS2_ZFOLD) ? SOC_OTR_SOF_LATENCY_ZFOLD : SOC_OTR_SOF_LATENCY_CHAN;
     zt_on = (soc_rd(SOC_X_OTR_CAPS) & SOC_OTR_CAP_ZTHREAD) != 0;
+#ifdef SOC_OTR_SWACK
+    swack_on = zt_on;
+    swq_w = swq_r = 0;
+    swack_armed = 0;
+    swack_until = soc_rd(SOC_TMR_US);
+    zt_loading = false;
+#endif
     ztx_hw = (flags2 & SOC_ZTX_FLAGS2_ZTXPWR) != 0;
     g_soc_ztx.active = ztx_hw;
     gps_extra = (flags2 & SOC_GPSCAR_FLAGS2) ? SOC_GPSCAR_LATENCY : 0;
@@ -946,9 +1033,233 @@ void otrcp_radio_init(void)
     otrcp_irq_enable(OTR_IRQ_RX | OTR_IRQ_EV | OTR_IRQ_LO | OTR_IRQ_LAPSE);
 }
 
+#ifdef SOC_OTR_SWACK
+static bool for_us(const uint8_t *f, unsigned len);
+
+/* Frame Pending for this frame's acknowledgement, by the rules the gateware's filter was set to: a Data Request, or a
+ * data frame (Thread 1.2), and of a 2015 frame every data or command frame, gets it from the source-match table
+ * (every such frame while the table is off); nothing else does. */
+static bool swack_fp(const struct mhr *m, const uint8_t *f, unsigned len)
+{
+    bool eligible = m->ftype == 1;
+    if (m->ftype == 3) {
+        eligible = m->ver == 2;
+        if (!eligible) {              /* the command identifier, after the auxiliary security header */
+            static const uint8_t kid_len[4] = {0, 1, 5, 9};
+            unsigned o = m->o_aux;
+            if (m->sec && o < len) {
+                o += 5u + kid_len[(f[o] >> 3) & 3];
+            }
+            eligible = o < len && f[o] == 0x04;
+        }
+    }
+    if (!eligible) {
+        return false;
+    }
+    if (pend_all()) {
+        return true;
+    }
+    if (m->smode == 2) {
+        uint16_t a = (uint16_t)(m->src[0] | m->src[1] << 8);
+        for (unsigned k = 0; k < n_short; k++) {
+            if (src_short[k] == a) {
+                return true;
+            }
+        }
+    } else if (m->smode == 3) {
+        for (unsigned k = 0; k < n_ext; k++) {
+            if (!memcmp(src_ext[k], m->src, 8)) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+/* the link-metrics IE for a probing initiator (Thread OUI, subtype 0; `probes`): its length, 0 for anybody else */
+static unsigned swack_probe_ie(const struct mhr *m, uint32_t code, uint8_t *ie)
+{
+    for (unsigned k = 0; k < SOC_ZT_N_IE / 2; k++) {
+        const struct probe *p = &probes[k];
+        bool hit = false;
+        if (!p->used) {
+            continue;
+        }
+        if (m->smode == 2) {
+            hit = p->short_addr < 0xFFFE && (uint16_t)(m->src[0] | m->src[1] << 8) == p->short_addr;
+        } else if (m->smode == 3) {
+            hit = true;
+            for (unsigned i = 0; i < 8; i++) {
+                hit = hit && m->src[i] == p->ext_be[7 - i];
+            }
+        }
+        if (hit) {
+            int32_t dbm = code_dbm(code, channel);
+            ie[0] = (uint8_t)(4 + p->n);
+            ie[1] = 0x00;
+            ie[2] = 0x9B;
+            ie[3] = 0xB8;
+            ie[4] = 0xEA;
+            ie[5] = 0x00;
+            for (unsigned j = 0; j < p->n; j++) {
+                ie[6 + j] = lut_value(p->sels[j], dbm);
+            }
+            return 6u + p->n;
+        }
+    }
+    return 0;
+}
+
+/* One frame, just taken off the ring (interrupt context): answer it if it asks. sof: the stamp of its start. */
+static void swack_answer(struct swq_e *q, unsigned n, uint32_t sof)
+{
+    uint32_t d = q->d;
+    unsigned slot = (d >> SOC_OTR_DESC_SLOT_SHIFT) & 0xF;
+    uint32_t code = (d >> SOC_OTR_DESC_RSSI_SHIFT) & 0xFF;
+    struct mhr m;
+    struct swack_mhr h;
+    uint8_t ack[SWACK_MAX], ie[8];
+    unsigned len;
+    if (!(d & SOC_OTR_DESC_FCS_OK) || n < 5 || (d & SOC_OTR_DESC_OWN_TX) || state == OT_RADIO_STATE_DISABLED || promisc ||
+        CH_FIRST + slot != channel || lo_away()) {
+        return;
+    }
+    if (!mhr_parse(q->psdu, n - 2, &m) || !m.ar || m.ftype == 2 || m.dmode == 0 ||
+        (m.dmode == 2 && m.dst[0] == 0xFF && m.dst[1] == 0xFF) || !for_us(q->psdu, n - 2) ||
+        !swack_parse(q->psdu, n - 2, &h)) {
+        return;
+    }
+    if (zt_loading || (tx_zt && tx_state == TX_WAIT)) {
+        otrcp_stats.swack_busy++;
+        return;
+    }
+    bool fp = swack_fp(&m, q->psdu, n - 2);
+    /* the acknowledgement's first sample: the frame's end of SFD, its PHR and PSDU, and the turnaround of 12 symbols */
+    uint32_t first = sof - (uint32_t)sof_latency + (n + 1u) * 1920u + 192u * 60u;
+    if (h.ver == 2) {
+        struct swack_enh e = {.pending = fp, .ies = ie};
+        uint8_t ext_be[8];
+        for (unsigned k = 0; k < 8; k++) {
+            ext_be[k] = ext_addr[7 - k];
+        }
+        e.ext = ext_be;
+        if (h.sec && keys_set) {
+            if (h.key_index == key_index) {
+                e.key = &swack_key[1];
+                e.fcnt = fc_next++;
+            } else if (h.key_index == kidx_prev(key_index)) {
+                e.key = &swack_key[0];
+                e.fcnt = fc_prev++;
+            } else if (h.key_index == kidx_next(key_index)) {
+                e.key = &swack_key[2];
+            }
+        }
+        if (csl_period) {             /* the phase from this acknowledgement's first MHR symbol, as csl_ie_fill */
+            int32_t sub = (int32_t)((d >> SOC_OTR_DESC_SUB_SHIFT) & 0x3F);
+            uint32_t t_tmr = q->sof_us + (uint32_t)(-((sof_latency - sub + 59) / 60));
+            uint32_t c = soc_rd(SOC_X_OTR_CLK_LO), t = soc_rd(SOC_TMR_US);
+            uint32_t ack_sfd = c - (t - t_tmr) + 32u * (n + 1u) + 192u + 160u;
+            int32_t pt = (int32_t)csl_period * 160;
+            int32_t d_us = (int32_t)(csl_sample_us - (ack_sfd + 32u)) % pt;
+            d_us = d_us <= 0 ? d_us + pt : d_us;
+            uint32_t ph = ((uint32_t)d_us + 80u) / 160u;
+            e.csl = true;
+            e.csl_phase = (uint16_t)(ph == 0 ? csl_period : ph);
+            e.csl_period = csl_period;
+        }
+        e.ies_len = (uint8_t)swack_probe_ie(&m, code, ie);
+        len = swack_enh(&h, &e, ack);
+        if (len == 0) {
+            otrcp_stats.swack_refused++;
+            return;
+        }
+        q->acked = 2;
+        q->secured = h.sec;
+        q->kidx = h.key_index;
+        q->fcnt = e.fcnt;
+        otrcp_stats.swack_enh++;
+    } else {
+        len = swack_imm(h.seq, fp, ack);
+        q->acked = 1;
+        otrcp_stats.swack_imm++;
+    }
+    q->fp = fp;
+    unsigned att = 0;
+    if (ztx_hw) {                     /* the power rule the gateware's acknowledgements followed (ztx_ack_table) */
+        unsigned cap = ztx_cap(channel);
+        att = soc_rxcal_tx_apply() ? ztx_rule(code_dbm(code, channel) * 16) : 0u;
+        att = att > cap ? att : cap;
+    }
+    cmd((SOC_ZT_CMD_ZT_CTL << 24) | SOC_ZT_ZC_CLEAR);
+    for (unsigned k = 0; k < 1u + len; k += 3) {
+        uint8_t b[3];
+        for (unsigned j = 0; j < 3; j++) {
+            unsigned i = k + j;
+            b[j] = i == 0 ? (uint8_t)(len + 2u) : i < 1u + len ? ack[i - 1] : 0;
+        }
+        cmd((SOC_ZT_CMD_ZT_PUSH3 << 24) | b[0] | (uint32_t)b[1] << 8 | (uint32_t)b[2] << 16);
+    }
+    cmd((SOC_ZT_CMD_ZT_CTL << 24) | slot | ((uint32_t)att << SOC_ZT_ZC_ATT_SHIFT));
+    cmd((SOC_ZT_CMD_ZT_AT << 24) | ((first - SOC_ZT_ZT_TX_LATENCY - gps_extra) & 0xFFFFFFu));
+    swack_armed++;
+    /* its last sample on the core's timer: the frame's SOF, PHR + PSDU, the turnaround, SHR, PHR + PSDU + FCS, a margin */
+    swack_until = q->sof_us + 32u * (n + 1u) + 192u + 160u + 32u * (len + 3u) + 60u;
+}
+
+/* before a frame of ours takes the transmitter: an acknowledgement armed just now goes out first (thread context) */
+static void swack_wait(void)
+{
+    for (;;) {
+        int32_t d = (int32_t)(swack_until - soc_rd(SOC_TMR_US));
+        if (!swack_on || !swack_armed || d <= 0 || d > SWACK_AHEAD_US) {
+            return;
+        }
+    }
+}
+
+/* The receive interrupt: every waiting frame into the queue, answered. True when the ring is empty again. */
+static bool swack_rx_isr(void)
+{
+    while (soc_rd(SOC_X_OTR_RX_STAT) & SOC_OTR_RXS_READY) {
+        if ((uint8_t)(swq_w - swq_r) >= SWQ_N) {
+            otrcp_stats.swq_full++;
+            return false;             /* masked until the loop has taken some */
+        }
+        struct swq_e *q = &swq[swq_w % SWQ_N];
+        uint32_t d = soc_rd(SOC_X_OTR_RX_DESC), sof = soc_rd(SOC_X_OTR_RX_SOF);
+        unsigned n = d & SOC_OTR_DESC_LEN_MASK;
+        n = n > 127 ? 127 : n;
+        q->d = d;
+        q->sof_us = soc_rd(SOC_X_OTR_RX_SOF_US);
+        q->acked = q->fp = q->secured = q->kidx = 0;
+        q->fcnt = 0;
+        for (unsigned i = 0; i < n; i += 4) {
+            uint32_t w = soc_rd(SOC_X_OTR_RX_BUF + i);
+            q->psdu[i] = (uint8_t)w;
+            q->psdu[i + 1] = (uint8_t)(w >> 8);
+            q->psdu[i + 2] = (uint8_t)(w >> 16);
+            q->psdu[i + 3] = (uint8_t)(w >> 24);
+        }
+        soc_wr(SOC_X_OTR_RX_POP, 1);
+        swack_answer(q, n, sof);
+        swq_w++;
+    }
+    return true;
+}
+#endif
+
 bool otrcp_radio_isr(uint32_t pend)
 {
     uint32_t level = pend & (OTR_IRQ_RX | OTR_IRQ_EV), latched = pend & (OTR_IRQ_LO | OTR_IRQ_LAPSE);
+    bool took = false;
+#ifdef SOC_OTR_SWACK
+    if (swack_on && (level & OTR_IRQ_RX)) {
+        took = true;
+        if (swack_rx_isr()) {
+            level &= ~OTR_IRQ_RX;     /* the ring is empty: the interrupt stays on for the next frame */
+        }
+    }
+#endif
     if (level) {
         soc_wr(SOC_IRQ_EN, soc_rd(SOC_IRQ_EN) & ~level);  /* level sources: masked until the loop has read them */
     }
@@ -959,7 +1270,7 @@ bool otrcp_radio_isr(uint32_t pend)
             lapse_seen = 1;
         }
     }
-    return (level | latched) != 0;
+    return took || (level | latched) != 0;
 }
 
 /* ---- identity, addresses ------------------------------------------------------------------------------------------ */
@@ -1373,6 +1684,9 @@ otError otPlatRadioTransmit(otInstance *aInstance, otRadioFrame *aFrame)
         capture_slot(aFrame->mChannel);
     }
     ztx_ack_table(aFrame->mChannel);
+#ifdef SOC_OTR_SWACK
+    swack_wait();
+#endif
     tx_zt = zt_on && (aFrame->mInfo.mTxInfo.mTxDelay != 0 ||
                       (aFrame->mInfo.mTxInfo.mCslPresent && !aFrame->mInfo.mTxInfo.mIsHeaderUpdated && csl_period));
     if (tx_zt) {
@@ -1652,20 +1966,40 @@ static bool for_us(const uint8_t *f, unsigned len)
 
 static void rx_one(otInstance *aInstance)
 {
+#ifdef SOC_OTR_SWACK
+    const struct swq_e *q = swack_on ? &swq[swq_r % SWQ_N] : NULL;
+    uint32_t d = q ? q->d : soc_rd(SOC_X_OTR_RX_DESC);
+    uint32_t sof_us = q ? q->sof_us : soc_rd(SOC_X_OTR_RX_SOF_US);
+    struct swq_e note = {0};
+#else
     uint32_t d = soc_rd(SOC_X_OTR_RX_DESC);
     uint32_t sof_us = soc_rd(SOC_X_OTR_RX_SOF_US);
+#endif
     unsigned n = d & SOC_OTR_DESC_LEN_MASK;
     bool crc_ok = (d & SOC_OTR_DESC_FCS_OK) != 0;
     uint32_t code = (d >> SOC_OTR_DESC_RSSI_SHIFT) & 0xFF;
     unsigned slot = (d >> SOC_OTR_DESC_SLOT_SHIFT) & 0xF;
     int32_t sub = (int32_t)((d >> SOC_OTR_DESC_SUB_SHIFT) & 0x3F);
-    for (unsigned i = 0; i < n; i += 4) {
-        uint32_t w = soc_rd(SOC_X_OTR_RX_BUF + i);
-        for (unsigned j = 0; j < 4 && i + j < n; j++) {
-            rx_psdu[i + j] = (uint8_t)(w >> (8 * j));
+#ifdef SOC_OTR_SWACK
+    if (q) {
+        memcpy(rx_psdu, q->psdu, n);
+        note.acked = q->acked;
+        note.fp = q->fp;
+        note.secured = q->secured;
+        note.kidx = q->kidx;
+        note.fcnt = q->fcnt;
+        swq_r++;                              /* the entry is the interrupt's again */
+    } else
+#endif
+    {
+        for (unsigned i = 0; i < n; i += 4) {
+            uint32_t w = soc_rd(SOC_X_OTR_RX_BUF + i);
+            for (unsigned j = 0; j < 4 && i + j < n; j++) {
+                rx_psdu[i + j] = (uint8_t)(w >> (8 * j));
+            }
         }
+        soc_wr(SOC_X_OTR_RX_POP, 1);
     }
-    soc_wr(SOC_X_OTR_RX_POP, 1);
     otrcp_stats.rx_frames++;
     if (!crc_ok || n < 5) {
         otrcp_stats.rx_bad_crc++;
@@ -1728,6 +2062,18 @@ static void rx_one(otInstance *aInstance)
     rx_frame.mInfo.mRxInfo.mTimestamp = ts;
 #ifdef SOC_CORESTAT
     otrcp_cs_rx(sof_us + 32u * (n + 1u));     /* SOF stamp + PHR + PSDU: the last byte left the receiver */
+#endif
+#ifdef SOC_OTR_SWACK
+    if (q) {
+        bool sec = note.acked == 2 && note.secured;
+        rx_frame.mInfo.mRxInfo.mAckedWithFramePending = note.acked && note.fp;
+        rx_frame.mInfo.mRxInfo.mAckedWithSecEnhAck = sec;
+        rx_frame.mInfo.mRxInfo.mAckFrameCounter = sec ? note.fcnt : 0;
+        rx_frame.mInfo.mRxInfo.mAckKeyId = sec ? note.kidx : 0;
+        otrcp_stats.rx_forwarded++;
+        otPlatRadioReceiveDone(aInstance, &rx_frame, OT_ERROR_NONE);
+        return;
+    }
 #endif
     rx_frame.mInfo.mRxInfo.mAckedWithFramePending = (d & SOC_OTR_DESC_ACKED) && (d & SOC_OTR_DESC_ACK_FP);
     rx_frame.mInfo.mRxInfo.mAckedWithSecEnhAck = false;
@@ -1890,6 +2236,11 @@ static void zt_go(void)
     }
     tx_att = (uint8_t)ztx_for_tx(f);
     uint32_t t = (stamp - SOC_ZT_SHR - SOC_ZT_ZT_TX_LATENCY - gps_extra) & 0xFFFFFFu;
+#ifdef SOC_OTR_SWACK
+    swack_wait();
+    zt_loading = true;
+    swack_wait();                     /* one armed between the wait and the flag */
+#endif
     cmd((SOC_ZT_CMD_ZT_CTL << 24) | SOC_ZT_ZC_CLEAR);
     uint8_t phr = (uint8_t)f->mLength;
     unsigned total = 1u + f->mLength - 2u;
@@ -1907,12 +2258,37 @@ static void zt_go(void)
     cmd((SOC_ZT_CMD_ZT_AT << 24) | t);
     otrcp_stats.zt_tx++;
     tx_state = TX_WAIT;
+#ifdef SOC_OTR_SWACK
+    zt_loading = false;
+#endif
     tx_timer_fired = 0;
     hal_timer_start(&tx_timer, GO_TIMEOUT_US + (ahead > 0 ? (uint32_t)ahead : 0));
 }
 
 static void zt_result(uint32_t p)
 {
+#ifdef SOC_OTR_SWACK
+    /* an acknowledgement's result: none is armed while a timed frame of ours waits, and a frame of ours is armed only
+     * after the acknowledgements before it have gone, so while one is outstanding the next result is its own */
+    if (swack_armed && (int32_t)(soc_rd(SOC_TMR_US) - swack_until) > SWACK_STALE_US) {
+        otrcp_stats.swack_other += swack_armed;
+        swack_armed = 0;
+    }
+    if (swack_armed) {
+        unsigned ast = (p >> 16) & 15;
+        uint32_t s = soc_irq_save();
+        swack_armed--;
+        soc_irq_restore(s);
+        if (ast == SOC_ZT_ZTX_SENT) {
+            otrcp_stats.swack_sent++;
+        } else if (ast == SOC_ZT_ZTX_LATE) {
+            otrcp_stats.swack_late++;
+        } else {
+            otrcp_stats.swack_other++;
+        }
+        return;
+    }
+#endif
     if (!tx_zt || tx_state != TX_WAIT) {
         otrcp_stats.tx_stray++;
         return;
@@ -2049,7 +2425,12 @@ void otrcp_radio_process(otInstance *aInstance)
     soc_cs_max(&g_soc_cso.rx_ring_max, soc_rd(SOC_X_OTR_RX_STAT) >> SOC_OTR_RXS_WAITING_SHIFT & 0x1Fu);
 #endif
     /* frames first (an ACK captured before its result word completes TxDone with the real ACK bytes) */
-    for (int k = 0; k < 4 && (soc_rd(SOC_X_OTR_RX_STAT) & SOC_OTR_RXS_READY); k++) {
+#ifdef SOC_OTR_SWACK
+    for (int k = 0; swack_on && k < 4 && swq_r != swq_w; k++) {
+        rx_one(aInstance);
+    }
+#endif
+    for (int k = 0; !RX_QUEUED && k < 4 && (soc_rd(SOC_X_OTR_RX_STAT) & SOC_OTR_RXS_READY); k++) {
         rx_one(aInstance);
     }
     if (ztx_hw && g_soc_rxcal.seq != ztx_seq_seen && channel >= CH_FIRST) {
@@ -2094,6 +2475,15 @@ void otrcp_radio_process(otInstance *aInstance)
     if (zt_on) {
         held_expire(aInstance);
     }
+#ifdef SOC_OTR_SWACK
+    if (swack_on) {
+        if (swq_r != swq_w) {
+            otrcp_kick();
+        }
+        otrcp_irq_enable(OTR_IRQ_RX | OTR_IRQ_EV);    /* the interrupt masks itself while the queue is full */
+        return;
+    }
+#endif
     bool more = (soc_rd(SOC_X_OTR_RX_STAT) & SOC_OTR_RXS_READY) != 0;
     if (more) {
         otrcp_kick();                         /* more frames: after the LL's queued events */

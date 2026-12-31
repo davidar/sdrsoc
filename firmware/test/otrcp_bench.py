@@ -73,8 +73,10 @@ class Dev:
         self.smbx_rx = bytearray(); self.smbx_tx = bytearray(); self.eops = 0
         self.ring = []; self.ev = []; self.cmds = []; self.own = 0; self.ctrl = 0; self.flags2 = 0
         self.rxgain = None; self.ed_live = None; self.ed_reads = 0
+        self.aes = None                           # the AES block's model (bench_ccm.AesDev) when a bench needs it
     def us(self, st): return self.base + cycles(st) // MHZ
     def rd(self, off, st):
+        if self.aes and 0x7000 <= off < 0x7040: return self.aes.rd(off, st)
         if off == 0x0000: return self.pend()
         if off == 0x0004: return self.irq_en
         if off == 0x1000: return self.us(st) & 0xFFFFFFFF
@@ -90,7 +92,7 @@ class Dev:
         if off == 0x9008: return self.ctrl
         if off == 0x9014: return (0x80000000 if self.ring else 0) | len(self.ring) << 16
         if off == 0x9018: return self.ring[0][1] if self.ring else 0
-        if off == 0x901C: return 0
+        if off == 0x901C: return (self.ring[0][2] * 60) & 0xFFFFFF if self.ring else 0
         if off == 0x9020: return self.ring[0][2] if self.ring else 0
         if 0x9400 <= off < 0x9480:
             b = self.ring[0][0] + bytes(4) if self.ring else bytes(132); i = off - 0x9400
@@ -112,6 +114,7 @@ class Dev:
         if off == 0x920C: return 512
         return 0
     def wr(self, off, v, st):
+        if self.aes and 0x7000 <= off < 0x7040: return self.aes.wr(off, v, st)
         if off == 0x0004: self.irq_en = v
         elif off == 0x100C: self.cmp = v
         elif off == 0x1010: self.cmp_en = v
@@ -128,6 +131,7 @@ rows = []
 
 def call(s, dev, name, *a):
     st = s.call(name, *a)
+    if dev.aes: dev.aes.ended(st)
     dev.base += cycles(st) // MHZ + 1
     return st
 
@@ -434,7 +438,114 @@ def main_cca(elf):
     assert out["measured", 45] - out["measured", 40] in (13, 14), out
     assert abs(out["measured-step", 45] - out["measured", 45]) <= 1, out
 
+# ---- acknowledgements made by the firmware (SWACK=1) ---------------------------------------------------------------
+CMD_ZT_PUSH3, CMD_ZT_AT, CMD_ZT_CTL = 0x58, 0x59, 0x5A
+ZC_CLEAR, ZT_TX_LATENCY = 0x20000, 6
+
+def main_swack(elf):
+    """The radio's automatic acknowledgement off; a frame that asks for one is answered from the receive interrupt
+    through the timed transmitter: the bytes against the standard's rules (swack_test.py's reference), the time 192 us
+    after the frame's end, the frame forwarded with what was sent, the transmitter's result taken for the ACK's."""
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    from swack_test import reference
+    from bench_ccm import AesDev
+    rows.clear()
+    dev = Dev()
+    dev.aes = AesDev(False)
+    dev.zthread = True
+    s = Sim(elf, mmio=dev)
+    assert call(s, dev, "bench_init")["ret"] == 1
+    path(s, dev, "init", 0)
+    tid = itertools.cycle(range(1, 15))
+    def req(*fr, what="setup"):
+        dev.smbx_rx += hdlc(spinel(next(tid), *fr))
+        return path(s, dev, what, IRQ_SRX)
+    ext, key = bytes(range(1, 9)), bytes([2]) * 16
+    keys = b"".join(struct.pack("<H", 16) + bytes([k]) * 16 for k in (1, 2, 3))
+    for fr in ((CMD_RESET,), (CMD_SET, P_PHY_EN, b"\x01"), (CMD_SET, P_PANID, struct.pack("<H", 0x1234)),
+               (CMD_SET, P_CHAN, b"\x0d"), (CMD_SET, P_EXT_ADDR, ext), (CMD_SET, P_SADDR, struct.pack("<H", 0x4321)),
+               (CMD_SET, P_MAC_KEY, bytes([1 << 3, 1]) + keys), (CMD_SET, P_MAC_FCNT, struct.pack("<I", 100)),
+               (CMD_SET, P_RAW_EN, b"\x01")):
+        req(*fr)
+    cfg_ack = [w & 0xFF for w in dev.cmds if w >> 24 == 0x10 and (w >> 16) & 0xFF == 12]      # CFG_ACK
+    lat = s.ld(s.sym["sof_latency"], 4)
+    def rx(mpdu, what, slot=2):
+        psdu = mpdu + ieee_fcs(mpdu)
+        sof_us = dev.base - 32 * (len(psdu) + 1) - 20
+        dev.ring.append((psdu, len(psdu) | 0x80 | 40 << 8 | slot << 20 | 17 << 24, sof_us))
+        dev.cmds.clear()
+        fr = path(s, dev, what, IRQ_RX)
+        zt = [w for w in dev.cmds if w >> 24 in (CMD_ZT_PUSH3, CMD_ZT_AT, CMD_ZT_CTL)]
+        ack = at = None
+        if zt:
+            assert zt[0] == CMD_ZT_CTL << 24 | ZC_CLEAR and zt[-1] >> 24 == CMD_ZT_AT and zt[-2] >> 24 == CMD_ZT_CTL, \
+                [hex(w) for w in zt]
+            assert zt[-2] & 0xF == slot and not zt[-2] & 0x300, hex(zt[-2])                # no CCA, no ACK wait
+            b = b"".join(struct.pack("<I", w)[:3] for w in zt[1:-2])
+            assert b[0] >= 5 and len(b) - (b[0] - 1) in (0, 1, 2), b.hex()                 # the PHR counts the FCS
+            ack = b[1:b[0] - 1]
+            at = ((zt[-1] & 0xFFFFFF) - sof_us * 60) & 0xFFFFFF
+            assert at == (len(psdu) + 1) * 1920 + 192 * 60 - lat - ZT_TX_LATENCY, (at, len(psdu), lat)
+        assert len(fr) == 1 and fr[0][1:3] == bytes([6, P_STREAM_RAW]) and psdu in fr[0], fr
+        k = fr[0].index(psdu) + len(psdu)
+        flags = struct.unpack("<H", fr[0][k + 2:k + 4])[0]
+        return ack, flags >> 4 & 3, fr[0][-5], struct.unpack("<I", fr[0][-4:])[0]
+    def result(seq, status, what):
+        armed = s.ld(s.sym["swack_armed"], 1)
+        dev.ev.append(47 << 26 | 2 << 24 | 1 << 20 | status << 16 | seq << 8)
+        fr = path(s, dev, what, IRQ_EV)
+        assert not fr and s.ld(s.sym["swack_armed"], 1) == armed - 1, (fr, armed)
+    assert cfg_ack and not any(cfg_ack), ("the radio's automatic acknowledgement stays off", cfg_ack)
+    # a 2006 data frame with AR, short to short: the 3-byte form (Frame Pending: the source-match table is off)
+    ack, md, kid, fc = rx(struct.pack("<HBHHH", 0x8861, 33, 0x1234, 0x4321, 0x5400) + bytes(20), "2006 frame with AR -> ACK armed")
+    assert ack == bytes([0x12, 0x00, 33]) and md == 1 and fc == 0, (ack, md, fc)
+    result(33, 0, "  its result (sent)")
+    # 2015, secured (level 5, key id mode 1, index 1), from an extended address: the Enhanced ACK with its MIC
+    src = bytes(range(0x11, 0x19))
+    for n, seq in ((40, 44), (125, 45)):
+        mhr = struct.pack("<HBHH", 0xE869, seq, 0x1234, 0x4321) + src + bytes([0x0D]) + struct.pack("<I", 7) + b"\x01"
+        mpdu = mhr + bytes(n - len(mhr))
+        ack, md, kid, fc = rx(mpdu, "2015 secured frame %d B with AR -> Enhanced ACK armed" % (n + 2))
+        want = reference(mpdu, True, key, ext, 100 + seq - 44, None, b"")
+        assert ack == want, (ack and ack.hex(), want.hex())
+        assert md == 3 and kid == 1 and fc == 100 + seq - 44, (md, kid, fc)
+        result(seq, 0 if seq == 44 else 4, "  its result (%s)" % ("sent" if seq == 44 else "late"))
+    # 2015 without security, short source
+    mpdu = struct.pack("<HBHHH", 0xA861, 50, 0x1234, 0x4321, 0x5400) + bytes(12)
+    ack, md, kid, fc = rx(mpdu, "2015 plain frame with AR -> Enhanced ACK armed")
+    assert ack == reference(mpdu, True, None, ext, 0, None, b"") and md == 1 and fc == 0, (ack, md)
+    result(50, 0, "  its result (sent)")
+    # not answered: no AR; broadcast; another PAN; another address; a frame on another channel's receiver
+    for what, mpdu, slot in (("no AR", struct.pack("<HBHHH", 0x8841, 60, 0x1234, 0x4321, 0x5400), 2),
+                             ("broadcast", struct.pack("<HBHHH", 0x8861, 61, 0x1234, 0xFFFF, 0x5400), 2),
+                             ("another address", struct.pack("<HBHHH", 0x8861, 62, 0x1234, 0x4322, 0x5400), 2),
+                             ("another channel", struct.pack("<HBHHH", 0x8861, 63, 0x1234, 0x4321, 0x5400), 5)):
+        psdu = mpdu + bytes(8); psdu += ieee_fcs(psdu)
+        dev.ring.append((psdu, len(psdu) | 0x80 | 40 << 8 | slot << 20 | 17 << 24, dev.base))
+        dev.cmds.clear()
+        path(s, dev, "%s: no acknowledgement" % what, IRQ_RX)
+        assert not [w for w in dev.cmds if w >> 24 in (CMD_ZT_PUSH3, CMD_ZT_AT, CMD_ZT_CTL)], what
+    # a secured frame of ours still goes out, its counter after the acknowledgements'
+    mhr = struct.pack("<HBHHH", 0x9849, 70, 0x1234, 0x5400, 0x4321) + bytes([0x0D]) + bytes(4) + b"\x01"
+    mpdu = mhr + bytes(20); psdu = mpdu + ieee_fcs(mpdu)
+    pl = struct.pack("<H", len(psdu)) + psdu + bytes([13, 4, 3, 1, 0, 0, 0]) + bytes(8) + bytes([13, 0x7F])
+    dev.cmds.clear()
+    req(CMD_SET, P_STREAM_RAW, pl, what="secured TX request")
+    sent = b"".join(bytes([w & 0xFF]) if w >> 24 == 0x20 else struct.pack("<I", w)[:3] for w in dev.cmds if w >> 24 in (0x20, 0x23))
+    k = sent.index(mhr[:len(mhr) - 6])
+    assert int.from_bytes(sent[k + len(mhr) - 5:k + len(mhr) - 1], "little") == 102, sent.hex()
+    print("%-56s %10s %4s %10s" % ("path", "ISR cyc", "evs", "events cyc"))
+    for r in rows:
+        if r[0] != "setup":
+            print("%-56s %10s %4d %10d" % (r[0], r[1] if r[1] is not None else "-", r[2], r[3]))
+    isr_max = max(r[1] or 0 for r in rows)
+    print("worst receive ISR with an acknowledgement: %d cycles = %.1f us (+77 entry); it has (n+1)*32 + 192 us from the SOF"
+          % (isr_max, isr_max / MHZ))
+
 if __name__ == "__main__":
+    if "--swack" in sys.argv:
+        main_swack(sys.argv[1])
+        sys.exit(0)
     main(sys.argv[1])
     print("\n-- with the Thread block (CAPS [7]): security in the radio, Enhanced-ACK hold --")
     main(sys.argv[1], zthread=True)

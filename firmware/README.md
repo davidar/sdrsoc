@@ -712,3 +712,27 @@ later). The platform reads the image's feature word `SOC_X_OTR_FLAGS2` once at s
 `SOC_OTR_FLAGS2_ZFOLD` is set; an image without the register reads 0, the unfolded value. The native model takes the
 word from `SOC_Z_FLAGS2` and prints, at exit, the last captured frame's end of SFD beside the firmware's stamp (on the
 core's timer, exact; on the radio clock, where the model's two clock reads may fall a microsecond or more apart).
+
+### Acknowledgements made by the firmware (`SWACK=1`)
+
+By default the radio answers on its own: the 3-byte acknowledgement from the receiver, the Enhanced one from the Thread
+block, with this driver feeding both their tables. With `SWACK=1` the driver makes them itself and the radio only sends
+them: `otrcp/src/swack.c` parses the received header and builds either form (the Enhanced one with its auxiliary
+security header and MIC-32, the CSL IE and a link-metrics IE), and the receive interrupt in `radio.c` takes each frame
+off the ring, answers it if it asks, and arms the bytes on the timed transmitter for 192 us after the frame's last
+symbol. The radio's automatic acknowledgement and the Thread block's Enhanced-ACK flag stay off; the block is still
+needed for its timed transmitter (`CAPS` ZTHREAD), and on a radio without it the build behaves as without `SWACK`.
+
+What changes for the rest of the driver: frames reach the loop through a 4-entry queue filled by the interrupt, each
+with what was sent for it (Frame Pending, secured, key index, frame counter); the frame counter is the firmware's
+alone; a frame of ours waits for an armed acknowledgement to leave the air before it takes the transmitter. Not
+answered, and counted in `otrcp_stats`: a frame that arrives while a timed frame of ours is armed (`swack_busy`: the
+transmitter holds one frame), one a key or security level rules out (`swack_refused`), and one armed too late
+(`swack_late`: the interrupt was held off, for instance by an encrypted BLE reply, whose masked window can exceed the
+slack).
+
+`make swack-test` checks the builder against a reference written from the standard (5,000 random frames).
+`make otrcp-bench SWACK=1` runs the driver path in the ISS against the same reference: bytes and MIC, the armed time,
+the forwarded frame's metadata, results. Cost there: 9.4 us of interrupt for the 3-byte form, 36 to 42 us for a secured
+Enhanced ACK (cached core; the ISS runs about a fifth fast against Verilator), of the 192 us plus the frame's own
+length that the standard allows. Not yet run against the gateware in simulation or on a board.

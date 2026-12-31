@@ -133,7 +133,7 @@ ID_DEFS        = $(if $(PUBLIC_ADDR),-DMYNEWT_VAL_BLE_LL_PUBLIC_DEV_ADDR=$(PUBLI
 ID_DEFS       += $(if $(NET_MAC),-DSOC_NET_MAC='$(NET_MAC)')
 ID_DEFS       += $(if $(NET_ULA),-DSOC_NET_ULA_PREFIX='$(NET_ULA)')
 ID_DEFS       += $(if $(FW_TAG),-DSOC_FW_TAG='"$(FW_TAG)"')
-CFLAGS_COMMON = $(ID_DEFS) $(WDT_DEFS) $(CS_DEFS) $(RFCAT_DEFS) $(NET_DEFS) $(LWIP_INC) $(LWIP_DEFS) $(HCI_DEFS) -DSOC_FW_GIT='"$(SOC_FW_GIT)"' -DNIMBLE_CFG_CONTROLLER=1 -Wall -Wno-unused-function -Wno-unused-variable -Wno-unused-but-set-variable \
+CFLAGS_COMMON = $(ID_DEFS) $(WDT_DEFS) $(SWACK_DEFS) $(CS_DEFS) $(RFCAT_DEFS) $(NET_DEFS) $(LWIP_INC) $(LWIP_DEFS) $(HCI_DEFS) -DSOC_FW_GIT='"$(SOC_FW_GIT)"' -DNIMBLE_CFG_CONTROLLER=1 -Wall -Wno-unused-function -Wno-unused-variable -Wno-unused-but-set-variable \
 	-Wno-address-of-packed-member -std=gnu11 $(PREFIX_MAP)
 ifeq ($(AES),hw)
 CFLAGS_COMMON += -DSOC_AES_HW
@@ -295,7 +295,11 @@ lonotice-air:
 OT_SRC        ?= $(EX)/ext/openthread
 OT_VERSION    ?= $(shell git -C $(OT_SRC) describe --always --dirty --abbrev=7 --exclude='*' 2>/dev/null || echo nogit)
 OTRCP         := $(EX)/otrcp
-OTRCP_SRC     := $(OTRCP)/src/system.c $(OTRCP)/src/radio.c $(OTRCP)/src/diag.c
+# SWACK=1: 802.15.4 acknowledgements are made by this firmware (otrcp/src/swack.c, radio.c "acknowledgements from this
+# firmware") and sent by the radio's timed transmitter; the radio's own automatic acknowledgement stays off. Needs a
+# radio with the Thread block (CAPS ZTHREAD); on one without, the build behaves as without SWACK.
+OTRCP_SRC     := $(OTRCP)/src/system.c $(OTRCP)/src/radio.c $(OTRCP)/src/diag.c $(if $(filter 1,$(SWACK)),$(OTRCP)/src/swack.c)
+SWACK_DEFS    := $(if $(filter 1,$(SWACK)),-DSOC_OTR_SWACK)
 OT_LIBS        = $(addprefix $(OUT)/otrcp-libs-$(1)/ot/,src/ncp/libopenthread-rcp.a src/core/libopenthread-radio.a \
 	src/lib/spinel/libopenthread-spinel-rcp.a src/lib/hdlc/libopenthread-hdlc.a third_party/mbedtls/repo/library/libmbedcrypto.a)
 OT_INC         = -I$(OTRCP)/include -I$(OT_SRC)/include -I$(OT_SRC)/examples/platforms $(if $(OTRCP_EUI64),-DOTRCP_EUI64=$(OTRCP_EUI64))
@@ -354,9 +358,9 @@ otrcp-bench: check-nimble check-ot $(OUT)/rv32-ot/include/syscfg/syscfg.h $(GEN_
 	$(RV)gcc $(subst $(RVARCH),rv32im_zicsr,$(RVFLAGS)) -DSOC_OTRCP $(CFLAGS_COMMON) \
 	  $(subst $(OUT)/$(T)/include,$(OUT)/rv32-ot/include,$(INC)) $(OT_INC) -nostartfiles -Wl,--gc-sections \
 	  -T $(EX)/arch/rv32/soc.ld -Wl,--defsym=vfprintf=__i_vfprintf -o $(OUT)/otrcp-bench/otrcp_bench.elf \
-	  $(EX)/arch/rv32/start.S $(EX)/test/otrcp_bench.c $(OTRCP_SRC) $(EX)/src/rxcal.c $(NPL)/src/npl_bare.c $(EX)/src/soc_hal_timer.c \
+	  $(EX)/arch/rv32/start.S $(EX)/test/otrcp_bench.c $(OTRCP_SRC) $(if $(filter 1,$(SWACK)),$(DRV)/src/aes128.c $(DRV)/src/ccm_hw.c) $(EX)/src/rxcal.c $(NPL)/src/npl_bare.c $(EX)/src/soc_hal_timer.c \
 	  $(NIMBLE)/porting/nimble/src/os_cputime.c $(EX)/arch/rv32/arch.c \
 	  -Wl,--start-group $(addprefix $(OUT)/otrcp-libs-rv32im/ot/,src/ncp/libopenthread-rcp.a src/core/libopenthread-radio.a \
 	  src/lib/spinel/libopenthread-spinel-rcp.a src/lib/hdlc/libopenthread-hdlc.a \
 	  third_party/mbedtls/repo/library/libmbedcrypto.a) -Wl,--end-group -lc -lgcc
-	$(PYTHON) -I $(EX)/test/otrcp_bench.py $(OUT)/otrcp-bench/otrcp_bench.elf
+	$(PYTHON) -I $(EX)/test/otrcp_bench.py $(OUT)/otrcp-bench/otrcp_bench.elf $(if $(filter 1,$(SWACK)),--swack)

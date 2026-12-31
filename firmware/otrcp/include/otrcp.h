@@ -55,6 +55,9 @@ struct otrcp_stats {
     uint32_t floor_samples;           /* energy-register floor samples taken (radio.c measured floor) */
     int8_t floor_meas_dbm;            /* the measured channel-13 floor (dBm, input-referred), valid with cca_floor_measured */
     bool cca_floor_measured;          /* the last cfg 25 was clamped on the measured floor (else the block's model) */
+    /* acknowledgements made by this firmware (SWACK=1): armed in each form, not made (no key, level, ...), not armed
+     * because a timed frame of ours held the transmitter, their results, and frames left on the ring by a full queue */
+    uint32_t swack_imm, swack_enh, swack_refused, swack_busy, swack_sent, swack_late, swack_other, swq_full;
 };
 extern struct otrcp_stats otrcp_stats;
 #endif
