@@ -735,4 +735,10 @@ slack).
 `make otrcp-bench SWACK=1` runs the driver path in the ISS against the same reference: bytes and MIC, the armed time,
 the forwarded frame's metadata, results. Cost there: 9.4 us of interrupt for the 3-byte form, 36 to 42 us for a secured
 Enhanced ACK (cached core; the ISS runs about a fifth fast against Verilator), of the 192 us plus the frame's own
-length that the standard allows. Not yet run against the gateware in simulation or on a board.
+length that the standard allows. On the core in Verilator (`gateware/tests/test_otrcp.py`) the 3-byte form is armed
+26.8 us after the frame's EOF.
+
+On a board, as a router on a Thread network of commercial routers: 330 echo requests to two neighbours, all
+answered, and of the 600 frames they sent back with an acknowledgement request one was retried. The same firmware with
+the transmitter's time word left out: 194 of 207 retried. Every frame there was of the 2006 form, so the Enhanced ACK,
+its CSL and link-metrics IEs, and the two counted collisions above have run in simulation only.
