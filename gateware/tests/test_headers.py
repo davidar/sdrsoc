@@ -59,8 +59,9 @@ def test_radio_numbers():
 def test_rfcat_limits():
     """a floor for each of the four rates that rfcat_bits.c asks for, small enough for its table of bytes"""
     d = H.numbers(W.rfcat_limits_h())
-    assert d == W.rfcat() and d.keys() == {"RFC_CW_RUN_US", *("RFC_CW_DEV_MIN_%d" % r for r in range(4))}
-    assert d.pop("RFC_CW_RUN_US") and max(d.values()) < 256
+    rx = {"RFC_RX_OP", "RFC_RX_CAPTURE", "RFC_RX_SAMPLE_HZ", "RFC_RX_GAIN", *("RFC_RX_%s_%d" % (n, r) for n in ("RATIO", "MID") for r in range(4))}
+    assert d == W.rfcat() and d.keys() == {"RFC_CW_RUN_US", *("RFC_CW_DEV_MIN_%d" % r for r in range(4))} | rx
+    assert d.pop("RFC_CW_RUN_US") and d.pop("RFC_RX_SAMPLE_HZ") and max(d.values()) < 256
 
 
 def test_opcodes_in_the_firmwares_sources():
