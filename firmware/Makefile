@@ -139,7 +139,7 @@ ifeq ($(AES),hw)
 CFLAGS_COMMON += -DSOC_AES_HW
 endif
 
-.PHONY: corestat-smoke rfcat-test lwip-host lwip-test lwip-bench native rv32 test smoke silence-smoke txpwr-test enc-test lonotice-test lonotice-air enc-air rpa-bench air-test check-nimble otrcp-libs native-otrcp rv32-otrcp check-ot otrcp-bench
+.PHONY: corestat-smoke rfcat-test swack-test lwip-host lwip-test lwip-bench native rv32 test smoke silence-smoke txpwr-test enc-test lonotice-test lonotice-air enc-air rpa-bench air-test check-nimble otrcp-libs native-otrcp rv32-otrcp check-ot otrcp-bench
 check-nimble:
 	@test -d $(NIMBLE)/nimble/controller/src || { echo "NIMBLE=$(NIMBLE) is not a mynewt-nimble tree: $(GET_EXT)"; exit 1; }
 	@for o in BLE_LL_EXT_SCHED_BLOCK BLE_PHY_ENC_TX_FIT BLE_PHY_TX_STAGE; do grep -q "^    $$o:" $(NIMBLE)/nimble/controller/syscfg.yml || \
@@ -241,6 +241,13 @@ rfcat-test: $(GEN)/sdrsoc/rfcat_limits.h
 	@mkdir -p $(OUT)
 	gcc -O1 -g -Wall -Wextra -I$(GEN) -I$(EX)/include -o $(OUT)/rfcat_test $(EX)/test/rfcat_test.c $(EX)/src/rfcat_bits.c
 	$(OUT)/rfcat_test
+
+# the acknowledgement builder for the core (otrcp/src/swack.c) against a reference from the standard
+swack-test:
+	@mkdir -p $(OUT)
+	gcc -O1 -g -Wall -Wextra -I$(OTRCP)/include -I$(DRV)/src -o $(OUT)/swack_test $(EX)/test/swack_test.c $(OTRCP)/src/swack.c \
+	  $(DRV)/src/aes128.c
+	$(PYTHON) -I $(EX)/test/swack_test.py $(OUT)/swack_test
 
 lonotice-test:
 	@mkdir -p $(OUT)
