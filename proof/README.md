@@ -241,3 +241,78 @@ The code memory is one address and its word, two constants that no node of the c
 
 A new version of the core with the same structure often needs new certificates only, which `prove.sh` finds by itself. If an invariant no
 longer holds, `prove.py NET.btor OUT --only NAME --search` prints a counterexample.
+
+## Transmit-buffer ownership
+
+Two local checks cover the handoff between RfCat and OpenThread. They can run independently of the ISA proof.
+
+- Run `make -C firmware rfcat-owner-test` with the native firmware build dependencies. The test links the endpoint with
+  OpenThread's real claim and release functions. It simulates the registers and timer events. When the LO is away
+  after a successful claim, the endpoint must release the hardware and software owners, including after a retry.
+  The next claim must consult the hardware even if the previous hardware lease would have expired.
+- Run `python3 proof/ownership.py` with the gateware environment and Yosys. It checks the generated SoC RTLIL
+  with arbitrary initial registers and resets inactive. A write of zero to TX_OWN clears ownership on the next clock.
+  A fresh claim fails if buf_idle is low. A claim with buf_idle high succeeds after eight clocks without a merged
+  command and no merged command on the claim clock. The expected SAT counterexample (printed as FAIL by Yosys)
+  shows why seven prior clocks are insufficient for arbitrary history.
+
+The SAT checks trust Yosys and its solver. They start at accepted data-bus accesses and take the merged commands
+and radio status as inputs. Whether a firmware store reaches that boundary and whether MegaPhy returns to idle
+remain open. The checks do not establish a bound on recovery of the whole station.
+
+## How long can channel assessment take?
+
+Run `python3 proof/mac/check.py` with Amaranth, `amaranth_zigbee` and Yosys.
+For a sibling amaranth-sdr checkout, add `../amaranth-sdr/packages/amaranth-zigbee/src`
+to PYTHONPATH. The generated circuit and SAT logs stay under `proof/build/mac`.
+
+From the first clock after an idle MacTx accepts a CSMA GO, it reaches a transmit
+request or reports channel access failure within **4,492,825 clocks** (37.441 ms
+rounded up at 120 MHz). With carrier sensing enabled and continuously busy it
+reports failure. This assumes no reset and fixed settings of four backoffs and
+exponents 3 through 5. Firmware can select other retry counts.
+
+The five attempts allow 7, 15, 31, 31 and 31 random slots respectively.
+Each slot costs 38,400 clocks. Each attempt also costs 15,360 clocks of
+channel assessment and five state transitions. The proof assigns a remaining
+clock budget to each phase. Yosys checks that GO establishes the bound and
+that every subsequent clock either decreases the budget or finishes the
+decision. It considers arbitrary register values across two consecutive
+clocks. The induction argument is manual. Holding the timer register fixed
+must make the check fail.
+
+The request persists until granted. Grant takes MacTx into TX. These checks
+give no deadline for a grant, sending the frame, receiving an acknowledgement
+or delivering a result to firmware. The 50 ms timer in firmware/otrcp/src/radio.c
+covers more than channel assessment.
+
+## Progress across interfaces
+
+[Progress](progress/README.md) gives conditional bounds for the Thread
+command loop and service of a selected FIFO entry. The [trace checker](observe/README.md)
+runs the full firmware in the joint simulator and checks command and RAM
+deadlines with the same monitor. The radio status inputs are simulated.
+
+[Linked polling proofs](loops/README.md) generate RV32 proofs for short
+status waits directly from a firmware binary and its ELF. Two use the
+command merge bound. Two expose the device readiness deadline as a premise.
+
+[Bus progress](bus/README.md) covers held CPU writes to the command and
+two mailbox FIFOs. The generated send goals follow a word from cmd entry
+to acknowledgement and merge input under explicit service assumptions.
+
+[Digital radio recovery](observe/PHY.md) compares repeated service
+attempts on a reduced MegaPhy simulation with the compiled firmware.
+It includes a separate SAT check of the receiver enable registers.
+
+[Event dispatch](dispatch/README.md) follows the linked OpenThread callback
+to its first Spinel read and bounds the receive batch. A separate SoC
+check covers the FIFO read and the external interrupt signal.
+
+[Wake and continued service](dispatch/README.md#wake-and-continued-service)
+covers CPU interrupt timing, the idle return path, and two linked paths
+that request a new OpenThread event.
+
+[Callback return bounds](flow/README.md) checks linked instruction
+budgets against RV32 execution and identifies which unresolved loops
+and indirect calls ran while service requests waited.

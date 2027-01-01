@@ -1,0 +1,72 @@
+-- SPDX-License-Identifier: MIT
+from Prim.Native.Nat use suc, ℕ, ◌+◌, ◌%◌, ◌≤◌
+from std.List use List, [], ◌∷◌
+from std.Bool use Bool, cond, true, false, not, ◌&&◌, ◌||◌
+from native.Bool use eqb, ltb
+from std.Path use ◌≡◌, refl
+from core.Base use elem
+from core.Rv32 use fetch, legal, W, opc, rd, is_branch, imm_b, imm_j, is_jalr, MRET, WFI, ECALL, EBREAK
+from core.Rank use sum, Move, Done, paid
+
+-- Both choices are checked, independently of the register contents.
+abbrev pub transfer : (ℕ → ℕ) → ℕ → Bool → List ℕ
+transfer code pc taken =
+  let pair = fetch code pc in
+  let w = pair.0 in
+  let next = (pc + pair.1) % W in
+  let dest = (pc + imm_j w) % W in
+  cond (is_jalr w) []
+    (cond (eqb (opc w) 111) (cond (eqb (rd w) 1) (dest ∷ next ∷ []) (dest ∷ []))
+       (cond (is_branch w && taken) (((pc + imm_b w) % W) ∷ []) (next ∷ [])))
+
+abbrev supported : ℕ → Bool
+supported w = legal w && not (eqb w MRET || eqb w WFI || eqb w ECALL || eqb w EBREAK)
+    && (not (is_jalr w) || eqb w 32871)
+    && (not (eqb (opc w) 111) || eqb (rd w) 0 || eqb (rd w) 1)
+
+unfoldable pub closed : List ℕ → List ℕ → Bool
+closed universe [] = true
+closed universe (pc ∷ rest) = elem pc universe && closed universe rest
+
+abbrev pub fits : List ℕ → (ℕ → ℕ) → (ℕ → List ℕ → ℕ) → ℕ → List ℕ → Bool
+fits universe cost toll pc front = closed universe front && ltb (sum cost front) (cost pc + toll pc front)
+
+unfoldable pub good : (ℕ → ℕ) → (ℕ → ℕ) → (ℕ → List ℕ → ℕ) → List ℕ → List ℕ → Bool
+good code cost toll universe [] = true
+good code cost toll universe (pc ∷ rest) = supported (fetch code pc).0
+    && fits universe cost toll pc (transfer code pc true) && fits universe cost toll pc (transfer code pc false)
+    && good code cost toll universe rest
+
+pub record Edge (code : ℕ → ℕ) (pcs : List ℕ) (pc : ℕ) (front : List ℕ) : Type 0 where
+  pub member : elem pc pcs ≡ true
+  pub choice : Bool
+  pub path : front ≡ transfer code pc choice
+
+pub local : (code cost : ℕ → ℕ) (toll : ℕ → List ℕ → ℕ) (universe pcs : List ℕ) → good code cost toll universe pcs ≡ true
+    → (pc : ℕ) → elem pc pcs ≡ true → (b : Bool) → fits universe cost toll pc (transfer code pc b) ≡ true
+unfolding elem good
+local code cost toll universe [] ok pc found b = grind only (found)
+local code cost toll universe (x ∷ xs) ok pc found b =
+  pick (local code cost toll universe xs) (eqb pc x) refl
+  where
+    pick : (good code cost toll universe xs ≡ true → (k : ℕ) → elem k xs ≡ true
+              → (c : Bool) → fits universe cost toll k (transfer code k c) ≡ true)
+        → (same : Bool) → eqb pc x ≡ same → fits universe cost toll pc (transfer code pc b) ≡ true
+    pick more false e = more (grind only (ok)) pc (grind only (found, e)) b
+    pick more true e = choose b refl
+      where
+        choose : (c : Bool) → b ≡ c → fits universe cost toll pc (transfer code pc b) ≡ true
+        choose true h = grind only (ok, e, h)
+        choose false h = grind only (ok, e, h)
+
+pub bound : (code cost : ℕ → ℕ) (toll : ℕ → List ℕ → ℕ) (pcs : List ℕ) → good code cost toll pcs pcs ≡ true
+    → (I : ℕ → Type 0) (stack : ℕ → List ℕ) (t : ℕ → ℕ) (gap root : ℕ) → stack 0 ≡ root ∷ []
+    → (run : (j pc : ℕ) (tail : List ℕ) → stack j ≡ pc ∷ tail → I j → Move (Edge code pcs) I stack t gap j pc tail)
+    → (left : ℕ → ℕ) → ((j pc : ℕ) (tail : List ℕ) (at : stack j ≡ pc ∷ tail) (inv : I j)
+         → left (suc j) + toll pc (run j pc tail at inv).front ≤ left j)
+    → I 0 → Done I stack t 0 (cost root + left 0) gap
+unfolding sum
+bound code cost toll pcs ok I stack t gap root start run left budget inv =
+  paid (Edge code pcs) cost toll left
+    (λ pc front e. grind only (e.path, local code cost toll pcs pcs ok pc e.member e.choice))
+    I stack t gap run budget (cost root + left 0) 0 (root ∷ []) start (omega) inv

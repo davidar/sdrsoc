@@ -1,0 +1,43 @@
+-- SPDX-License-Identifier: MIT
+-- A call can consume several units. Nothing between the header and
+-- the call may replenish the remaining allowance.
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌, ◌≤◌
+from std.Bool use Bool, false, true
+from std.Path use refl, ◌≡◌
+from core.Batch use Result, ticks
+
+pub record Trip (I E : ℕ → Type 0) (left t : ℕ → ℕ) (span j : ℕ) : Type 0 where
+  pub next : ℕ
+  pub taken : Bool
+  pub before : ℕ
+  pub prefix : taken ≡ true → before ≤ left j
+  pub spend : taken ≡ true → left next < before
+  pub repeat : taken ≡ true → I next
+  pub exit : taken ≡ false → E next
+  pub by : t next ≤ t j + span
+
+-- The last trip may exit without spending anything.
+pub leave : (I E : ℕ → Type 0) (left t : ℕ → ℕ) (span : ℕ)
+    → ((j : ℕ) → I j → Trip I E left t span j)
+    → (fuel j : ℕ) → I j → left j ≤ fuel
+    → Result E t (t j + ticks (suc fuel) span)
+unfolding ticks
+leave I E left t span visit zero j h cap =
+  pick v.taken refl
+  where
+    v : Trip I E left t span j
+    v = visit j h
+    pick : (b : Bool) → v.taken ≡ b → Result E t (t j + ticks (suc zero) span)
+    pick true e = record { index = j; reached = grind only (cap, v.prefix e, v.spend e); by = omega }
+    pick false e = record { index = v.next; reached = v.exit e; by = grind only (v.by) }
+leave I E left t span visit (suc n) j h cap =
+  pick (leave I E left t span visit n v.next) v.taken refl
+  where
+    v : Trip I E left t span j
+    v = visit j h
+    pick : (I v.next → left v.next ≤ n → Result E t (t v.next + ticks (suc n) span))
+        → (b : Bool) → v.taken ≡ b → Result E t (t j + ticks (suc (suc n)) span)
+    pick recurse true e =
+      let r = recurse (v.repeat e) (grind only (cap, v.prefix e, v.spend e)) in
+      record { index = r.index; reached = r.reached; by = grind only (v.by, r.by) }
+    pick recurse false e = record { index = v.next; reached = v.exit e; by = grind only (v.by) }

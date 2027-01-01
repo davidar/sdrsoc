@@ -1,0 +1,77 @@
+-- SPDX-License-Identifier: MIT
+-- Abstract machine. The leftmost PC runs next. A call replaces it by
+-- the callee and a continuation, a return by [], and a branch by one PC.
+from Prim.Native.Nat use ℕ, zero, suc, ◌+◌, ◌≤◌, ◌<◌
+from std.List use List, [], ◌∷◌
+from std.Path use ◌≡◌
+
+unfoldable pub sum : (ℕ → ℕ) → List ℕ → ℕ
+sum cost [] = 0
+sum cost (x ∷ xs) = cost x + sum cost xs
+
+unfoldable pub push : List ℕ → List ℕ → List ℕ
+push [] tail = tail
+push (x ∷ xs) tail = x ∷ push xs tail
+
+add : (cost : ℕ → ℕ) (front tail : List ℕ)
+    → sum cost (push front tail) ≡ sum cost front + sum cost tail
+unfolding sum push
+add cost [] tail = omega
+add cost (x ∷ xs) tail = grind only (add cost xs tail)
+
+unfoldable pub ticks : ℕ → ℕ → ℕ
+ticks zero gap = 0
+ticks (suc n) gap = gap + ticks n gap
+
+pub record Move (allowed : ℕ → List ℕ → Type 0)
+    (I : ℕ → Type 0) (stack : ℕ → List ℕ) (t : ℕ → ℕ) (gap j pc : ℕ) (tail : List ℕ) : Type 0 where
+  pub keep : I (suc j)
+  pub front : List ℕ
+  pub edge : allowed pc front
+  pub next : stack (suc j) ≡ push front tail
+  pub pace : t (suc j) ≤ t j + gap
+
+pub record Done (I : ℕ → Type 0) (stack : ℕ → List ℕ) (t : ℕ → ℕ) (j n gap : ℕ) : Type 0 where
+  pub index : ℕ
+  pub holds : I index
+  pub empty : stack index ≡ []
+  pub later : j ≤ index
+  pub steps : index ≤ j + n
+  pub by : t index ≤ t j + ticks n gap
+
+pub paid : (allowed : ℕ → List ℕ → Type 0) (cost : ℕ → ℕ)
+    (toll : ℕ → List ℕ → ℕ) (left : ℕ → ℕ)
+    → ((pc : ℕ) (front : List ℕ) → allowed pc front → sum cost front < cost pc + toll pc front)
+    → (I : ℕ → Type 0) (stack : ℕ → List ℕ) (t : ℕ → ℕ) (gap : ℕ)
+    → (run : (j pc : ℕ) (tail : List ℕ) → stack j ≡ pc ∷ tail → I j → Move allowed I stack t gap j pc tail)
+    → ((j pc : ℕ) (tail : List ℕ) (at : stack j ≡ pc ∷ tail) (inv : I j)
+        → left (suc j) + toll pc (run j pc tail at inv).front ≤ left j)
+    → (n j : ℕ) (pending : List ℕ) → stack j ≡ pending → sum cost pending + left j ≤ n
+    → I j → Done I stack t j n gap
+unfolding sum ticks
+paid allowed cost toll left check I stack t gap run budget zero j [] at cap inv =
+  record { index = j; holds = inv; empty = at; later = omega; steps = omega; by = omega }
+paid allowed cost toll left check I stack t gap run budget zero j (pc ∷ tail) at cap inv =
+  let v = run j pc tail at inv in
+  record { index = j; holds = inv; empty = grind only (cap, check pc v.front v.edge, budget j pc tail at inv)
+         ; later = omega; steps = omega; by = omega }
+paid allowed cost toll left check I stack t gap run budget (suc n) j [] at cap inv =
+  record { index = j; holds = inv; empty = at; later = omega; steps = omega; by = omega }
+paid allowed cost toll left check I stack t gap run budget (suc n) j (pc ∷ tail) at cap inv =
+  let v = run j pc tail at inv in
+  let smaller : sum cost (push v.front tail) + left (suc j) ≤ n =
+        grind only (cap, add cost v.front tail, check pc v.front v.edge, budget j pc tail at inv) in
+  let r = paid allowed cost toll left check I stack t gap run budget n (suc j) (push v.front tail) v.next smaller v.keep in
+  record { index = r.index; holds = r.holds; empty = r.empty; later = grind only (r.later)
+         ; steps = grind only (r.steps); by = grind only (r.by, v.pace) }
+
+pub finish : (allowed : ℕ → List ℕ → Type 0) (cost : ℕ → ℕ)
+    → ((pc : ℕ) (front : List ℕ) → allowed pc front → sum cost front < cost pc)
+    → (I : ℕ → Type 0) (stack : ℕ → List ℕ) (t : ℕ → ℕ) (gap : ℕ)
+    → ((j pc : ℕ) (tail : List ℕ) → stack j ≡ pc ∷ tail → I j → Move allowed I stack t gap j pc tail)
+    → (n j : ℕ) (pending : List ℕ) → stack j ≡ pending → sum cost pending ≤ n
+    → I j → Done I stack t j n gap
+finish allowed cost check I stack t gap run n j pending at cap inv =
+  paid allowed cost (λ pc front. 0) (λ k. 0)
+    (λ pc front e. grind only (check pc front e)) I stack t gap run
+    (λ k pc tail eq h. omega) n j pending at (omega) inv

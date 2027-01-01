@@ -1,0 +1,41 @@
+-- SPDX-License-Identifier: MIT
+from Prim.Native.Nat use ℕ, zero, suc, ◌+◌, ◌*◌, ◌<◌, ◌≤◌
+from std.Bool use Bool, true, false
+from std.Path use ◌≡◌, refl
+from core.Rv32 use Cpu, step, fetch, misaligned
+from core.Base use elem
+from std.List use List
+
+pub record Run (code : ℕ → ℕ) (pcs : List ℕ) (s : ℕ → Cpu) (ld : ℕ → ℕ) : Type 0 where
+  pub advance : (j : ℕ) → elem (s j).pc pcs ≡ true → s (suc j) ≡ step code (s j) (ld j)
+  pub aligned : (j : ℕ) → elem (s j).pc pcs ≡ true → misaligned (s j) (fetch code (s j).pc).0 ≡ false
+
+pub record Visit (I : ℕ → ℕ → Type 0) (E : ℕ → Type 0) (n j : ℕ) : Type 0 where
+  pub more : Bool
+  pub exit : more ≡ false → E (suc j)
+  pub positive : more ≡ true → 0 < n
+  pub repeat : more ≡ true → (m : ℕ) → n ≡ suc m → I m (suc (suc (suc (suc j))))
+
+pub record Left (E : ℕ → Type 0) (n j : ℕ) : Type 0 where
+  pub at : ℕ
+  pub exit : E at
+  pub later : j < at
+  pub count : at ≤ j + 1 + 4 * n
+
+pub leave : (I : ℕ → ℕ → Type 0) (E : ℕ → Type 0)
+  → ((n j : ℕ) → I n j → Visit I E n j) → (n j : ℕ) → I n j → Left E n j
+leave I E visit zero j start =
+  let v = visit 0 j start in
+  record { at = suc j; exit = v.exit (grind only (v.positive)); later = omega; count = omega }
+leave I E visit (suc n) j start =
+  choose (leave I E visit n (suc (suc (suc (suc j))))) v.more refl
+  where
+    v : Visit I E (suc n) j
+    v = visit (suc n) j start
+    choose : (I n (suc (suc (suc (suc j)))) → Left E n (suc (suc (suc (suc j)))))
+        → (b : Bool) → v.more ≡ b → Left E (suc n) j
+    choose recurse false e =
+      record { at = suc j; exit = v.exit e; later = omega; count = omega }
+    choose recurse true e =
+      let r = recurse (v.repeat e n refl) in
+      record { at = r.at; exit = r.exit; later = grind only (r.later); count = grind only (r.count) }

@@ -1,0 +1,112 @@
+-- SPDX-License-Identifier: MIT
+from Prim.Native.Nat use suc, ℕ, ◌≤◌, ◌+◌, ◌%◌, ◌/◌, ◌*◌
+from std.List use List, [], ◌∷◌
+from std.Bool use Bool, false, true
+from std.Path use refl, ◌≡◌
+from core.Rv32 use Cpu, fetch, misaligned, step, W, f3, rs1, rs2, taken
+from core.Cert use transfer, Edge, bound, good, local, closed
+from core.Rank use push, Move, ticks
+from core.Base use elem
+from native.Bool use eqb
+
+unfoldable pub target : ℕ → List ℕ → ℕ
+target ra [] = ra % W / 2 * 2
+target ra (pc ∷ rest) = pc
+
+abbrev pub choice : (ℕ → ℕ) → Cpu → Bool
+choice code c =
+  let w = (fetch code c.pc).0 in
+  taken (f3 w) (c.x (rs1 w)) (c.x (rs2 w))
+
+abbrev pub Follows : (ℕ → ℕ) → ℕ → Type 0
+Follows code pc = (c : Cpu) (ld : ℕ) → c.pc ≡ pc → misaligned c (fetch code pc).0 ≡ false
+   → (step code c ld).pc ≡ target (c.x 1) (transfer code pc (choice code c))
+
+
+unfoldable pub Sites : (ℕ → ℕ) → List ℕ → Type 0
+Sites code [] = true ≡ true
+Sites code (p ∷ ps) = Follows code p × Sites code ps
+
+select : (code : ℕ → ℕ) (pcs : List ℕ) → Sites code pcs
+   → (pc : ℕ) → elem pc pcs ≡ true → Follows code pc
+unfolding Sites elem
+select code [] sites pc found c ld at aligned = grind only (found)
+select code (p ∷ ps) sites pc found c ld at aligned =
+  pick (select code ps sites.1) (eqb pc p) refl
+  where
+    pick : ((k : ℕ) → elem k ps ≡ true → Follows code k)
+        → (same : Bool) → eqb pc p ≡ same
+        → (step code c ld).pc ≡ target (c.x 1) (transfer code pc (choice code c))
+    pick more false e = more pc (grind only (found, e)) c ld at aligned
+    pick more true e = grind only (e, sites.0 c ld (grind only (at, e)) (grind only (aligned, e)))
+
+unfoldable pub top : ℕ → List ℕ → ℕ
+top ra [] = ra
+top ra (pc ∷ tail) = pc
+
+join : (ra link : ℕ) (front tail : List ℕ)
+    → (front ≡ [] → link % W / 2 * 2 ≡ top ra tail)
+    → target link front ≡ top ra (push front tail)
+unfolding top push target
+join ra link [] tail restore = restore refl
+join ra link (pc ∷ rest) tail restore = refl
+
+abbrev pub path : (ℕ → ℕ) → Cpu → ℕ → List ℕ
+path code c pc = transfer code pc (choice code c)
+
+pub record Run (code : ℕ → ℕ) (s : ℕ → Cpu) (t : ℕ → ℕ)
+    (stack : ℕ → List ℕ) (ra gap j pc : ℕ) (tail : List ℕ) : Type 0 where
+  pub ld : ℕ
+  pub aligned : misaligned (s j) (fetch code pc).0 ≡ false
+  pub advance : s (suc j) ≡ step code (s j) ld
+  pub pace : t (suc j) ≤ t j + gap
+  pub shadow : stack (suc j) ≡ push (path code (s j) pc) tail
+  pub restore : path code (s j) pc ≡ [] → (s j).x 1 % W / 2 * 2 ≡ top ra tail
+
+preserve : (pcs front tail : List ℕ) → closed pcs front ≡ true → closed pcs tail ≡ true
+    → closed pcs (push front tail) ≡ true
+unfolding closed push
+preserve pcs [] tail a b = b
+preserve pcs (p ∷ ps) tail a b = grind only (a, preserve pcs ps tail (grind only (a)) b)
+
+abbrev synced : List ℕ → (s : ℕ → Cpu) → (ℕ → List ℕ) → ℕ → ℕ → Type 0
+synced pcs s stack ra j = ((s j).pc ≡ top ra (stack j)) × (closed pcs (stack j) ≡ true)
+
+unfoldable move : (code cost : ℕ → ℕ) (toll : ℕ → List ℕ → ℕ) (pcs : List ℕ) → good code cost toll pcs pcs ≡ true → Sites code pcs
+    → (s : ℕ → Cpu) (t : ℕ → ℕ) (stack : ℕ → List ℕ) (ra gap j pc : ℕ) (tail : List ℕ)
+    → stack j ≡ pc ∷ tail → synced pcs s stack ra j → Run code s t stack ra gap j pc tail
+    → Move (Edge code pcs) (synced pcs s stack ra) stack t gap j pc tail
+unfolding top closed
+move code cost toll pcs ok sites s t stack ra gap j pc tail at inv r =
+  let member : elem pc pcs ≡ true = grind only (inv.1, at) in
+  let fit = local code cost toll pcs pcs ok pc member (choice code (s j)) in
+  let cover = preserve pcs (path code (s j) pc) tail (grind only (fit)) (grind only (inv.1, at)) in
+  let h = select code pcs sites pc member (s j) r.ld (grind only (at, inv.0)) r.aligned in
+  let k = join ra ((s j).x 1) (path code (s j) pc) tail r.restore in
+  record { front = path code (s j) pc; next = r.shadow; pace = r.pace
+         ; edge = record { member = member; choice = choice code (s j); path = refl }
+         ; keep = (grind only (r.advance, r.shadow, h, k), grind only (cover, r.shadow)) }
+
+pub record Return (s : ℕ → Cpu) (t : ℕ → ℕ) (ra n gap : ℕ) : Type 0 where
+  pub index : ℕ
+  pub resumed : (s index).pc ≡ ra
+  pub steps : index ≤ n
+  pub by : t index ≤ t 0 + ticks n gap
+
+pub resume : (code cost : ℕ → ℕ) (toll : ℕ → List ℕ → ℕ) (pcs : List ℕ) → good code cost toll pcs pcs ≡ true → Sites code pcs
+    → (s : ℕ → Cpu) (t : ℕ → ℕ) (stack : ℕ → List ℕ) (ra gap root : ℕ)
+    → elem root pcs ≡ true → stack 0 ≡ root ∷ [] → (s 0).pc ≡ root
+    → ((j pc : ℕ) (tail : List ℕ) → stack j ≡ pc ∷ tail → (s j).pc ≡ pc
+       → Run code s t stack ra gap j pc tail)
+    → (left : ℕ → ℕ) → ((j pc : ℕ) (tail : List ℕ) → stack j ≡ pc ∷ tail → (s j).pc ≡ pc
+         → left (suc j) + toll pc (path code (s j) pc) ≤ left j)
+    → Return s t ra (cost root + left 0) gap
+unfolding top closed move
+resume code cost toll pcs ok sites s t stack ra gap root inside start entry run left budget =
+  let d = bound code cost toll pcs ok (synced pcs s stack ra) stack t gap root start
+    (λ j pc tail at inv. move code cost toll pcs ok sites s t stack ra gap j pc tail at inv
+      (run j pc tail at (grind only (at, inv.0))))
+    left (λ j pc tail at inv. budget j pc tail at (grind only (at, inv.0)))
+    (grind only (entry, start), grind only (inside, start)) in
+  record { index = d.index; resumed = grind only (d.empty, d.holds.0)
+         ; steps = grind only (d.steps); by = d.by }
