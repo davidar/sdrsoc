@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 /* Core health counters (make CORESTAT=1 -> SOC_CORESTAT; default off, and then nothing here is compiled in): is the
  * core fast enough for what it runs? Read with vendor command 0xFFF6 (OCF 0x3F6, answered in the LL task):
- *   parameters [0] page (0 core, 1 radio + HCI, 2 OpenThread RCP), optional [1] = 1: after the read the page's maxima and
+ *   parameters [0] page (0 core, 1 radio + HCI, 2 OpenThread RCP, 3 RfCat endpoint), optional [1] = 1: after the read the page's maxima and
  *   minima start again (counts never do, so a poller that clears gets the extremes of its own interval)
  *   returns [0] format (SOC_CS_FORMAT), [1] page, [2] pages in this firmware, [3] 0, then the page's u32s, little-endian,
  *   in the order of the structs below. Unknown page or length: 0x12. New fields are appended; readers take what is there.
@@ -17,7 +17,7 @@
 
 #define SOC_CS_OCF          0x3F6
 #define SOC_CS_FORMAT       1
-#define SOC_CS_PAGES        3
+#define SOC_CS_PAGES        4
 #define SOC_CS_LONG_CYC     (100u * 120u)       /* "long": interrupts not served for 100 us (T_IFS leaves 144 us) */
 #define SOC_CS_HWERR_ASSERT 0xA0
 #define SOC_CS_HWERR_TRAP   0xA1
@@ -68,6 +68,11 @@ struct soc_cs_otrcp {
     uint32_t rx_frames, rx_forwarded, rx_ring_max, rx_ring_dropped;
     uint32_t ev_dropped, spl_rx_max, spl_rx_dropped;
     uint32_t tx, tx_acked, tx_noack, tx_caf, tx_lost, tx_claim_retry, resets;
+};
+struct soc_cs_rfcat {           /* the RfCat endpoint's counters (rfcat.h, struct rfc_stats has their meaning); zeros without it */
+    uint32_t msgs, bad_msgs, xmit, sent, refused, guard, lost, busy_retries;
+    uint32_t rx_on, rx_frames, rx_crc_bad, rx_cut, rx_no_peer, rx_weak;
+    uint32_t rx_dbm, rx_cs_dbm;     /* signed: the last frame's strength, and the carrier-sense threshold it met (-128: none), dBm */
 };
 struct soc_panic_rec { uint32_t magic, seen, boots, panics, what, a, b, us; };
 #define SOC_PANIC_MAGIC     0x6D675043u         /* a historical value; host software checks it */

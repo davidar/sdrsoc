@@ -193,6 +193,24 @@ int main(void)
     CHECK(rfc_rx_config(img, 2440, &x) == RFC_R_RATE, "rx rate");
     img[RFC_MDMCFG4] = 0x0D; img[RFC_MDMCFG2] = 0x32;   /* ASK/OOK */
     CHECK(rfc_rx_config(img, 2440, &x) == RFC_R_MOD, "rx modulation");
+    /* strength: the register is 2 x (dBm + the offset), ending at 127 and -128 */
+    CHECK((int8_t)rfc_rx_rssi(-60) == 2 * (RFC_RX_RSSI_OFFSET_DB - 60) && rfc_rx_rssi(0) == 127 && rfc_rx_rssi(-140) == 0x80, "rssi");
+    uint8_t two[2];
+    rfc_rx_status(-80, 1, two);
+    CHECK(two[0] == (uint8_t)(2 * ((int)RFC_RX_RSSI_OFFSET_DB - 80)) && two[1] == 0x80, "status %02x %02x", two[0], two[1]);
+    /* carrier sense: off by MDMCFG2 [2] = 0; on, the reset values are the radio's threshold; MAGN_TARGET and ABS_THR move it */
+    rfc_image_reset(img);
+    set_freq(img, 2441.5e6);
+    img[RFC_MDMCFG4] = 0x0E; img[RFC_MDMCFG3] = 0x55; img[RFC_MDMCFG2] = 0x12;
+    CHECK(rfc_rx_config(img, 2440, &x) == RFC_OK && !x.cs && x.append && x.rate == 2, "rx no carrier sense, status bytes by reset");
+    img[RFC_MDMCFG2] = 0x16; img[RFC_PKTCTRL1] = 0;
+    CHECK(rfc_rx_config(img, 2440, &x) == RFC_OK && x.cs && !x.append && x.cs_db == 0, "rx carrier sense %d", x.cs_db);
+    img[RFC_AGCCTRL1] = 0x47; img[RFC_AGCCTRL2] = 0x07;                   /* +7 dB, target 42 dB: 16 dB up */
+    CHECK(rfc_rx_config(img, 2440, &x) == RFC_OK && x.cs && x.cs_db == 16, "rx carrier sense up: %d", x.cs_db);
+    img[RFC_AGCCTRL1] = 0x49; img[RFC_AGCCTRL2] = 0x00;                   /* -7 dB, target 24 dB: 16 dB down */
+    CHECK(rfc_rx_config(img, 2440, &x) == RFC_OK && x.cs && x.cs_db == -16, "rx carrier sense down: %d", x.cs_db);
+    img[RFC_AGCCTRL1] = 0x48;                                             /* -8: no absolute threshold */
+    CHECK(rfc_rx_config(img, 2440, &x) == RFC_OK && !x.cs, "rx carrier sense without a threshold");
 
     printf("%s (%d failures)\n", fails ? "FAIL" : "ALL PASS", fails);
     return fails != 0;

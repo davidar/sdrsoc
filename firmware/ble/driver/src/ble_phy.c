@@ -1256,6 +1256,8 @@ static int8_t rssi_dbm(uint32_t code, int rf)
     return (int8_t)(v < -127 ? -127 : v > 20 ? 20 : v);
 }
 
+int8_t soc_ble_rssi_dbm(uint32_t code, int rf) { return rssi_dbm(code, rf); }
+
 void ble_phy_isr_rx_end(void)
 {
     uint8_t *b = (uint8_t *)rxbuf;

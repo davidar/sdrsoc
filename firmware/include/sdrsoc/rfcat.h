@@ -63,7 +63,8 @@
 enum {
     RFC_SYNC1, RFC_SYNC0, RFC_PKTLEN, RFC_PKTCTRL1, RFC_PKTCTRL0, RFC_ADDR, RFC_CHANNR, RFC_FSCTRL1, RFC_FSCTRL0,
     RFC_FREQ2, RFC_FREQ1, RFC_FREQ0, RFC_MDMCFG4, RFC_MDMCFG3, RFC_MDMCFG2, RFC_MDMCFG1, RFC_MDMCFG0, RFC_DEVIATN,
-    RFC_PA_TABLE0 = 0x2E, RFC_PARTNUM = 0x36, RFC_VERSION = 0x37, RFC_MARCSTATE = 0x3B
+    RFC_AGCCTRL2 = 0x17, RFC_AGCCTRL1 = 0x18,
+    RFC_PA_TABLE0 = 0x2E, RFC_PARTNUM = 0x36, RFC_VERSION = 0x37, RFC_LQI = 0x39, RFC_RSSI = 0x3A, RFC_MARCSTATE = 0x3B
 };
 #define RFC_PARTNUM_CC2511 0x91u
 #define RFC_MARC_IDLE 0x01u
@@ -147,11 +148,21 @@ void rfc_pn9(uint8_t *p, uint32_t n);                             /* XOR with th
 struct rfc_rx {
     uint32_t words[8];
     uint8_t variable;                 /* the first byte is the length of what follows it */
+    uint8_t rate;                     /* the rate code, as GO_RAW's */
     uint8_t crc;                      /* two CRC bytes end the frame */
     uint16_t len;                     /* fixed: the data bytes */
     int32_t hz;                       /* the carrier from the LO */
+    uint8_t append;                   /* PKTCTRL1.APPEND_STATUS: two status bytes follow the data (rfc_rx_status) */
+    uint8_t cs;                       /* carrier sense (MDMCFG2 [2], with an absolute threshold): frames weaker than the radio's
+                                         threshold + cs_db are not told */
+    int8_t cs_db;
 };
 int rfc_rx_config(const uint8_t *img, int32_t lo_mhz, struct rfc_rx *out);
+/* A frame's strength in dBm as the RSSI register has it (13.10.3): a signed byte in steps of 0.5 dB, RFC_RX_RSSI_OFFSET_DB above
+ * the level (the chip's RSSI_offset: a client takes it off). It ends at 127 and -128. */
+uint8_t rfc_rx_rssi(int dbm);
+/* the two bytes APPEND_STATUS puts after a frame: RSSI, then [7] the CRC was checked and held, [6:0] LQI (always 0: no estimate) */
+void rfc_rx_status(int dbm, int crc_ok, uint8_t *two);
 const char *rfc_reason_name(int r);
 void rfc_image_reset(uint8_t *img);                               /* SWRS055G 13.18 reset values (+ PARTNUM, MARCSTATE) */
 
@@ -162,6 +173,8 @@ struct rfc_stats {
     uint32_t rx_on, rx_frames, rx_crc_bad, rx_cut, rx_no_peer;   /* receive: switched on, frames told to the client, of them with a
                                                                     wrong CRC, frames cut at the longest length (not told), and frames
                                                                     with nobody to tell */
+    uint32_t rx_weak;                /* frames below the carrier-sense threshold (not told) */
+    int32_t rx_dbm, rx_cs_dbm;       /* the last frame's strength and the threshold it met, dBm */
 };
 extern struct rfc_stats rfc_stats;
 void rfcat_init(void);

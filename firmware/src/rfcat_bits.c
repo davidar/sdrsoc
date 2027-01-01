@@ -155,9 +155,32 @@ int rfc_rx_config(const uint8_t *img, int32_t lo_mhz, struct rfc_rx *out)
     out->words[4] = op | 5u << 20 | ((pkt0 & 0x40u) ? 0x108u | 0x00Fu << 9 : 0u);
     out->words[5] = op | 6u << 20 | most;
     out->words[6] = op | 7u << 20 | 0xFFu | (out->crc ? 2u : 0u) << 8;
+    /* Carrier sense (13.10.4; AGCCTRL1, AGCCTRL2): the absolute threshold is CARRIER_SENSE_ABS_THR dB (-7..7; -8: none) from
+     * MAGN_TARGET. Here from the radio's own threshold (the endpoint's: above its noise floor), which is where the reset values
+     * (0 dB, target 33 dB) put it. The relative threshold (a rise of 6, 10 or 14 dB) is not there: with it alone nothing is held back. */
+    out->append = (img[RFC_PKTCTRL1] >> 2) & 1u;
+    out->rate = (uint8_t)rate;
+    static const int8_t magn[8] = {24, 27, 30, 33, 36, 38, 40, 42};
+    int abs_thr = (int)((img[RFC_AGCCTRL1] & 15u) ^ 8u) - 8;
+    if ((mdmcfg2 & 4u) && abs_thr != -8) {
+        out->cs = 1;
+        out->cs_db = (int8_t)(magn[img[RFC_AGCCTRL2] & 7u] - 33 + abs_thr);
+    }
     out->words[7] = op | 1u | (uint32_t)rx_ratio[rate] << 4 | (uint32_t)RFC_RX_GAIN << 8 | 1u << 11 | (out->variable ? 0u : 1u << 12) |
                     (uint32_t)rx_mid[rate] << 13 | (sbits == 16 ? 1u << 14 : 0u);
     return RFC_OK;
+}
+
+uint8_t rfc_rx_rssi(int dbm)
+{
+    int half = 2 * (dbm + (int)RFC_RX_RSSI_OFFSET_DB);
+    return (uint8_t)(int8_t)(half < -128 ? -128 : half > 127 ? 127 : half);
+}
+
+void rfc_rx_status(int dbm, int crc_ok, uint8_t *two)
+{
+    two[0] = rfc_rx_rssi(dbm);
+    two[1] = crc_ok ? 0x80u : 0u;
 }
 
 int rfc_build(const uint8_t *img, int32_t lo_mhz, const uint8_t *data, uint32_t dlen,

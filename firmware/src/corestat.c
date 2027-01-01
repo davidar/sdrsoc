@@ -11,6 +11,9 @@
 #include "controller/ble_ll_hci.h"
 #include "sdrsoc/arch.h"
 #include "sdrsoc/corestat.h"
+#ifdef SOC_RFCAT
+#include "sdrsoc/rfcat.h"
+#endif
 #ifdef SOC_WDT_FEED
 #include "sdrsoc/wdt.h"
 #endif
@@ -189,13 +192,24 @@ static int cs_vs_cmd(uint16_t ocf, const uint8_t *cmdbuf, uint8_t cmdlen, uint8_
         page = &g_soc_csr;
         n = sizeof(g_soc_csr);
         break;
-    default:
+    case 2:
 #ifdef SOC_OTRCP
         otrcp_cs_page();
 #endif
         page = &g_soc_cso;
         n = sizeof(g_soc_cso);
         break;
+    default: {
+        static struct soc_cs_rfcat r;
+#ifdef SOC_RFCAT
+        r = (struct soc_cs_rfcat){rfc_stats.msgs, rfc_stats.bad_msgs, rfc_stats.xmit, rfc_stats.sent, rfc_stats.refused,
+                                  rfc_stats.guard, rfc_stats.lost, rfc_stats.busy_retries, rfc_stats.rx_on, rfc_stats.rx_frames,
+                                  rfc_stats.rx_crc_bad, rfc_stats.rx_cut, rfc_stats.rx_no_peer, rfc_stats.rx_weak, (uint32_t)rfc_stats.rx_dbm, (uint32_t)rfc_stats.rx_cs_dbm};
+#endif
+        page = &r;
+        n = sizeof r;
+        break;
+    }
     }
     rspbuf[0] = SOC_CS_FORMAT;
     rspbuf[1] = cmdbuf[0];

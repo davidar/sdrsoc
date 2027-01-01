@@ -92,6 +92,10 @@ int32_t soc_rxcal_z_q8(unsigned ch);
 int soc_rxcal_sens_dbm(void);
 int soc_rxcal_floor_dbm(void);
 
+/* the BLE receiver's log code -> dBm at RF channel rf (2402 + 2 rf MHz): the BLE driver's line with this block's gain motion
+ * (ble/driver/src/ble_phy.c) */
+int8_t soc_ble_rssi_dbm(uint32_t code, int rf);
+
 /* vendor command 0xFFF4: parameters in[0..len), return parameters to out (room for SOC_RXCAL_REPLY_LEN); returns the
  * HCI status and sets *out_len */
 uint8_t soc_rxcal_vs_cmd(const uint8_t *in, uint8_t len, uint8_t *out, uint8_t *out_len);

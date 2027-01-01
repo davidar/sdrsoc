@@ -15,6 +15,7 @@
 #include "sdrsoc/arch.h"
 #include "sdrsoc/regs.h"
 #include "sdrsoc/rfcat.h"
+#include "sdrsoc/rxcal.h"
 #include "otrcp_regs.h"
 
 #ifndef SOC_FW_TAG
@@ -371,10 +372,11 @@ static void rx_event(struct ble_npl_event *ev)
     if (!rx_on) return;
     uint32_t st = soc_rd(RXC(SOC_X_CAP_STATUS));
     if ((st & 3u) == 3u) {
-        static uint8_t f[SOC_RXC_BUF_LEN];
+        static uint8_t f[SOC_RXC_BUF_LEN + 2];                 /* and the two status bytes */
         uint32_t n = SOC_RXC_STATUS_COUNT(st), cap = SOC_X_CAP_INFO_BYTES(soc_rd(RXC(SOC_X_CAP_INFO)));
         if (n > cap) n = cap;
-        if (n > sizeof f) n = sizeof f;
+        if (n > SOC_RXC_BUF_LEN) n = SOC_RXC_BUF_LEN;
+        uint32_t code = soc_rd(RXC(SOC_X_CAP_RSSI)) & 0xFFu;
         for (uint32_t k = 0; k < n; k += 4) {
             uint32_t w = soc_rd(RXC(SOC_X_CAP_BUF) + k);
             memcpy(f + k, &w, n - k < 4 ? n - k : 4);
@@ -384,13 +386,27 @@ static void rx_event(struct ble_npl_event *ev)
         if (!(st & 0x10u) || n < data + len + tail) {
             rfc_stats.rx_cut++;
         } else {
+            int crc_ok = 0;
+            /* dBm by BLE's calibrated line at the nearest BLE channel (its tilt across the band), this receiver's difference added */
+            static const uint8_t adj[4] = {RFC_RX_RSSI_ADJ_DB_0, RFC_RX_RSSI_ADJ_DB_1, RFC_RX_RSSI_ADJ_DB_2, RFC_RX_RSSI_ADJ_DB_3};
+            int32_t mhz2 = (rx.hz >= 0 ? rx.hz + 1000000 : rx.hz - 1000000) / 2000000 + (RFC_LO_MHZ - 2402) / 2;
+            int dbm = soc_ble_rssi_dbm(code, mhz2 < 0 ? 0 : mhz2 > 39 ? 39 : (int)mhz2) + (int)adj[rx.rate & 3u] - 128;
+            int cs_dbm = soc_rxcal_floor_dbm() + (int)RFC_RX_CS_DB + rx.cs_db;
+            rfc_stats.rx_dbm = dbm;
+            rfc_stats.rx_cs_dbm = rx.cs ? cs_dbm : -128;
             if (tail) {
                 uint16_t c = rfc_crc16(f, data + len, 0xFFFFu);
-                if (f[data + len] != (uint8_t)(c >> 8) || f[data + len + 1] != (uint8_t)c) rfc_stats.rx_crc_bad++;
+                crc_ok = f[data + len] == (uint8_t)(c >> 8) && f[data + len + 1] == (uint8_t)c;
             }
-            if (have_msg_peer) {
+            if (rx.cs && dbm < cs_dbm) {
+                rfc_stats.rx_weak++;
+            } else if (have_msg_peer) {
                 rfc_stats.rx_frames++;
-                reply(&last_msg_peer, RFC_APP_NIC, RFC_NIC_RECV, f + data, len);
+                if (tail && !crc_ok) rfc_stats.rx_crc_bad++;
+                rfc_rx_status(dbm, crc_ok, f + data + len);                /* over the CRC bytes, or after the data */
+                img[RFC_RSSI] = f[data + len];
+                img[RFC_LQI] = f[data + len + 1];
+                reply(&last_msg_peer, RFC_APP_NIC, RFC_NIC_RECV, f + data, len + (rx.append ? 2u : 0u));
             } else {
                 rfc_stats.rx_no_peer++;
             }

@@ -24,3 +24,10 @@ SAMPLE_HZ = 60000000
 RATIO = [6, 255, 6, 10]
 MID = [1, 0, 0, 0]
 GAIN = 0                        # the down-converter's gain code
+# A frame's strength: the receiver's code for it (the capture's RSSI register) is BLE's, so the BLE driver's calibrated line gives
+# dBm (ble_phy.c, with the receive calibration block: it follows the receive gain). RSSI_ADJ_DB is added, less 128, by the rate code:
+# what this receiver's down-converter reads differently from the BLE receiver's (1 Mbit/s measured on air against the BLE receiver on
+# the same advertisers; the others are that figure, not measured).
+RSSI_ADJ_DB = [121, 121, 121, 121]
+RSSI_OFFSET_DB = 74             # the RSSI register is 2 x (dBm + this), the CC2511's RSSI_offset (71 to 74 dB by rate; clients subtract it)
+CS_DB = 6                       # carrier sense with the chip's reset threshold: this many dB above the calibration block's noise floor
