@@ -316,3 +316,7 @@ that request a new OpenThread event.
 [Callback return bounds](flow/README.md) checks linked instruction
 budgets against RV32 execution and identifies which unresolved loops
 and indirect calls ran while service requests waited.
+
+[Published ring records](ring/README.md) connects a writer and a reader
+through a chain of segment boundaries. Linked arithmetic checks and
+CPU replay test the assumptions behind a conditional read bound.

@@ -1,0 +1,112 @@
+-- SPDX-License-Identifier: MIT
+-- pos is a logical history of segment boundaries. Physical addresses
+-- may go in either direction and may wrap. used counts bytes since
+-- the start of this history. width includes the header.
+from Prim.Native.Nat use ℕ, zero, suc, ◌+◌, ◌-◌, ◌*◌, ◌<◌, ◌≤◌
+from native.Bool use eqb
+from std.Bool use Bool, true, false
+from std.Path use ◌≡◌, refl
+from core.Batch use ticks
+
+pub record Chain (move : ℕ → ℕ → ℕ) (pos used width : ℕ → ℕ) (cap n : ℕ) : Type 0 where
+  pub room : used n < cap
+  pub count : 2 * n ≤ used n
+  pub size : (k : ℕ) → k < n → used k + 2 ≤ used (suc k)
+  pub link : (k : ℕ) → k < n → pos (suc k) ≡ move (pos k) (width (pos k))
+
+pub empty : (move : ℕ → ℕ → ℕ) (pos used width : ℕ → ℕ) (cap : ℕ)
+    → used 0 ≡ 0 → 0 < cap → Chain move pos used width cap 0
+empty move pos used width cap at size =
+  record { room = grind only (at, size); count = omega; size = λ k impossible. omega; link = λ k impossible. grind only (impossible) }
+
+-- Future slots are unconstrained. After a reader retires a prefix
+-- the writer can choose new positions beyond the surviving endpoint.
+pub extend : (move : ℕ → ℕ → ℕ) (pos used width next total : ℕ → ℕ) (cap n : ℕ)
+    → Chain move pos used width cap n
+    → ((k : ℕ) → k ≤ n → next k ≡ pos k)
+    → ((k : ℕ) → k ≤ n → total k ≡ used k)
+    → Chain move next total width cap n
+extend move pos used width next total cap n c same bytes =
+  record { room = grind only (bytes n (omega), c.room)
+         ; count = grind only (bytes n (omega), c.count)
+         ; size = λ k h. grind only (bytes k (omega), bytes (suc k) (omega), c.size k h)
+         ; link = λ k h. grind only (same k (omega), same (suc k) (omega), c.link k h) }
+
+-- The writer need only justify the new record and preserve prior headers.
+pub publish : (move : ℕ → ℕ → ℕ) (pos used old width : ℕ → ℕ) (cap n bytes : ℕ)
+    → Chain move pos used old cap n
+    → ((k : ℕ) → k < n → width (pos k) ≡ old (pos k))
+    → 2 ≤ bytes → width (pos n) ≡ bytes → pos (suc n) ≡ move (pos n) bytes
+    → used (suc n) ≡ used n + bytes → used (suc n) < cap
+    → Chain move pos used width cap (suc n)
+publish move pos used old width cap n bytes c stable header encoded end total fit =
+  record { room = fit; count = grind only (total, header, c.count)
+         ; size = λ k bound. grow k bound (eqb k n) refl
+         ; link = λ k bound. choose k bound (eqb k n) refl }
+  where
+    grow : (k : ℕ) → k < suc n → (b : Bool) → eqb k n ≡ b → used k + 2 ≤ used (suc k)
+    grow k bound true same = grind only (same, header, total)
+    grow k bound false other = c.size k (grind only (bound, other))
+    choose : (k : ℕ) → k < suc n → (b : Bool) → eqb k n ≡ b
+        → pos (suc k) ≡ move (pos k) (width (pos k))
+    choose k bound true same = grind only (same, encoded, end)
+    choose k bound false other =
+      let prior : k < n = grind only (other, bound) in
+      grind only (stable k prior, c.link k prior)
+
+distance : (used : ℕ → ℕ) (n : ℕ)
+    → ((k : ℕ) → k < n → used k + 2 ≤ used (suc k))
+    → (start count : ℕ) → start + count ≤ n → used start + 2 * count ≤ used (start + count)
+distance used n grows start zero bound = grind only (bound)
+distance used n grows start (suc m) bound =
+  grind only (distance used n grows start m (omega), grows (start + m) (omega))
+
+-- Remove any prefix and renumber the remaining boundaries from zero.
+pub retire : (move : ℕ → ℕ → ℕ) (pos used width : ℕ → ℕ) (cap n start count : ℕ)
+    → Chain move pos used width cap n → start + count ≡ n
+    → Chain move (λ k. pos (start + k)) (λ k. used (start + k) - used start) width cap count
+retire move pos used width cap n start count c bound =
+  record { room = grind only (c.room, bound)
+         ; count = grind only (distance used n c.size start count (omega))
+         ; size = λ k small. grind only (c.size (start + k) (omega), distance used n c.size start k (omega))
+         ; link = λ k small. grind only (c.link (start + k) (omega)) }
+
+-- A visit can finish early for any reason. It may only continue
+-- before the published stop and must follow the decoded record.
+pub record Visit (move : ℕ → ℕ → ℕ) (width cursor t : ℕ → ℕ)
+    (I E : ℕ → Type 0) (stop span j : ℕ) : Type 0 where
+  pub next : ℕ
+  pub more : Bool
+  pub guard : more ≡ true → eqb (cursor j) stop ≡ false
+  pub step : more ≡ true → cursor next ≡ move (cursor j) (width (cursor j))
+  pub again : more ≡ true → I next
+  pub exit : more ≡ false → E next
+  pub by : t next ≤ t j + span
+
+pub record Left (E : ℕ → Type 0) (t : ℕ → ℕ) (j fuel span : ℕ) : Type 0 where
+  pub index : ℕ
+  pub reached : E index
+  pub by : t index ≤ t j + ticks (suc fuel) span
+
+pub scan : (move : ℕ → ℕ → ℕ) (pos used width cursor t : ℕ → ℕ)
+    (I E : ℕ → Type 0) (cap n span : ℕ) → Chain move pos used width cap n
+    → ((j : ℕ) → I j → Visit move width cursor t I E (pos n) span j)
+    → (fuel k j : ℕ) → k + fuel ≡ n → cursor j ≡ pos k → I j → Left E t j fuel span
+unfolding ticks
+scan move pos used width cursor t I E cap n span c visit zero k j size start h =
+  let v = visit j h in
+  let done : v.more ≡ false = grind only (size, start, v.guard) in
+  record { index = v.next; reached = v.exit done; by = grind only (v.by) }
+scan move pos used width cursor t I E cap n span c visit (suc m) k j size start h =
+  choose (scan move pos used width cursor t I E cap n span c visit m (suc k) v.next)
+         v.more refl
+  where
+    v : Visit move width cursor t I E (pos n) span j
+    v = visit j h
+    choose : (suc k + m ≡ n → cursor v.next ≡ pos (suc k) → I v.next → Left E t v.next m span)
+        → (b : Bool) → v.more ≡ b → Left E t j (suc m) span
+    choose recurse false e =
+      record { index = v.next; reached = v.exit e; by = grind only (v.by) }
+    choose recurse true e =
+      let r = recurse (omega) (grind only (start, v.step e, c.link k (omega))) (v.again e) in
+      record { index = r.index; reached = r.reached; by = grind only (v.by, r.by) }
