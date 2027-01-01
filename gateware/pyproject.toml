@@ -30,7 +30,7 @@ packages = ["sdrsoc", "sdrsoc.regmap", "sdrsoc.sim", "sdrsoc.sim.programs", "sdr
 package-dir = { "" = "." }
 
 [tool.setuptools.package-data]
-sdrsoc = ["*.rdl", "rtl/*.v", "rtl/aes/*"]
+sdrsoc = ["*.rdl", "*.tcl", "rtl/*.v", "rtl/aes/*"]
 "sdrsoc.regmap" = ["*.rdl"]
 "sdrsoc.sim" = ["*.v"]
 "sdrsoc.sim.programs" = ["*.c", "*.h", "*.S", "*.ld"]

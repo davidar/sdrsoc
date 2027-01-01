@@ -26,8 +26,31 @@
 | `sdrsoc/fwheaders.py` | makes the firmware's generated headers; `../firmware/Makefile` runs it |
 | `sdrsoc/aes.py`, `sdrsoc/rtl/` | the AES-128 block, around a vendored core (BSD-2-Clause, `sdrsoc/rtl/aes/LICENSE`) |
 | `sdrsoc/cores.py` | which cores there are, from `../cores/manifest.json` |
+| `sdrsoc/fwpatch.py`, `sdrsoc/fwpatch_cells.tcl` | another firmware into a finished Xilinx 7-series bitstream without synthesis: a memory map for the RAM from the placed design, then Vivado's `updatemem` (below) |
+| `sdrsoc/fwreadback.py` | reads the RAM back out of a bitstream with Project X-Ray and compares it with a firmware: a check of the above that does not trust `updatemem` |
 | `sdrsoc/sim/` | the simulations (below) |
 | `tests/` | the tests |
+
+## A new firmware without a new bitstream
+
+The RAM's initial contents are the firmware, so by default a firmware change means generating and implementing the design
+again. On Xilinx 7-series parts `sdrsoc.fwpatch` avoids that:
+
+```
+python -m sdrsoc.fwpatch cells routed.dcp --out soc_ram_cells.txt       # once per implementation run (Vivado)
+python -m sdrsoc.fwpatch patch top.bit nimble-otrcp.bin --cells soc_ram_cells.txt --out top-new.bit
+python -m sdrsoc.fwreadback top-new.bin soc_ram_cells.txt nimble-otrcp.bin --xray ~/prjxray    # optional check
+```
+
+A build script can instead `source fwpatch_cells.tcl` after `route_design` and call `socram_cells soc_ram_cells.txt`.
+The module's docstring has the method and the prior art. It has been used on one board, a Kintex-7 325T with Vivado
+2026.1, where the RAM is 64 RAMB36 primitives; other sizes and parts go through the same checks (every address and bit
+covered exactly once, or it refuses) but have not been run.
+
+The readback check is weaker than it looks: on that design the Project X-Ray route misreads a few bits (3 to 7 of the
+RAM's two million, in correct bitstreams too; the cause was not found, and `fwreadback.py` says how the bitstreams were
+shown to be right). It tells a wrong firmware from the right one; it does not prove every bit. `--max-differ N` accepts
+a residue of that size.
 
 ## The registers
 
