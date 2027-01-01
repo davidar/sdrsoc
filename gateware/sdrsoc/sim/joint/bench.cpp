@@ -18,6 +18,9 @@ int main(int argc, char **argv)
     VerilatedContext ctx;
     ctx.commandArgs(argc, argv);
     Vtop t(&ctx);
+    FILE *trace = argc == 2 ? fopen(argv[1], "w") : nullptr;
+    if (argc == 2 && !trace) { perror(argv[1]); return 1; }
+    unsigned prev = ~0u;
     std::deque<St> q;
     uint64_t cyc = 0;
     static char line[256], obuf[1 << 16];
@@ -52,6 +55,19 @@ int main(int argc, char **argv)
         }
         t.clk = 0; t.eval();                 // outputs belong to this clock's state AND inputs: read them before the edge
         uint64_t c = cyc++;
+        if (trace) {
+            // Sparse pre-edge samples. Reset and run persist between rows. Pulses do not.
+            unsigned state = t.rst * 2 + t.run;
+            if (state != prev || t.valid || t.probe_accept || t.probe_read || t.xb_req || t.xb_ack || t.xb_err ||
+                (t.run && (t.host_stb || t.probe_put || t.probe_ready || t.probe_level || t.probe_pop || t.probe_take || t.probe_cpu))) {
+                fprintf(trace, "%llu %u %u %u %u %u %u %u %u %u %u %u %u %u %u %u %u %u %u %u %u %u %u %u %u %u %u %u\n",
+                        (unsigned long long)c, t.rst, t.run, t.xb_req, t.xb_dbg, t.xb_we, t.xb_addr,
+                        t.xb_ack, t.xb_err, t.xb_rdata, t.host_stb, t.probe_put, t.probe_data,
+                        t.probe_level, t.probe_pop, t.probe_head, t.probe_take, t.probe_cpu, t.cmd_out_stb, t.probe_ready, t.cmd_out,
+                        t.host_cmd, t.probe_accept, t.probe_read, t.probe_hci, t.probe_spinel, t.valid, t.word);
+                prev = state;
+            }
+        }
         if (t.cmd_out_stb) {
             unsigned op = t.cmd_out >> 24;
             if (op != OP_MAILBOX && op != OP_LOAD && op != OP_RCP_MAILBOX) printf("C %llu %u %08x\n", (unsigned long long)c, t.now, t.cmd_out);
@@ -79,6 +95,10 @@ int main(int argc, char **argv)
             printf("= %llu %u\n", (unsigned long long)cyc, t.now);
             fflush(stdout);
         } else if (line[0] == 'q') break;
+    }
+    if (trace) {
+        fprintf(trace, "end %llu\n", (unsigned long long)cyc);
+        if (fclose(trace)) return 1;
     }
     t.final();
     return 0;

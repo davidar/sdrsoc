@@ -63,10 +63,26 @@ def core_source(core, slow):
     return f"{name}_slow{slow}", t + w
 
 
+def command_probes():
+    return [Signal(width, name="probe_" + name) for name, width in
+                    [("put", 1), ("data", 32), ("level", 7), ("pop", 1), ("head", 32), ("take", 1), ("cpu", 1), ("ready", 1),
+                     ("accept", 2), ("read", 2), ("hci", 9), ("spinel", 9)]]
+
+
+class ObservedSoc(Soc):
+    def _observe_commands(self, m, cmdf, merge, rxf, srxf):
+        values = [cmdf.w_en & cmdf.w_rdy, cmdf.w_data, cmdf.level, cmdf.r_en & cmdf.r_rdy,
+                  cmdf.r_data, merge.cpu_take, merge.out_stb & merge.out_cpu, merge.cpu_rdy,
+                  Cat(rxf.w_en & rxf.w_rdy, srxf.w_en & srxf.w_rdy),
+                  Cat(rxf.r_en & rxf.r_rdy, srxf.r_en & srxf.r_rdy), rxf.r_data, srxf.r_data]
+        for probe, value in zip(self.probes, values, strict=True):
+            m.d.comb += probe.eq(value)
+
+
 class Top(Elaboratable):
     def __init__(self, module, wdt_feed=False, bank257=False):
         self.bank257 = bank257
-        self.soc = s = Soc([], radio=P, otrcp=True, aes="aesccm", eb=True, wdt_feed=wdt_feed, trng="model")
+        self.soc = s = ObservedSoc([], radio=P, otrcp=True, aes="aesccm", eb=True, wdt_feed=wdt_feed, trng="model")
         s.core = module                                      # what core_source made, in place of the one the Soc would take
         sg = lambda n, w=1: Signal(w, name=n)
         self.b_pos, self.b_rssi, self.b_data = sg("b_pos", 5), sg("b_rssi", 16), sg("b_data", 8)
@@ -79,6 +95,8 @@ class Top(Elaboratable):
                       s.lo_away_hw, s.otr_refused_go, s.otr_stat, s.gain_index, s.capabilities, *s.xb_ports(), s.run, s.halted,
                       self.b_pos, self.b_rssi, self.b_data, self.b_sof, self.b_stb, self.b_eof, self.b_crc, self.z_slot, self.z_rssi,
                       self.z_data, self.z_sof, self.z_stb, self.z_eof, self.z_crc, self.z_ar, self.z_energy]
+        s.probes = command_probes()
+        self.ports.extend(s.probes)
         if wdt_feed:
             self.ports.append(s.wdt_feed)
 
@@ -119,8 +137,11 @@ class Bench:
     """The running simulation. Hooks: on_cmd(clock, now, word) per merged command word, on_word(clock, now, word) per packet
     word; at(clock, fn) calls fn(clock) when the simulation gets there (never earlier than the present clock)."""
 
-    def __init__(self, core, slow=0, wdt_feed=False, bank257=False):
-        self.p = subprocess.Popen([str(build(core, slow, wdt_feed, bank257))], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+    def __init__(self, core, slow=0, wdt_feed=False, bank257=False, *, trace=None):
+        args = [str(build(core, slow, wdt_feed, bank257))]
+        if trace is not None:
+            args.append(str(trace))
+        self.p = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
                                   bufsize=1 << 16)
         self.cyc, self.now = 0, 0
         self.q, self.seq = [], itertools.count()

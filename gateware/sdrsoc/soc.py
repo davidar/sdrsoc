@@ -776,7 +776,11 @@ class Soc(Elaboratable):
                      self.cmd_out_stb.eq(merge.out_stb & ~otr["gate"](merge.out, merge.out_stb, merge.out_cpu)
                                          if self.otrcp else merge.out_stb),
                      self.host_ready.eq(merge.host_ready), self.host_lost.eq(merge.host_lost)]
+        self._observe_commands(m, cmdf, merge, rxf, otr["srxf"] if self.otrcp else None)
         return m
+
+    def _observe_commands(self, m, cmdf, merge, rxf, srxf):
+        """Simulation hook for passive command probes."""
 
     def _eb_debug(self, m, run, hit, dbg_busy, dbg_ready, rsp_wait, dbg_src, dbg_wd, dbg_wr, dbg_addr, dbg_rsp,
                   eb_dirty, eb_go, eb_refuse, eb_rd_ack, ram_rdata):
@@ -1079,5 +1083,5 @@ class Soc(Elaboratable):
         m.d.comb += self.otr_stat.eq(Cat(owned, guard_on, host_away, away, C(0, 4), lapses, host_ref))
         irq_level = Cat(rx_ready, evf.r_rdy, srxf.r_rdy, stxf.level < R.SMBX_TX_DEPTH // 2)
         return dict(irq_level=irq_level, lo_irq=lo_irq, lapse_irq=lapse, stall=s_wr & ~stxf.w_rdy, cases=cases,
-                    buf_rd=buf_rd, buf_data=rr.data, stxf=stxf, cnt46=cnt46, turn46=turn46, src=P.src_rcp_mailbox,
+                    buf_rd=buf_rd, buf_data=rr.data, srxf=srxf, stxf=stxf, cnt46=cnt46, turn46=turn46, src=P.src_rcp_mailbox,
                     gate=gate)
