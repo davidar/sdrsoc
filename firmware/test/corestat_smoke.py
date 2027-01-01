@@ -31,12 +31,12 @@ def check(what, ok):
 
 
 check("reset", cmd(0x0C03)[0] == 0)
-for page, n in ((0, 26), (1, 19), (2, 22)):
+for page, n in ((0, 26), (1, 19), (2, 22), (3, 16)):
     st, r = cmd(0xFFF6, bytes([page]))
     check("page %d: %d words" % (page, n), st == 0 and len(r) == 4 + 4 * n and r[0] == 1 and r[1] == page)
 c = struct.unpack("<26I", cmd(0xFFF6, b"\0\1")[1][4:])
 check("one start, no panic, events counted", c[20:22] == (1, 0) and c[14] >= 1)
 check("clear restarts the maxima, not the counts", struct.unpack("<26I", cmd(0xFFF6, b"\0")[1][4:])[20] == 1)
-check("unknown page refused", cmd(0xFFF6, b"\3")[0] == 0x12)
+check("unknown page refused", cmd(0xFFF6, b"\4")[0] == 0x12)
 check("no page refused", cmd(0xFFF6)[0] == 0x12)
 p.kill(); print("all passed")
