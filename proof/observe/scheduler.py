@@ -1,8 +1,9 @@
 # SPDX-License-Identifier: MIT
 """Replay dispatcher order and service against linked PCs and observed FIFO pops."""
 import argparse
+from copy import deepcopy
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import json
 from pathlib import Path
 import struct
@@ -17,6 +18,23 @@ class Work:
     start: int
     ahead: int
     dispatch: int | None = None
+    # Identify dispatches by enqueue clock. The same address can be
+    # queued again while its previous invocation is still running.
+    predecessors: tuple = ()
+    running: int | None = None
+    parts: list = field(default_factory=list)
+
+    def charge(self, tick, kind, blocker):
+        begin = self.parts[-1]["end"] if self.parts else self.start
+        if tick < begin:
+            raise ValueError("non-monotone queue clock")
+        self.parts.append(dict(kind=kind, start=begin, end=tick, clocks=tick-begin,
+                               event=hex(blocker.address), enqueue=blocker.start))
+
+    def report(self):
+        return dict(event=hex(self.address), enqueue=self.start, ahead=len(self.predecessors),
+                    clocks=self.parts[-1]["end"]-self.start, parts=self.parts)
+
 
 
 class Queue:
@@ -31,6 +49,27 @@ class Queue:
         self.counts = Counter()
         self.ahead = Counter()
         self.intervals = []
+        self.delays = []
+
+    def outstanding(self):
+        return ([self.selected] if self.selected else []) + self.pending
+
+    def delays_at(self, end):
+        unfinished = []
+        outstanding = self.outstanding()
+        for item in outstanding:
+            w = deepcopy(item)
+            w.charge(end, "running" if self.active else "dispatch", self.active or outstanding[0])
+            unfinished.append(w.report())
+        running = None
+        if self.active:
+            running = dict(event=hex(self.active.address), enqueue=self.active.start,
+                           start=self.active.dispatch, clocks=end-self.active.dispatch)
+        return dict(running=running, worst=max(self.delays, key=lambda r: r["clocks"], default=None),
+                    unfinished=unfinished, maxima={kind: max(
+                        (p["clocks"] for r in self.delays for p in r["parts"] if p["kind"] == kind),
+                        default=None) for kind in ("residual", "handler", "dispatch")})
+
 
     def change(self, tick, address, queued, remove=False):
         item = next((w for w in self.pending if w.address == address), None)
@@ -45,6 +84,9 @@ class Queue:
             self.counts["duplicates"] += 1
             return
         w = Work(address, tick, len(self.pending))
+        w.predecessors = tuple(item.start for item in self.outstanding())
+        if self.active:
+            w.running = self.active.start
         self.ahead[w.ahead] += 1
         self.pending.append(w)
         self.wait.append(Event(tick, 0, "accept", tick, self.limit))
@@ -61,6 +103,11 @@ class Queue:
         w = self.selected
         if not w or w.address != address:
             raise ValueError(f"wrong dispatcher argument at {tick}")
+        for item in self.outstanding():
+            if item is not w and w.start not in item.predecessors:
+                raise ValueError("later work overtook a queued event")
+            item.charge(tick, "dispatch", w)
+        self.delays.append(w.report())
         self.selected, self.active = None, w
         w.dispatch = tick
         self.wait.append(Event(tick, 0, "reply", w.start, outcome="selected"))
@@ -73,6 +120,8 @@ class Queue:
         w = self.active
         self.returns.append(Event(tick, 0, "reply", w.dispatch, outcome="returned"))
         self.intervals.append((tick - w.dispatch, w.address, w.dispatch))
+        for item in self.outstanding():
+            item.charge(tick, "residual" if item.running == w.start else "handler", w)
         self.active = None
 
 
@@ -173,7 +222,8 @@ def replay(folder, batch, limit, poll_events=None):
     for clocks, addr, start in q.intervals:
         if clocks > durations.get(hex(addr), {}).get("clocks", 0):
             durations[hex(addr)] = dict(clocks=clocks, start=start)
-    return dict(polls=check(polls, end) if "notify" in cfg else None, counts=dict(q.counts), ahead=dict(q.ahead), waits=check(q.wait, end),
+    return dict(delays=q.delays_at(end), polls=check(polls, end) if "notify" in cfg else None,
+                counts=dict(q.counts), ahead=dict(q.ahead), waits=check(q.wait, end),
                 returns=check(q.returns, end), longest=durations, visits=len(starts),
                 valid_loads=len(loads), batch_sizes=dict(sizes), worst_gap=max(gaps, default=None),
                 worst_first_read=max(elapsed, default=None))

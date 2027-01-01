@@ -3,7 +3,7 @@ from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌*◌, ◌≤◌
 from std.Path use ◌≡◌
 from core.Slice use Flow, access
 from core.Rv32 use Cpu, load
-from core.Queue use Ordered, select
+from core.Queue use Ordered, select, Drain, ordered
 from core.Batch use ticks
 use core.Pick
 use core.Invoke
@@ -58,3 +58,21 @@ scheduled slot s ld t ahead span gap queued ordered entry =
   let b = poll (s a.index) (ld a.index) (t a.index) gap (entry a.index a.event) in
   record { index = a.index; turns = grind only (a.turns); event = a.event
          ; result = record { callback = b.callback; read = b.read; by = grind only (a.by, b.by) } }
+
+-- At enqueue, ready is the current handler's return (or now if idle).
+-- Position counts a popped but not yet started predecessor. Cancellations
+-- ahead can reduce the position before the first dispatch.
+pub fromEnqueue : (slot : ℕ → ℕ → ℕ) (s : ℕ → ℕ → Cpu) (ld t : ℕ → ℕ → ℕ)
+    (finish : ℕ → ℕ) (at ready residual ahead position handler dispatch gap : ℕ)
+    → at ≤ ready → ready ≤ at + residual → ready ≤ t 0 0 → t 0 0 ≤ ready + dispatch
+    → position ≤ ahead → slot 0 position ≡ Pick.event
+    → Drain slot (λ i. t i 0) finish Pick.event handler dispatch
+    → ((i : ℕ) → slot i 0 ≡ Pick.event → Entry (s i) (ld i) (t i) gap)
+    → Served slot s t ahead (at + residual + dispatch + ticks ahead (handler + dispatch) + 26 * gap)
+fromEnqueue slot s ld t finish at ready residual ahead position handler dispatch gap
+    start current serial first cap queued d entry =
+  let order = ordered slot (λ i. t i 0) finish Pick.event handler dispatch d in
+  let a = select slot (λ i. t i 0) Pick.event (handler + dispatch) order ahead 0 position cap queued in
+  let b = poll (s a.index) (ld a.index) (t a.index) gap (entry a.index a.event) in
+  record { index = a.index; turns = grind only (a.turns); event = a.event
+         ; result = record { callback = b.callback; read = b.read; by = grind only (a.by, b.by, current, first) } }

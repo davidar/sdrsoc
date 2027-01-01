@@ -48,3 +48,26 @@ select slot time target span order (suc n) i (suc k) cap at =
       let r = more a.next (grind only (cap, a.forward)) a.kept in
       record { index = r.index; start = grind only (r.start); turns = grind only (r.turns)
              ; event = r.event; after = grind only (a.later, r.after); by = grind only (a.by, r.by) }
+
+-- Split the dispatcher assumption into the time spent inside each
+-- preceding handler and the gap from its return to the next dispatch.
+pub record Predecessor (slot : ℕ → ℕ → ℕ) (time finish : ℕ → ℕ)
+    (target handler gap i k : ℕ) : Type 0 where
+  pub next : ℕ
+  pub forward : next ≤ k
+  pub kept : slot (suc i) next ≡ target
+  pub ran : time i < finish i
+  pub returned : finish i ≤ time i + handler
+  pub serial : finish i ≤ time (suc i)
+  pub ready : time (suc i) ≤ finish i + gap
+
+abbrev pub Drain : (ℕ → ℕ → ℕ) → (ℕ → ℕ) → (ℕ → ℕ) → ℕ → ℕ → ℕ → Type 0
+Drain slot time finish target handler gap = (i k : ℕ) → slot i (suc k) ≡ target
+    → eqb (slot i 0) target ≡ false → Predecessor slot time finish target handler gap i k
+
+pub ordered : (slot : ℕ → ℕ → ℕ) (time finish : ℕ → ℕ) (target handler gap : ℕ)
+    → Drain slot time finish target handler gap → Ordered slot time target (handler + gap)
+ordered slot time finish target handler gap d i k queued other =
+  let p = d i k queued other in
+  record { next = p.next; forward = p.forward; kept = p.kept
+         ; later = grind only (p.ran, p.serial); by = grind only (p.returned, p.ready) }

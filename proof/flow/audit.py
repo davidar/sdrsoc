@@ -113,9 +113,13 @@ def spans(events, end):
 
 def account(cpu, owners, starts, entries, cost, events, end):
     """Assign each gap to its preceding retired PC, without charging callers twice."""
+    return account_spans(cpu, owners, starts, entries, cost, spans(events, end), end)
+
+
+def account_spans(cpu, owners, starts, entries, cost, intervals, end):
     index = {r[0]: i for i, r in enumerate(cpu)}
     windows = []
-    for start, stop, complete in spans(events, end):
+    for start, stop, complete in intervals:
         counts, interrupted = Counter(), 0
         for i in range(index[start], index[stop] if complete else len(cpu)):
             t, pc, *_ = cpu[i]
@@ -177,8 +181,17 @@ def analyse_run(binary, folder, batch):
     if schedule["polls"] is None:
         raise ValueError("need a dispatch proof with notification sites")
     windows = account(cpu, owners, sorted(entries), entries, cost, events, end)
-    annotate(windows, code, cpu, streams)
-    return dict(sha256=meta["firmware"], calls=calls, polls=schedule["polls"], windows=windows)
+    delays = schedule["delays"]
+    waits = delays["unfinished"] + ([delays["worst"]] if delays["worst"] else [])
+    parts = [p for w in waits for p in w["parts"]]
+    spans_by_time = {(p["start"], p["end"]) for p in parts}
+    detail = account_spans(cpu, owners, sorted(entries), entries, cost,
+                           ((a, b, b != end) for a, b in sorted(spans_by_time)), end)
+    annotate(windows + detail, code, cpu, streams)
+    by_time = {(w["start"], w["end"]): w for w in detail}
+    for p in parts:
+        p["execution"] = by_time[p["start"], p["end"]]
+    return dict(delays=delays, sha256=meta["firmware"], calls=calls, polls=schedule["polls"], windows=windows)
 
 
 if __name__ == "__main__":

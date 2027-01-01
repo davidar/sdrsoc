@@ -190,3 +190,41 @@ of the current handler and the first dispatch. The ordering and callback
 entry premises are unchanged. A blocked prior handler can violate Handoff.
 These bounds do not establish service starting from arbitrary firmware
 state. The first poll may also find no byte.
+
+### What a queued request is waiting for
+
+Schedule.fromEnqueue starts at an accepted enqueue. Count a popped
+event that has yet to start as a predecessor. Charge a handler already
+running separately. For a request with at most k predecessors, the
+offset to its first mailbox poll is bounded by
+
+    residual + dispatch + k × (handler + dispatch) + 26g
+
+Here residual bounds the time left in the active handler, zero if idle.
+Once ready with pending work, the next dispatch starts within dispatch
+clocks. Each intervening handler returns within handler clocks.
+Queue.ordered derives the previous span premise from these two bounds
+and serialization. The target must survive to the first dispatch no
+farther back than k, and move forward at each intervening turn. Earlier
+events can be cancelled. The existing Entry conditions still apply.
+This does not show that every handler returns or that an attempt to
+enqueue succeeds.
+
+The scheduler replay's delays field breaks the longest completed wait
+and every unfinished wait into these intervals. Enqueue clocks identify
+individual invocations, including a handler requeuing itself. Duplicate
+puts share the earliest pending enqueue. A cancelled event never counts
+as selected. Maxima use completed waits only. The running field shows
+a handler still executing at trace end even with no pending work.
+The older ahead histogram counts only the pending list. Each wait's
+ahead includes a popped predecessor as required here.
+
+The [flow audit](../flow/README.md) attaches retired PC costs, interrupt
+time and unresolved control flow edges to each reported interval. On
+air-irq, air-irq-long and air-escape the longest completed wait started
+at clock 500354 with no predecessors. The previous invocation of the
+same event returned at 519893 and the new dispatch started at 520024.
+All three recordings share this interval. The 19539 clocks before return
+included 6034 in HDLC byte encoding and 3297 in OutFrameReadByte. None
+were attributed to interrupt context. These are observations using the
+preceding retired PC to charge each gap. They supply no worst-case limit.

@@ -2,7 +2,7 @@
 import hashlib
 import unittest
 
-from audit import annotate, check_call, contexts, validate_calls
+from audit import account_spans, annotate, check_call, contexts, validate_calls
 from bounds import RETURN, decode, obligations, solve, verify
 from emit import emit
 from generate import Insn
@@ -18,6 +18,16 @@ COST = {0: 4, 4: 1, 6: 2, 8: 1}
 
 
 class Bounds(unittest.TestCase):
+    def test_queue_wait_accounting(self):
+        windows = account_spans(samples([0, 4, 4, 8]), [0, 1, 0, 0], [0, 4, 8],
+                                {0: "a", 4: "b", 8: "c"}, COST,
+                                [(0, 30, True), (30, 37, False)], 37)
+        self.assertEqual([w["clocks"] for w in windows], [30, 7])
+        self.assertEqual(windows[0]["interrupt_context"], 10)
+        self.assertEqual(windows[0]["routines"][0]["clocks"], 20)
+        self.assertFalse(windows[1]["complete"])
+
+
     def test_call_and_continuation(self):
         graph = {pc: decode(IMAGE, pc) for pc in COST}
         self.assertEqual(graph[0], ((6, 4),))

@@ -106,3 +106,11 @@ need a checked connection. At the service level the missing step is
 return from a handler to dispatch. Track what each queued request is
 waiting for, including work already running when the request arrives.
 A bounded byte read alone cannot discharge that obligation.
+
+[Schedule.fromEnqueue](dispatch/README.md#what-a-queued-request-is-waiting-for)
+splits that wait into residual handler time, predecessors and dispatch
+gaps. See proof/build/air-irq-waits.json under delays.worst.parts for
+per-interval instruction evidence. The same event was already running.
+To bound its return, start with the EncodeAndSend loop and its callees,
+then check the enclosing tasklet drain can yield to dispatch even if
+more work arrives while running.
