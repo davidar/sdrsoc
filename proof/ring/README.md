@@ -19,6 +19,8 @@ out=proof/build/ring-codec
 python3 proof/ring/codec.py "$SDRSOC_OTRCP_FW" "$out"
 python3 proof/ring/geometry.py "$SDRSOC_OTRCP_FW" "$out"
 python3 proof/ring/compose.py "$SDRSOC_OTRCP_FW" "$out/compose.json"
+python3 proof/ring/writer.py "$SDRSOC_OTRCP_FW" "$out"
+python3 proof/ring/layout.py "$out/layout.smt2"
 for run in air-irq air-irq-long air-escape; do
     python3 proof/ring/replay.py "$SDRSOC_OTRCP_FW" "proof/build/$run" "proof/build/ring-$run.json"
 done
@@ -85,6 +87,49 @@ geometry, the scan entry and branch contract, and the connection from RAM
 to the abstract chain still need general proofs. CPU stalls, preemption,
 outer frame scheduling and radio response time remain separate.
 
+## Can a writer change an unread length?
+
+**Bytes.antt** proves that both header bytes and hence the decoded length
+of each old record survive any finite sequence of edits outside the live
+set. It feeds that result to Chain.publish. Each edit must leave other
+addresses unchanged. Both bytes of each old header must be live, even
+when a header wraps. The new record still needs a correctly encoded
+length, space and a matching endpoint.
+
+**layout.py** checks the separation premise in an abstract ring for
+every capacity of at least three. Walk forward from the forward read
+pointer via its published end and provisional tail, then the reverse
+tail, published end and read pointer, and back to the start. The six
+distances must sum to one lap. The tails differ, the read pointers
+differ and only one direction may stage new bytes. Z3 checks initialization
+and preservation across appends, rewinds, discards, publication, retirement
+and relocation of an empty queue. It checks header edits and each step
+of a fitting overwrite. Both directions require the next tail to differ
+from the opposite published end. Removing this guard fails both checks.
+
+**writer.py** uses [effects.py](../flow/effects.py) to enumerate linked
+RV32 paths and compare ordered memory and call events with specifications.
+The current image passes 23 checks with 46 feasible alternatives. These
+cover construction, clear, relocation, start, reserve, append, discard,
+saved positions, reset, header access, closing with zero extra flags
+and publication, including callback arguments. Overwrite covers entry
+and an arbitrary loop step through the guard or exit, excluding the final
+epilogue. Each SMT file checks feasibility of the specified guards and
+then looks for a mismatch or an uncovered input. Reversing the decoded
+append branch in memory caused exactly the two append checks to fail.
+
+These comparisons assume the linked instructions are fetched unchanged,
+valid aligned accesses, a private stack and normal ABI calls with no
+reentrant changes to the object. Most loads and call results are fresh
+symbolic values. The specifications state required equalities, bounds
+and direction values. Endpoint checks instead use stable entry fields
+and reject a subsequent read of a written field. Applying the results
+requires valid saved positions in the current segment, correct geometry
+and callee results, and ordinary RAM with no aliases or outside writers.
+The proof kernel does not connect the SMT results to each other or to
+the CPU. In particular it remains to show that callers always establish
+the premises and that every relevant RAM update follows these rules.
+
 ## Recorded evidence
 
 records.py implements the two-byte record format on a directed arc.
@@ -103,3 +148,7 @@ calculations. There were 84 pointer wraps and no segment retries.
 The synthetic tests cover split headers, multiple empty and nonempty
 segments, concurrent endpoint changes and space reuse. They also check
 that a reader with a changed length bias fails the solver comparison.
+
+Replay also checked 1,020 provisional appends, 176 header byte writes
+and 96 payload rewrites across the three runs. They never filled the
+queue. The synthetic tests exercise full queues and reuse after discard.

@@ -1,0 +1,42 @@
+-- SPDX-License-Identifier: MIT
+-- Snapshot 0 precedes staged edits. Split wider writes into byte stores.
+from Prim.Native.Nat use ℕ, zero, suc, ◌+◌, ◌*◌, ◌%◌, ◌<◌, ◌≤◌
+from native.Bool use eqb
+from std.Bool use Bool, true, false
+from std.Path use ◌≡◌
+from core.Chain use Chain, publish
+
+abbrev pub header : (ℕ → ℕ → ℕ) → (ℕ → ℕ) → ℕ → ℕ
+header move mem p = mem p * 256 + mem (move p 1)
+
+abbrev pub width : (ℕ → ℕ → ℕ) → (ℕ → ℕ) → ℕ → ℕ
+width move mem p = 2 + header move mem p % 16384
+
+pub record Edits (mem : ℕ → ℕ → ℕ) (addr : ℕ → ℕ) (live : ℕ → Bool) (count : ℕ) : Type 0 where
+  pub outside : (i : ℕ) → i < count → live (addr i) ≡ false
+  pub frame : (i : ℕ) → i < count → (p : ℕ) → eqb p (addr i) ≡ false
+      → mem (suc i) p ≡ mem i p
+
+pub stable : (mem : ℕ → ℕ → ℕ) (addr : ℕ → ℕ) (live : ℕ → Bool) (count : ℕ)
+   → Edits mem addr live count → (p : ℕ) → live p ≡ true
+   → (k : ℕ) → k ≤ count → mem k p ≡ mem 0 p
+stable mem addr live count edits p guard zero bound = grind only (bound)
+stable mem addr live count edits p guard (suc k) bound =
+  let apart : eqb p (addr k) ≡ false = grind only (edits.outside k (omega), guard) in
+  grind only (edits.frame k (omega) p apart, stable mem addr live count edits p guard k (omega))
+
+-- One newly published record. Earlier records' decoded lengths follow
+-- from separation at each individual write, even across the wrap.
+pub append : (move mem : ℕ → ℕ → ℕ) (addr pos used : ℕ → ℕ) (live : ℕ → Bool)
+    (cap n count bytes : ℕ)
+    → Chain move pos used (width move (mem 0)) cap n
+    → Edits mem addr live count
+    → ((k : ℕ) → k < n → (live (pos k) ≡ true) × (live (move (pos k) 1) ≡ true))
+    → 2 ≤ bytes → 2 + header move (mem count) (pos n) % 16384 ≡ bytes
+    → pos (suc n) ≡ move (pos n) bytes → used (suc n) ≡ used n + bytes
+    → used (suc n) < cap → Chain move pos used (width move (mem count)) cap (suc n)
+append move mem addr pos used live cap n count bytes c edits held big encoded end total room =
+  publish move pos used (width move (mem 0)) (width move (mem count)) cap n bytes c
+    (λ k earlier. grind only (stable mem addr live count edits (pos k) (held k earlier).0 count (omega),
+      stable mem addr live count edits (move (pos k) 1) (held k earlier).1 count (omega)))
+    big encoded end total room

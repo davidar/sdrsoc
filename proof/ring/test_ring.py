@@ -2,7 +2,7 @@
 import unittest
 
 from records import Arc, Scan
-from replay import Buffer, END, MOVE
+from replay import Buffer, END, MOVE, APPEND, START, CLOSE
 from codec import query, solve, bv
 from geometry import modular
 from charges import summarize
@@ -84,8 +84,11 @@ class Publication(unittest.TestCase):
 
     def test_committed_overwrite_and_relocation(self):
         b = Buffer(64, 256, 32)
+        b.access(0, START, True, 92, 4, 0)
         for offset, value in enumerate([128, 0]):
-            b.access(1, "writer", True, 256+offset, 1, value)
+            b.access(1, APPEND, True, 256+offset, 1, value)
+            b.access(1, APPEND, True, 108, 4, 257+offset)
+        b.access(1, CLOSE, True, 104, 4, 258)
         b.access(2, END, True, 96, 4, 258)
         with self.assertRaises(ValueError):
             b.access(3, "writer", True, 256, 1, 0)

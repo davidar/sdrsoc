@@ -110,3 +110,76 @@ class Scan:
         self.pending.pop(0)
         self.pos, self.read = ptr, None
         self.moves += 1
+
+
+class Staging:
+    """Unpublished bytes of one writer shared by two opposing queues."""
+    def __init__(self, arcs):
+        self.arcs = arcs
+        self.active = self.head = self.tail = self.pending = None
+        self.written = {}
+        self.check()
+
+    def check(self):
+        f, b = self.arcs
+        tf = self.tail if self.active == 0 else f.stop
+        tb = self.tail if self.active == 1 else b.stop
+        points = (f.start, f.stop, tf, tb, b.stop, b.start, f.start)
+        if tf == tb or f.start == b.start or sum(
+                f.distance(p, q) for p, q in zip(points, points[1:])) != f.capacity:
+            raise ValueError("invalid opposing ring layout")
+
+    def start(self, direction):
+        if self.active is not None or direction not in (0, 1):
+            raise ValueError("invalid writer start")
+        self.active = direction
+        self.head = self.tail = self.arcs[direction].stop
+        self.written.clear()
+
+    def release(self):
+        if self.pending is not None:
+            raise ValueError("missing append tail update")
+        self.active = self.head = self.tail = None
+        self.written.clear()
+        self.check()
+
+    def store(self, addr, byte, kind):
+        if self.active is None or self.pending is not None:
+            raise ValueError("unmatched writer access")
+        arc = self.arcs[self.active]
+        if kind == "append":
+            new = arc.step(self.tail, 1)
+            if addr != self.tail or new == self.arcs[1-self.active].stop:
+                raise ValueError("bad append or no space")
+            self.pending = new
+        else:
+            off = arc.distance(self.head, addr)
+            length = arc.distance(self.head, self.tail)
+            if kind == "header":
+                if length < 2 or off >= 2:
+                    raise ValueError("outside reserved header")
+            elif kind != "overwrite" or not 2 <= off < length:
+                raise ValueError("outside staged payload")
+        self.written[addr] = byte
+
+    def advance(self, ptr):
+        if self.pending != ptr or ptr is None:
+            raise ValueError("tail does not match appended byte")
+        self.tail, self.pending = ptr, None
+        self.check()
+
+    def rewind(self, ptr):
+        arc = self.arcs[self.active]
+        if self.pending is not None or arc.distance(self.head, ptr) > arc.distance(self.head, self.tail):
+            raise ValueError("rewind outside staged segment")
+        while self.tail != ptr:
+            self.tail = arc.step(self.tail, -1)
+            del self.written[self.tail]
+        self.check()
+
+    def publish(self, direction, stop):
+        if self.pending is not None or direction != self.active or self.head != stop or self.tail != stop:
+            raise ValueError("publishing an incomplete frame")
+        new = self.arcs[direction].publish(stop, self.written)
+        self.release()
+        return new

@@ -97,3 +97,12 @@ preservation and reachability of those contracts from the actual RAM
 updates. The reader can also be applied to other queue formats by
 providing the width and advance rules. Keep clock-level progress and
 host-service recovery separate from instruction counts.
+
+The writer checks in [ring](ring/README.md) now cover linked store and
+call effects and separation of live and staged data. Bytes.append
+derives stability of prior lengths from individual RAM edits. Local
+results are in ring-writer and ring.lNAoaQcm. The three parts still
+need a checked connection. At the service level the missing step is
+return from a handler to dispatch. Track what each queued request is
+waiting for, including work already running when the request arrives.
+A bounded byte read alone cannot discharge that obligation.

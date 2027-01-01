@@ -7,7 +7,7 @@ from pathlib import Path
 import struct
 import sys
 
-from records import Arc, Scan
+from records import Arc, Scan, Staging
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]/"flow"))
 from audit import digest, load_trace
@@ -26,6 +26,13 @@ PREP, REMOVE = "22OutFramePrepareSegmentEv", "14OutFrameRemoveEv"
 READ, BEGIN = "12ReadUint16AtEPhNS1_9DirectionE", "13OutFrameBeginEv"
 
 
+START, APPEND = "12InFrameBeginENS1_8PriorityE", "13InFrameAppendEh"
+RESET, DISCARD = "12InFrameResetERKNS1_13WritePositionE", "14InFrameDiscardEv"
+STORE_KIND = {APPEND: "append", "13WriteUint16AtEPhtNS1_9DirectionE": "header",
+              "16InFrameOverwriteERKNS1_13WritePositionEPKht": "overwrite"}
+FIELDS = (28, 32, 36, 40, 44, 52, 64, 68, 76)
+
+
 class Buffer:
     def __init__(self, obj, base, cap):
         if (not obj or not base or not cap or not 3 <= cap <= 0x4001 or
@@ -34,9 +41,10 @@ class Buffer:
             raise ValueError("bad constructor arguments")
         self.obj, self.base, self.cap = obj, base, cap
         self.arcs = [Arc(base, cap, base, 1), Arc(base, cap, base+cap-1, -1)]
-        self.written, self.fields = {}, {}
+        self.writer, self.fields = Staging(self.arcs), {}
         self.preparing = self.removing = self.relocation = None
         self.events, self.counts = [], Counter()
+        self.discard = []
 
     def access(self, tick, method, write, addr, size, value):
         if addr < self.base+self.cap and self.base < addr+size:
@@ -46,7 +54,11 @@ class Buffer:
                 if write:
                     if any(p in a.live for a in self.arcs):
                         raise ValueError(f"overwrite of published byte {p:#x}")
-                    self.written[p] = (value >> (8*(p-addr))) & 255
+                    if size != 1 or value is None or self.relocation:
+                        raise ValueError("unknown ring byte store")
+                    kind = STORE_KIND[method]
+                    self.writer.store(p, value, kind)
+                    self.counts[kind] += 1
             return
         off = addr-self.obj
         if not 0 <= off < 84:
@@ -75,13 +87,47 @@ class Buffer:
                     raise ValueError("wrong removal start")
                 self.removing = Scan(arc, value)
             return
-        if off not in (32, 36, 52, 64, 68, 76):
-            if any(off < x+4 and x < off+size for x in (32, 36, 52, 64, 68, 76)):
+        if off not in FIELDS:
+            if any(off < x+4 and x < off+size for x in FIELDS):
                 raise ValueError("partial pointer write")
             return
         if size != 4 or value is None:
             raise ValueError("unknown pointer write")
+        if self.discard:
+            if method != DISCARD or (off, value) != self.discard[0]:
+                raise ValueError("incorrect discard endpoint")
+            self.discard.pop(0)
+            self.fields[off] = value
+            return
         self.fields[off] = value
+        if off in (28, 40, 44):
+            w = self.writer
+            if method == CLEAR:
+                if w.active is not None or self.events or value != (2 if off == 28 else self.base):
+                    raise ValueError("unexpected initial writer state")
+            elif method == START:
+                if off == 28:
+                    w.start(value)
+                elif value != w.tail:
+                    raise ValueError("writer did not start at published end")
+            elif method == DISCARD:
+                if off != 28 or value != 2 or w.active is None:
+                    raise ValueError("incorrect discard")
+                stop = self.arcs[w.active].stop
+                self.discard = [(44, stop), (40, stop)]
+                w.release()
+                self.counts["discard"] += 1
+            elif method == APPEND and off == 44:
+                w.advance(value)
+            elif method == RESET and off == 44:
+                w.rewind(value)
+            elif method == CLOSE and off == 44 and value == w.head:
+                w.rewind(value)
+            elif method == CLOSE and off == 40 and value == w.tail:
+                w.head = value
+            elif method != END or off != 28 or value != 2 or w.active is not None:
+                raise ValueError("unknown writer field transition")
+            return
         if off == 52:
             if value not in (0, 1, 2):
                 raise ValueError("invalid direction")
@@ -107,19 +153,20 @@ class Buffer:
         direction = off//4 % 2
         arc = self.arcs[direction]
         if method == MOVE:
+            if self.writer.active == direction or value != arc.step(self.arcs[1-direction].start, 1):
+                raise ValueError("bad relocation target")
             if off < 64 and self.relocation is None and not arc.live:
                 self.relocation = direction, value
             elif off >= 64 and self.relocation == (direction, value):
                 arc.relocate(value)
+                self.writer.check()
                 self.relocation = None
             else:
                 raise ValueError("inconsistent empty queue relocation")
         elif method == END and off < 64:
-            new = arc.publish(value, self.written)
+            new = self.writer.publish(direction, value)
             if arc.live & self.arcs[1-direction].live:
                 raise ValueError("priority queues overlap")
-            for p in arc.live:
-                self.written.pop(p, None)
             self.events.append(dict(tick=tick, op="publish", direction=direction,
                                     stop=value, records=[vars(r) for r in new]))
             self.counts["published"] += len(new)
@@ -128,6 +175,7 @@ class Buffer:
             if not scan or scan.arc is not arc or scan.pos != value:
                 raise ValueError("unmatched removal")
             count = arc.retire(value)
+            self.writer.check()
             if count != scan.moves:
                 raise ValueError("removal skipped a header")
             self.events.append(dict(tick=tick, op="retire", direction=direction, stop=value, count=count))
@@ -218,7 +266,7 @@ def replay(binary, folder):
                 if callers[regs[1]] == CLOSE:
                     ptr = regs[11]
                     arc = obj.arcs[regs[12]]
-                    header = (obj.written[ptr] << 8) | obj.written[arc.step(ptr, 1)]
+                    header = (obj.writer.written[ptr] << 8) | obj.writer.written[arc.step(ptr, 1)]
                     if header & arc.length_mask:
                         raise ValueError("stale length bits before segment close")
                     obj.counts["writer_headers"] += 1
@@ -235,7 +283,8 @@ def replay(binary, folder):
         except (ValueError, KeyError, IndexError, TypeError) as exc:
             raise ValueError(f"clock {tick} PC {pc:#x} {method}: {exc}") from exc
         regs[rd] = value
-    if pending or prep or geometry or any(b.removing or b.relocation for b in objects.values()):
+    if pending or prep or geometry or any(
+            b.discard or b.removing or b.relocation or b.writer.active is not None for b in objects.values()):
         raise ValueError("recording ends during operation")
     if not objects or not any(b.counts["header_reads"] and b.counts["retired"] for b in objects.values()):
         raise ValueError("no writer to reader coverage")
