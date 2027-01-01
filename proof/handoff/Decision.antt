@@ -1,0 +1,46 @@
+-- SPDX-License-Identifier: MIT
+-- The two paths through the beginning of tx_try_claim. Check every memory
+-- operation (including absence of stores) and the PC after the decision.
+from Prim.Native.Nat use bit_and, ℕ
+from native.Bool use eqb
+from std.Bool use Bool, cond, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Path use refl, ◌≡◌
+from core.Rv32 use Act, Cpu, act, defined, fetch, load, none, step, store
+from core.Image use code
+use core.Base
+use core.Rv32
+
+pub record Trace : Type 0 where
+  pub valid : Bool
+  pub ops : List Act
+  pub pc : ℕ
+
+unfoldable pub run : Cpu → List ℕ → Trace
+run c [] = record { valid = true; ops = []; pc = c.pc }
+run c (v ∷ vs) =
+  let r = run (step code c v) vs in
+  record { valid = defined code c && r.valid; ops = act c (fetch code c.pc).0 ∷ r.ops; pc = r.pc }
+
+abbrev pub entry : Cpu → Cpu
+entry c = record c { pc = 0; x = λ i. cond (eqb i 0) 0 (c.x i) }
+
+unfolding rv = (run, code, step, fetch, Rv32.expand, Rv32.r_type, Rv32.i_type, Rv32.sw_type, Rv32.j_type, Rv32.b_type,
+  Rv32.legal, Rv32.misaligned, Rv32.exec, act, defined, Rv32.unspecified, Rv32.counter,
+  Rv32.is_alu, Rv32.is_base, Rv32.reads_0, Rv32.alu, Rv32.shift,
+  Rv32.muldiv, Rv32.loaded, Rv32.taken, Rv32.imm_s, Rv32.imm_b, Rv32.imm_j, Rv32.imm_u, Rv32.set, Base.elem)
+
+-- 0x14 retries, 0x60 proceeds. The answer to the MMIO load is arbitrary.
+pub released : (c : Cpu) (status : ℕ)
+    → run (entry c) (0 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ status ∷ 0 ∷ 0 ∷ [])
+      ≡ record { valid = true; pc = cond (eqb (bit_and status 1) 0) 20 96
+               ; ops = none ∷ load 4096 1 ∷ none ∷ none ∷ none ∷ none ∷ store 2147520704 4 1 ∷ load 2147520704 4 ∷ none ∷ none ∷ [] }
+unfolding rv
+released c status = refl
+
+pub retained : (c : Cpu) (status : ℕ)
+    → run (entry c) (0 ∷ 1 ∷ 0 ∷ 0 ∷ 0 ∷ status ∷ [])
+      ≡ record { valid = true; pc = 20
+               ; ops = none ∷ load 4096 1 ∷ none ∷ none ∷ none ∷ load 2147520704 4 ∷ [] }
+unfolding rv
+retained c status = refl

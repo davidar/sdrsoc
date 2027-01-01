@@ -200,6 +200,7 @@ static void go(void)
 {
     struct req *r = &q[q_head];
     if (soc_rd(SOC_X_OTR_LO) & SOC_OTR_LO_AWAY) {
+        otrcp_ext_tx_release();  /* Already claimed, but finish() releases only in S_AIR. */
         finish(RFC_R_LO_AWAY);
         return;
     }

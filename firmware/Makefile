@@ -242,6 +242,14 @@ rfcat-test: $(GEN)/sdrsoc/rfcat_limits.h
 	gcc -O1 -g -Wall -Wextra -I$(GEN) -I$(EX)/include -o $(OUT)/rfcat_test $(EX)/test/rfcat_test.c $(EX)/src/rfcat_bits.c
 	$(OUT)/rfcat_test
 
+.PHONY: rfcat-owner-test
+rfcat-owner-test: T = native-ot
+rfcat-owner-test: check-nimble check-ot $(OUT)/native-ot/include/syscfg/syscfg.h $(GEN_H)
+	gcc -O1 -g -DSOC_NATIVE -DSOC_OTRCP -DSOC_RFCAT $(CFLAGS_COMMON) $(INC) $(OT_INC) \
+		-ffunction-sections -fdata-sections -Wl,--gc-sections -o $(OUT)/rfcat_owner_test \
+		$(EX)/test/rfcat_owner_test.c $(EX)/src/rfcat_bits.c $(OTRCP)/src/radio.c
+	$(OUT)/rfcat_owner_test
+
 lonotice-test:
 	@mkdir -p $(OUT)
 	gcc -O1 -g -Wall -I$(EX)/include -o $(OUT)/lonotice_test $(EX)/test/lonotice_test.c $(EX)/src/lonotice_rules.c
