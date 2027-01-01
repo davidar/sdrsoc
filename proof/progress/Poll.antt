@@ -1,0 +1,178 @@
+-- SPDX-License-Identifier: MIT
+-- cmd() from firmware/otrcp/src/radio.c, linked alone at PC 0. The build
+-- checks each byte, including the relocated backwards branch.
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌*◌, ◌<◌, ◌≤◌
+from native.Bool use eqb, ltb
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.Path use refl, subst, ◌≡◌
+from core.Rv32 use Act, Cpu, W, act, defined, fetch, load, none, step, store
+from core.Drain use Fifo, Quiet, room
+from core.Refine use ResetThenRun
+use core.Rv32
+use core.Base
+
+unfoldable pub code : ℕ → ℕ
+code i = cond (eqb i 0) 14263 (cond (eqb i 1) 32768 (cond (eqb i 2) 1937
+    (cond (eqb i 3) 17304 (cond (eqb i 4) 57213 (cond (eqb i 5) 14263
+    (cond (eqb i 6) 32768 (cond (eqb i 7) 50056 (cond (eqb i 8) 32898 0))))))))
+
+abbrev pub access : Cpu → Act
+access c = act c (fetch code c.pc).0
+
+unfolding rv = (code, step, fetch, Rv32.expand, Rv32.r_type, Rv32.i_type, Rv32.sw_type, Rv32.j_type, Rv32.b_type,
+  Rv32.legal, Rv32.misaligned, Rv32.exec, act, defined, Rv32.unspecified, Rv32.counter,
+  Rv32.is_alu, Rv32.is_base, Rv32.reads_0, Rv32.alu, Rv32.shift,
+  Rv32.muldiv, Rv32.loaded, Rv32.taken, Rv32.imm_s, Rv32.imm_b, Rv32.imm_j, Rv32.imm_u, Rv32.set, Base.elem)
+
+abbrev pub base : ℕ
+base = 2147495936
+
+unfoldable pub read-only : Act → Bool
+read-only none = true
+read-only (load _ _) = true
+read-only (store _ _ _) = false
+
+-- Prefix excludes instruction j itself. Once the first store is reached,
+-- nothing is required of the remainder of the execution.
+unfoldable pub clean : (ℕ → Cpu) → ℕ → Bool
+clean s zero = true
+clean s (suc j) = clean s j && defined code (s j) && read-only (access (s j))
+
+-- One state per instruction. t j is the observation clock (for a load,
+-- the clock the bus sampled the register, not the clock the reply arrived).
+pub record Execution (s : ℕ → Cpu) (ld t : ℕ → ℕ) (gap : ℕ) : Type 0 where
+  pub advance : (j : ℕ) → clean s j ≡ true → defined code (s j) ≡ true → s (suc j) ≡ step code (s j) (ld j)
+  pub pace : (j : ℕ) → clean s (suc j) ≡ true → (t j < t (suc j)) × (t (suc j) ≤ t j + gap)
+
+record At (s : ℕ → Cpu) (j pc addr word : ℕ) : Type 0 where
+  prefix : clean s j ≡ true
+  here : (s j).pc ≡ pc
+  x0 : (s j).x 0 ≡ 0
+  a5 : (s j).x 15 ≡ addr
+  a0 : (s j).x 10 ≡ word
+
+abbrev Polling : (ℕ → Cpu) → ℕ → ℕ → Type 0
+Polling s j w = At s j 6 (base + 4) w
+
+start : (s : ℕ → Cpu) (ld t : ℕ → ℕ) (gap : ℕ) → Execution s ld t gap
+    → (s 0).pc ≡ 0 → (s 0).x 0 ≡ 0 → Polling s 2 ((s 0).x 10)
+unfolding rv clean read-only
+start s ld t gap e pc x =
+  let d = e.advance 0 refl (grind only (pc)) in
+  let p : (s 1).pc ≡ 4 = grind only (d, pc) in
+  let q : clean s 1 ≡ true = grind only (pc) in
+  let b = e.advance 1 q (grind only (p)) in
+  record { prefix = grind only (q, p)
+         ; here = grind only (b, p)
+         ; x0 = grind only (d, b, pc, x, p)
+         ; a5 = grind only (d, b, pc, p)
+         ; a0 = grind only (d, b, pc, p) }
+
+-- Decode the volatile load and branch. No particular MMIO word is assumed.
+reads : (c : Cpu) → c.pc ≡ 6 → c.x 15 ≡ base + 4 → access c ≡ load (base + 4) 4
+unfolding rv
+reads c p a = grind only (p, a)
+
+round-trip : (s : ℕ → Cpu) (ld t : ℕ → ℕ) (gap : ℕ) → Execution s ld t gap → (j w : ℕ)
+    → Polling s j w → At s (suc (suc j)) (cond (eqb (ld j) 0) 6 10) (base + 4) w
+unfolding rv clean read-only
+round-trip s ld t gap e j w a =
+  let d = e.advance j a.prefix (grind only (a.here)) in
+  let p : (s (suc j)).pc ≡ 8 = grind only (d, a.here, a.a5) in
+  let m : (s (suc j)).x 14 ≡ ld j = grind only (d, a.here, a.a5) in
+  let x : (s (suc j)).x 0 ≡ 0 = grind only (d, a.here, a.a5, a.x0) in
+  let q : clean s (suc j) ≡ true = grind only (a.prefix, a.here) in
+  let b = e.advance (suc j) q (grind only (p)) in
+  record { prefix = grind only (q, p)
+         ; here = grind only (b, p, m, x)
+         ; x0 = grind only (b, p, x)
+         ; a5 = grind only (b, p, d, a.here, a.a5)
+         ; a0 = grind only (b, p, d, a.here, a.a5, a.a0) }
+
+pub record Sent (s : ℕ → Cpu) (t : ℕ → ℕ) (gap : ℕ) : Type 0 where
+  pub j : ℕ
+  pub prefix : clean s j ≡ true
+  pub at-store : (s j).pc ≡ 14
+  pub defined-store : defined code (s j) ≡ true
+  pub request : access (s j) ≡ store base 4 ((s 0).x 10 % W)
+  pub completed : (s (suc j)).pc ≡ 16
+  pub by : t j ≤ t 0 + 68 + 5 * gap
+
+finish : (s : ℕ → Cpu) (ld t : ℕ → ℕ) (gap : ℕ) → Execution s ld t gap → (j : ℕ)
+    → At s j 10 (base + 4) ((s 0).x 10) → t j ≤ t 0 + 68 + 4 * gap → Sent s t gap
+unfolding rv clean read-only
+finish s ld t gap e j a deadline =
+  let d = e.advance j a.prefix (grind only (a.here)) in
+  let p : (s (suc j)).pc ≡ 14 = grind only (d, a.here) in
+  let m : (s (suc j)).x 15 ≡ base = grind only (d, a.here) in
+  let q : clean s (suc j) ≡ true = grind only (a.prefix, a.here) in
+  let v : defined code (s (suc j)) ≡ true = grind only (p) in
+  let b = e.advance (suc j) q v in
+  record { j = suc j; prefix = q; at-store = p; defined-store = v
+         ; request = grind only (p, m, d, a.a0, a.here)
+         ; completed = grind only (b, p, m)
+         ; by = grind only (deadline, (e.pace j q).1) }
+
+-- Time for the load and the backwards branch.
+pair : (s : ℕ → Cpu) (ld t : ℕ → ℕ) (gap : ℕ) → Execution s ld t gap → (j : ℕ)
+    → clean s (suc (suc j)) ≡ true
+    → (t j + 2 ≤ t (suc (suc j))) × (t (suc (suc j)) ≤ t j + 2 * gap)
+unfolding clean
+pair s ld t gap e j h =
+  let a = e.pace j (grind only (h)) in
+  let b = e.pace (suc j) h in
+  (grind only (a.0, b.0), grind only (a.1, b.1))
+
+abbrev Available : (ℕ → Cpu) → (ℕ → ℕ) → (ℕ → ℕ) → Type 0
+Available s ld t = (j : ℕ) → Polling s j ((s 0).x 10) → t 0 + 68 ≤ t j → 0 < ld j
+
+-- A failed poll must precede the deadline. The next one is at most two
+-- instruction gaps later. Fuel counts pairs until we must be past it.
+poll : (s : ℕ → Cpu) (ld t : ℕ → ℕ) (gap : ℕ) → Execution s ld t gap → Available s ld t
+    → (fuel j : ℕ) → Polling s j ((s 0).x 10)
+    → t 0 + 68 ≤ t j + 2 * fuel → t j ≤ t 0 + 68 + 2 * gap → Sent s t gap
+poll s ld t gap e ok zero j a lower upper =
+  let r = round-trip s ld t gap e j ((s 0).x 10) a in
+  let p = pair s ld t gap e j r.prefix in
+  let h = ok j a (omega) in
+  finish s ld t gap e (suc (suc j))
+    (subst (λ pc. At s (suc (suc j)) pc (base + 4) ((s 0).x 10)) (grind only (h)) r)
+    (grind only (upper, p.1))
+poll s ld t gap e ok (suc fuel) j a lower upper =
+  choose (poll s ld t gap e ok fuel (suc (suc j))) (eqb (ld j) 0) refl
+  where
+    r : At s (suc (suc j)) (cond (eqb (ld j) 0) 6 10) (base + 4) ((s 0).x 10)
+    r = round-trip s ld t gap e j ((s 0).x 10) a
+    p : (t j + 2 ≤ t (suc (suc j))) × (t (suc (suc j)) ≤ t j + 2 * gap)
+    p = pair s ld t gap e j r.prefix
+    early : eqb (ld j) 0 ≡ true → t j < t 0 + 68
+    early z = split (ltb (t j) (t 0 + 68)) refl
+      where
+        split : (b : Bool) → ltb (t j) (t 0 + 68) ≡ b → t j < t 0 + 68
+        split true h = grind
+        split false h = grind only (z, ok j a (grind only (h)))
+    choose : (Polling s (suc (suc j)) ((s 0).x 10) → t 0 + 68 ≤ t (suc (suc j)) + 2 * fuel
+        → t (suc (suc j)) ≤ t 0 + 68 + 2 * gap → Sent s t gap)
+        → (b : Bool) → eqb (ld j) 0 ≡ b → Sent s t gap
+    choose more true z =
+      more (subst (λ pc. At s (suc (suc j)) pc (base + 4) ((s 0).x 10)) (grind only (z)) r)
+        (grind only (lower, p.0)) (grind only (early z, p.1))
+    choose more false z =
+      finish s ld t gap e (suc (suc j))
+        (subst (λ pc. At s (suc (suc j)) pc (base + 4) ((s 0).x 10)) (grind only (z)) r)
+        (grind only (upper, p.1))
+
+pub cmd-progress : (σ : ℕ → ℕ) (xs : ℕ → ℕ → ℕ) → ResetThenRun σ xs
+    → (s : ℕ → Cpu) (ld t space : ℕ → ℕ) (gap : ℕ) → Execution s ld t gap
+    → (s 0).pc ≡ 0 → (s 0).x 0 ≡ 0 → Quiet σ xs (t 0)
+    → ((j : ℕ) → clean s j ≡ true → Fifo σ xs space (t 0) (t j))
+    → ((j : ℕ) → clean s j ≡ true → access (s j) ≡ load (base + 4) 4 → ld j ≡ space (t j))
+    → Sent s t gap
+cmd-progress σ xs rr s ld t space gap e pc x quiet fifo bus =
+  let a = start s ld t gap e pc x in
+  let p = pair s ld t gap e 0 a.prefix in
+  let ok : Available s ld t = λ j h l.
+        let eq = bus j h.prefix (reads (s j) h.here h.a5) in
+        let pos = room σ xs rr space (t 0) (t j) quiet (fifo j h.prefix) l in
+        grind only (eq, pos) in
+  poll s ld t gap e ok 34 2 a (grind only (p.0)) (grind only (p.1))

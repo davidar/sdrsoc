@@ -1,0 +1,47 @@
+-- SPDX-License-Identifier: MIT
+-- A loop visit either exits, or preserves its invariant and started before
+-- the hardware deadline. The time of a visit is the load observation clock.
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌, ◌≤◌
+from std.Bool use Bool, false, true
+from std.Path use refl, ◌≡◌
+
+pub record Visit (I E : ℕ → Type 0) (t : ℕ → ℕ) (deadline span j : ℕ) : Type 0 where
+  pub next : ℕ
+  pub later : j < next
+  pub tick : t j < t next
+  pub by : t next ≤ t j + span
+  pub retry : Bool
+  pub again : retry ≡ true → I next
+  pub early : retry ≡ true → t j < deadline
+  pub leave : retry ≡ false → E next
+
+pub record Exit (E : ℕ → Type 0) (t : ℕ → ℕ) (bound : ℕ) : Type 0 where
+  pub index : ℕ
+  pub later : 0 < index
+  pub reached : E index
+  pub by : t index ≤ bound
+
+pub wait : (I E : ℕ → Type 0) (t : ℕ → ℕ) (deadline span : ℕ)
+    → ((j : ℕ) → I j → Visit I E t deadline span j)
+    → (fuel j : ℕ) → I j → deadline ≤ t j + fuel → t j ≤ deadline + span
+    → Exit E t (deadline + span + span)
+wait I E t deadline span visit zero j inv lo hi =
+  let v = visit j inv in
+  let done : v.retry ≡ false = choose v.retry refl in
+  record { index = v.next; later = grind only (v.later); reached = v.leave done
+         ; by = grind only (hi, v.by) }
+  where
+    choose : (b : Bool) → (visit j inv).retry ≡ b → (visit j inv).retry ≡ false
+    choose false h = h
+    choose true h = grind only (lo, (visit j inv).early h)
+wait I E t deadline span visit (suc fuel) j inv lo hi =
+  choose (wait I E t deadline span visit fuel v.next) v.retry refl
+  where
+    v : Visit I E t deadline span j
+    v = visit j inv
+    choose : (I v.next → deadline ≤ t v.next + fuel → t v.next ≤ deadline + span
+          → Exit E t (deadline + span + span))
+        → (b : Bool) → v.retry ≡ b → Exit E t (deadline + span + span)
+    choose more true h = more (v.again h) (grind only (lo, v.tick)) (grind only (v.early h, v.by))
+    choose more false h = record { index = v.next; later = grind only (v.later)
+        ; reached = v.leave h; by = grind only (hi, v.by) }

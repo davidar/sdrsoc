@@ -1,0 +1,69 @@
+-- SPDX-License-Identifier: MIT
+-- A single trace, natural-number clocks. P and Q can close over an arbitrary
+-- request ID and the same environment. Bounds include both endpoints.
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌, ◌≤◌
+from native.Bool use ltb
+from core.Cond use absurd
+from std.Bool use Bool, false, true
+from std.Path use refl, ◌≡◌
+
+pub record Within (P : ℕ → Type 0) (start limit : ℕ) : Type 0 where
+  pub clock : ℕ
+  pub after : start ≤ clock
+  pub by : clock ≤ start + limit
+  pub observed : P clock
+
+-- The second obligation starts at the actual witness, not at the first
+-- deadline. Its precondition can depend on the evidence supplied there.
+pub chain : (P Q : ℕ → Type 0) (n a b : ℕ) → Within P n a
+    → ((k : ℕ) → n ≤ k → k ≤ n + a → P k → Within Q k b)
+    → Within Q n (a + b)
+chain P Q n a b first next =
+  let last = next first.clock first.after first.by first.observed in
+  record { clock = last.clock; after = grind only (first.after, last.after)
+         ; by = grind only (first.by, last.by); observed = last.observed }
+
+-- A device supplies a one-clock argument. This is the only induction on
+-- elapsed time needed for a strictly decreasing natural-number budget.
+pub countdown : (rank : ℕ → ℕ) (n d : ℕ)
+    → ((k : ℕ) → n ≤ k → k < n + d → rank (suc k) < rank k)
+    → d + rank (n + d) ≤ rank n
+countdown rank n zero step = grind
+countdown rank n (suc d) step =
+  let prev = countdown rank n d (λ k l u. step k l (omega)) in
+  let drop = step (n + d) (omega) (omega) in
+  let eq : n + suc d ≡ suc (n + d) = omega in
+  grind only (prev, drop, eq)
+
+-- Construct either a witness or evidence that every tick so far missed.
+-- The continuation is only called if the entire interval was silent.
+search-window : (hit : ℕ → Bool) (n d : ℕ)
+    → (((k : ℕ) → n ≤ k → k ≤ n + d → hit k ≡ false) → false ≡ true)
+    → Within (λ k. hit k ≡ true) n d
+search-window hit n zero miss = first (hit n) refl
+  where
+    first : (b : Bool) → hit n ≡ b → Within (λ k. hit k ≡ true) n 0
+    first true e = record { clock = n; after = omega; by = omega; observed = e }
+    first false e = absurd (miss (λ k l u. grind))
+search-window hit n (suc d) miss = last (hit (n + suc d)) refl (search-window hit n d)
+  where
+    widen : ((k : ℕ) → n ≤ k → k ≤ n + d → hit k ≡ false) → hit (n + suc d) ≡ false
+        → (k : ℕ) → n ≤ k → k ≤ n + suc d → hit k ≡ false
+    widen prev e k l u = split (ltb (n + d) k) refl
+      where
+        split : (b : Bool) → ltb (n + d) k ≡ b → hit k ≡ false
+        split true h = grind
+        split false h = prev k l (grind)
+    last : (b : Bool) → hit (n + suc d) ≡ b
+        → ((((k : ℕ) → n ≤ k → k ≤ n + d → hit k ≡ false) → false ≡ true) → Within (λ k. hit k ≡ true) n d)
+        → Within (λ k. hit k ≡ true) n (suc d)
+    last true e rest = record { clock = n + suc d; after = omega; by = omega; observed = e }
+    last false e rest =
+      let w = rest (λ prev. miss (widen prev e)) in
+      record { clock = w.clock; after = w.after; by = grind only (w.by); observed = w.observed }
+
+pub respond : (hit : ℕ → Bool) (n limit : ℕ)
+    → ((d : ℕ) → d ≤ suc limit → ((k : ℕ) → n ≤ k → k < n + d → hit k ≡ false) → d ≤ limit)
+    → Within (λ k. hit k ≡ true) n limit
+respond hit n limit bound = search-window hit n limit (λ miss.
+  let bad = bound (suc limit) (omega) (λ k l u. miss k l (omega)) in grind only (bad))

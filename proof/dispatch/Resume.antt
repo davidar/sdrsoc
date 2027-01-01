@@ -1,0 +1,58 @@
+-- SPDX-License-Identifier: MIT
+-- The queue contract starts at the *actual* call with the specified arguments.
+from Prim.Native.Nat use ℕ, ◌+◌, ◌*◌, ◌≤◌, ◌%◌
+from native.Bool use eqb
+from std.Bool use false
+from std.Path use ◌≡◌
+from core.Window use Window
+from core.Rv32 use Cpu
+from core.Batch use ticks
+from core.Queue use Ordered
+from core.Schedule use Entry, Served, scheduled
+use core.Pick
+use core.Requeue
+use core.Notify
+use core.Sites
+
+pub record Turns (ahead span gap : ℕ) : Type 0 where
+  pub slot : ℕ → ℕ → ℕ
+  pub s : ℕ → ℕ → Cpu
+  pub ld : ℕ → ℕ → ℕ
+  pub t : ℕ → ℕ → ℕ
+  pub order : Ordered slot (λ i. t i 0) Pick.event span
+  pub entry : (i : ℕ) → slot i 0 ≡ Pick.event → Entry (s i) (ld i) (t i) gap
+
+abbrev pub Handoff : (ahead span gap : ℕ) → Turns ahead span gap → Cpu → ℕ → ℕ → Type 0
+Handoff ahead span gap d cpu at delay =
+  cpu.pc ≡ Sites.put → cpu.x 10 ≡ Sites.queue → cpu.x 11 ≡ Pick.event
+  → (d.slot 0 ahead ≡ Pick.event) × (at ≤ d.t 0 0) × (d.t 0 0 ≤ at + delay)
+
+follow : (ahead span gap : ℕ) (d : Turns ahead span gap) (at delay bound : ℕ) (cpu : Cpu)
+    → Handoff ahead span gap d cpu at delay
+    → cpu.pc ≡ Sites.put → cpu.x 10 ≡ Sites.queue → cpu.x 11 ≡ Pick.event → at ≤ bound
+    → Served d.slot d.s d.t ahead (bound + delay + ticks ahead span + 26 * gap)
+follow ahead span gap d at delay bound cpu hand pc q ev when =
+  let a = hand pc q ev in
+  let b = scheduled d.slot d.s d.ld d.t ahead span gap a.0 d.order d.entry in
+  record { index = b.index; turns = b.turns; event = b.event
+         ; result = record { callback = b.result.callback; read = b.result.read
+             ; by = grind only (b.result.by, a.2, when) } }
+
+pub afterParser : (ahead span gap delay : ℕ) (d : Turns ahead span gap)
+    (s : ℕ → Cpu) (ld t : ℕ → ℕ) → Window Requeue.code s ld t 8 gap
+    → (s 0).pc ≡ Sites.parserReturn → (s 0).x 0 ≡ 0
+    → Handoff ahead span gap d (s 8) (t 8) delay
+    → Served d.slot d.s d.t ahead (t 0 + 8 * gap + delay + ticks ahead span + 26 * gap)
+afterParser ahead span gap delay d s ld t f pc x hand =
+  let r = Requeue.again s ld t gap f pc x in
+  follow ahead span gap d (t 8) delay (t 0 + 8 * gap) (s 8) hand r.pc r.queue r.event r.by
+
+pub afterRadio : (ahead span gap delay : ℕ) (d : Turns ahead span gap)
+    (s : ℕ → Cpu) (ld t : ℕ → ℕ) → Window Notify.code s ld t 19 gap
+    → (s 0).pc ≡ Sites.radioReturn → (s 0).x 0 ≡ 0 → (s 0).x 2 % 4 ≡ 0
+    → eqb (Notify.mask s) 0 ≡ false
+    → Handoff ahead span gap d (s 19) (t 19) delay
+    → Served d.slot d.s d.t ahead (t 0 + 19 * gap + delay + ticks ahead span + 26 * gap)
+afterRadio ahead span gap delay d s ld t f pc x aligned work hand =
+  let r = Notify.notify s ld t gap f pc x aligned work in
+  follow ahead span gap d (t 19) delay (t 0 + 19 * gap) (s 19) hand r.pc r.queue r.event r.by

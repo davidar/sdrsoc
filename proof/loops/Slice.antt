@@ -1,0 +1,20 @@
+-- SPDX-License-Identifier: MIT
+from Prim.Native.Nat use ℕ, zero, suc, ◌+◌, ◌≤◌, ◌<◌
+from std.Path use ◌≡◌
+from std.Bool use Bool, true, ◌&&◌
+from native.Bool use ltb, leb
+from core.Rv32 use Cpu, step, defined, Act, act, fetch
+
+abbrev pub access : (ℕ → ℕ) → Cpu → Act
+access code c = act c (fetch code c.pc).0
+
+-- Stop imposing constraints at the first instruction outside [a,b).
+unfoldable pub active : (ℕ → Cpu) → ℕ → ℕ → ℕ → Bool
+active s a b zero = true
+active s a b (suc j) = active s a b j && leb a (s j).pc && ltb (s j).pc b
+
+pub record Flow (code : ℕ → ℕ) (s : ℕ → Cpu) (ld t : ℕ → ℕ) (a b gap : ℕ) : Type 0 where
+  pub advance : (j : ℕ) → active s a b (suc j) ≡ true → defined code (s j) ≡ true
+      → s (suc j) ≡ step code (s j) (ld j)
+  pub pace : (j : ℕ) → active s a b (suc j) ≡ true → defined code (s j) ≡ true
+      → (t j < t (suc j)) × (t (suc j) ≤ t j + gap)

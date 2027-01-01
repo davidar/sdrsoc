@@ -1,0 +1,60 @@
+-- SPDX-License-Identifier: MIT
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌*◌, ◌≤◌
+from std.Path use ◌≡◌
+from core.Slice use Flow, access
+from core.Rv32 use Cpu, load
+from core.Queue use Ordered, select
+from core.Batch use ticks
+use core.Pick
+use core.Invoke
+use core.Callback
+use core.Driver
+use core.Receive
+use core.Dispatch
+
+-- Entry is the return from the blocking eventq_get. RAM holds the callback
+-- pointer installed by initialization. The PC after the indirect jump is derived.
+pub record Entry (s : ℕ → Cpu) (ld t : ℕ → ℕ) (gap : ℕ) : Type 0 where
+  pub pc : (s 0).pc ≡ Pick.lo
+  pub x : (s 0).x 0 ≡ 0
+  pub aligned : (s 0).x 2 % 4 ≡ 0
+  pub arg : (s 0).x 10 ≡ Pick.event
+  pub fn : ld 2 ≡ Callback.lo
+  pub pick : Flow Pick.code s ld t Pick.lo Pick.hi gap
+  pub invoke : Flow Invoke.code (λ j. s (2 + j)) (λ j. ld (2 + j)) (λ j. t (2 + j)) Invoke.lo Invoke.hi gap
+  pub event : Flow Callback.code (λ j. s (4 + j)) (λ j. ld (4 + j)) (λ j. t (4 + j)) Callback.lo Callback.hi gap
+  pub drivers : Flow Driver.code (λ j. s (4 + (9 + j))) (λ j. ld (4 + (9 + j))) (λ j. t (4 + (9 + j))) Driver.lo Driver.hi gap
+  pub receive : Flow Receive.code (λ j. s (4 + (15 + j))) (λ j. ld (4 + (15 + j))) (λ j. t (4 + (15 + j))) Receive.lo Receive.hi gap
+
+pub record Poll (s : ℕ → Cpu) (t : ℕ → ℕ) (bound : ℕ) : Type 0 where
+  pub callback : access Invoke.code (s 2) ≡ load (Pick.event + 4) 4
+  pub read : access Receive.code (s 26) ≡ load 2147521024 4
+  pub by : t 26 ≤ bound
+
+pub poll : (s : ℕ → Cpu) (ld t : ℕ → ℕ) (gap : ℕ)
+    → Entry s ld t gap → Poll s t (t 0 + 26 * gap)
+poll s ld t gap e =
+  let a = Pick.advance s ld t gap e.pick e.pc e.x e.aligned e.arg in
+  let b = Invoke.advance (λ j. s (2 + j)) (λ j. ld (2 + j)) (λ j. t (2 + j)) gap
+        e.invoke a.0 a.1.0 a.1.1.0 a.1.1.1.1 e.fn in
+  let c = Dispatch.first (λ j. s (4 + j)) (λ j. ld (4 + j)) (λ j. t (4 + j)) gap
+        e.event e.drivers e.receive b.0 b.1.0 b.1.1.0 in
+  record { callback = b.1.1.1.1; read = c.0; by = grind only (c.1, a.1.1.1.0, b.1.1.1.0) }
+
+pub record Served (slot : ℕ → ℕ → ℕ) (s : ℕ → ℕ → Cpu) (t : ℕ → ℕ → ℕ) (ahead bound : ℕ) : Type 0 where
+  pub index : ℕ
+  pub turns : index ≤ ahead
+  pub event : slot index 0 ≡ Pick.event
+  pub result : Poll (s index) (t index) bound
+
+pub scheduled : (slot : ℕ → ℕ → ℕ) (s : ℕ → ℕ → Cpu) (ld t : ℕ → ℕ → ℕ)
+    (ahead span gap : ℕ)
+    → slot 0 ahead ≡ Pick.event
+    → Ordered slot (λ i. t i 0) Pick.event span
+    → ((i : ℕ) → slot i 0 ≡ Pick.event → Entry (s i) (ld i) (t i) gap)
+    → Served slot s t ahead (t 0 0 + ticks ahead span + 26 * gap)
+scheduled slot s ld t ahead span gap queued ordered entry =
+  let a = select slot (λ i. t i 0) Pick.event span ordered ahead 0 ahead (omega) queued in
+  let b = poll (s a.index) (ld a.index) (t a.index) gap (entry a.index a.event) in
+  record { index = a.index; turns = grind only (a.turns); event = a.event
+         ; result = record { callback = b.callback; read = b.read; by = grind only (a.by, b.by) } }

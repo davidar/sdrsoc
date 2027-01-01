@@ -1,0 +1,160 @@
+-- SPDX-License-Identifier: MIT
+-- A single request held through back-pressure. Offer includes address, data,
+-- write and bus strobes. A is the clock of the first non-ACK beat.
+from Prim.Native.Nat use ℕ, zero, suc, ◌+◌, ◌≤◌, ◌<◌
+from std.Bool use Bool, true, false
+from std.Path use refl, ◌≡◌
+from native.Bool use ltb
+from core.Cond use absurd
+from core.Drain use Quiet, Take, Inputs, hw-wait-bound, Position, word-service
+from core.Refine use ResetThenRun
+
+pub record Port : Type 1 where
+  pub offer : ℕ → ℕ → Type 0
+  pub ready : ℕ → Bool
+  pub put : ℕ → Bool
+  pub value : ℕ → ℕ
+  pub ack : ℕ → Bool
+  pub take : ℕ → Bool
+
+pub record Rules (p : Port) (a b w : ℕ) : Type 0 where
+  pub hold : (k : ℕ) → a ≤ k → k < b → p.offer k w → p.ack k ≡ false
+      → p.ack (suc k) ≡ false → p.offer (suc k) w
+  pub issue : (k : ℕ) → a ≤ k → k ≤ b → p.offer k w → p.ack k ≡ false
+      → (p.put k ≡ p.ready k) × (p.ack (suc k) ≡ p.ready k)
+  pub payload : (k : ℕ) → a ≤ k → k ≤ b → p.offer k w → p.put k ≡ true → p.value k ≡ w
+  pub open-slot : (k : ℕ) → a ≤ k → k < b → p.put k ≡ false → p.take k ≡ true → p.ready (suc k) ≡ true
+  pub no-repeat : (k : ℕ) → a ≤ k → k ≤ b → p.ack (suc k) ≡ true → p.put (suc k) ≡ false
+
+pub record Receipt (p : Port) (a b w : ℕ) : Type 0 where
+  pub k : ℕ
+  pub after : a ≤ k
+  pub by : k ≤ b
+  pub first : (i : ℕ) → a ≤ i → i < k → (p.put i ≡ false) × (p.ack i ≡ false)
+  pub accepted : p.put k ≡ true
+  pub word : p.value k ≡ w
+  pub answered : p.ack (suc k) ≡ true
+  pub once : p.put (suc k) ≡ false
+
+-- Service is required only if the port stays blocked for the whole window.
+abbrev pub Service : Port → ℕ → ℕ → Type 0
+Service p a b = ((i : ℕ) → a ≤ i → i ≤ b → p.ready i ≡ false)
+   → ((i : ℕ) → a ≤ i → i < b → p.take i ≡ false) → false ≡ true
+
+abbrev Past : Port → ℕ → ℕ → Type 0
+Past p a k = (i : ℕ) → a ≤ i → i < k →
+    (p.ready i ≡ false) × ((p.put i ≡ false) × (p.ack i ≡ false))
+
+extend : (p : Port) (a k : ℕ) → Past p a k → p.ack k ≡ false → p.put k ≡ false
+    → p.ready k ≡ false → Past p a (suc k)
+extend p a k prev low miss z i l u = by (ltb i k) refl
+  where
+    by : (v : Bool) → ltb i k ≡ v →
+        (p.ready i ≡ false) × ((p.put i ≡ false) × (p.ack i ≡ false))
+    by true e = prev i l (grind)
+    by false e = (grind, (grind, grind))
+
+done : (p : Port) (a b w : ℕ) → Rules p a b w → (k : ℕ) → a ≤ k → k ≤ b
+    → p.offer k w → p.ack k ≡ false → Past p a k → p.ready k ≡ true → Receipt p a b w
+done p a b w r k l u offer low prev z =
+  let issue = r.issue k l u offer low in
+  let put : p.put k ≡ true = grind only (issue.0, z) in
+  let ack : p.ack (suc k) ≡ true = grind only (issue.1, z) in
+  record { k = k; after = l; by = u; first = λ i lo hi. (prev i lo hi).1; accepted = put
+         ; word = r.payload k l u offer put; answered = ack; once = r.no-repeat k l u ack }
+
+walk : (p : Port) (a b w : ℕ) → Rules p a b w → Service p a b
+    → (fuel k : ℕ) → a ≤ k → k + fuel ≡ b → p.offer k w → p.ack k ≡ false
+    → Past p a k → Receipt p a b w
+walk p a b w r service zero k l end offer low prev = choose (p.ready k) refl
+  where
+    silent : Past p a (suc k) → (i : ℕ) → a ≤ i → i < b → p.take i ≡ false
+    silent h i lo hi = by (p.take i) refl
+      where
+        by : (v : Bool) → p.take i ≡ v → p.take i ≡ false
+        by false e = e
+        by true e =
+          let y = r.open-slot i lo hi (h i lo (omega)).1.0 e in
+          grind only (y, (h (suc i) (omega) (omega)).0)
+    choose : (v : Bool) → p.ready k ≡ v → Receipt p a b w
+    choose false z =
+      let miss = (r.issue k l (omega) offer low).0 in
+      let h = extend p a k prev low (grind only (miss, z)) z in
+      absurd (service (λ i lo hi. (h i lo (omega)).0) (silent h))
+    choose true z = done p a b w r k l (omega) offer low prev z
+walk p a b w r service (suc fuel) k l end offer low prev =
+  choose (walk p a b w r service fuel (suc k) (omega) (omega)) (p.ready k) refl
+  where
+    choose : (p.offer (suc k) w → p.ack (suc k) ≡ false → Past p a (suc k) → Receipt p a b w)
+        → (v : Bool) → p.ready k ≡ v → Receipt p a b w
+    choose more true z = done p a b w r k l (omega) offer low prev z
+    choose more false z =
+      let issue = r.issue k l (omega) offer low in
+      let miss : p.ack (suc k) ≡ false = grind only (issue.1, z) in
+      more (r.hold k l (omega) offer low miss) miss (extend p a k prev low (grind only (issue.0, z)) z)
+
+pub write : (p : Port) (a limit w : ℕ) → Rules p a (a + limit) w → Service p a (a + limit)
+    → p.offer a w → p.ack a ≡ false → Receipt p a (a + limit) w
+write p a limit w r service offer low =
+  walk p a (a + limit) w r service limit a (omega) refl offer low (λ i l u. (grind, (grind, grind)))
+
+pub command : (σ : ℕ → ℕ) (xs : ℕ → ℕ → ℕ) → ResetThenRun σ xs → (p : Port) (a w : ℕ)
+    → Rules p a (a + 68) w → Quiet σ xs a
+    → ((k : ℕ) → a ≤ k → k < a + 68 → p.ready k ≡ false → (Inputs σ xs k).cpu-rdy ≡ true)
+    → ((k : ℕ) → a ≤ k → k < a + 68 → p.take k ≡ Take σ xs k)
+    → p.offer a w → p.ack a ≡ false → Receipt p a (a + 68) w
+command σ xs rr p a w r quiet full wire = write p a 68 w r (λ blocked silent.
+  let bad = hw-wait-bound σ xs rr a 68 (λ k l u.
+      (quiet k l u, (full k l u (blocked k l (omega)), grind only (wire k l u, silent k l u)))) in
+  grind only (bad))
+
+-- One-based distance of the entry accepted at k, with zero after retirement.
+-- A later write to that physical slot must not re-activate this identity.
+pub record Tracked (σ : ℕ → ℕ) (xs : ℕ → ℕ → ℕ) (k w : ℕ) : Type 0 where
+  pub pos : ℕ → ℕ
+  pub live : 0 < pos (suc k)
+  pub depth : pos (suc k) ≤ 64
+  pub movement : Position σ xs pos (suc k) (suc k + 4352)
+  pub front : (i : ℕ) → suc k ≤ i → i < suc k + 4352 → pos i ≡ 1 → (Inputs σ xs i).cpu-cmd ≡ w
+
+pub record Delivery (σ : ℕ → ℕ) (xs : ℕ → ℕ → ℕ) (p : Port) (a w : ℕ) : Type 0 where
+  pub receipt : Receipt p a (a + 68) w
+  pub tracked : Tracked σ xs receipt.k w
+  pub clock : ℕ
+  pub after : receipt.k < clock
+  pub by : clock ≤ a + 4420
+  pub at-head : tracked.pos clock ≡ 1
+  pub taken : Take σ xs clock ≡ true
+  pub same : (Inputs σ xs clock).cpu-cmd ≡ w
+
+pub dispatch : (σ : ℕ → ℕ) (xs : ℕ → ℕ → ℕ) → ResetThenRun σ xs → (p : Port) (a w : ℕ)
+    → Rules p a (a + 68) w
+    → ((k : ℕ) → a ≤ k → k ≤ a + 4420 → (Inputs σ xs k).host-stb ≡ false)
+    → ((k : ℕ) → a ≤ k → k < a + 68 → p.ready k ≡ false → (Inputs σ xs k).cpu-rdy ≡ true)
+    → ((k : ℕ) → a ≤ k → k < a + 68 → p.take k ≡ Take σ xs k)
+    → ((k : ℕ) → a ≤ k → k ≤ a + 68 → p.put k ≡ true → p.value k ≡ w → Tracked σ xs k w)
+    → p.offer a w → p.ack a ≡ false → Delivery σ xs p a w
+dispatch σ xs rr p a w r quiet full wire track offer low =
+  let req = command σ xs rr p a w r (λ k l u. quiet k l (omega)) full wire offer low in
+  let f = track req.k req.after req.by req.accepted req.word in
+  let hit = word-service σ xs rr f.pos (suc req.k) 4351 f.live (grind only (f.depth))
+        f.movement (λ k l u. quiet k (grind only (req.after, l)) (grind only (req.by, u))) in
+  let head : f.pos hit.clock ≡ 1 = grind only (hit.observed) in
+  record { receipt = req; tracked = f; clock = hit.clock
+         ; after = grind only (hit.after); by = grind only (hit.by, req.by)
+         ; at-head = head; taken = grind only (hit.observed)
+         ; same = f.front hit.clock hit.after (grind only (hit.by)) head }
+
+-- Conditions at the first bus beat. No guarantee of a reply is a premise.
+pub record Presented (σ : ℕ → ℕ) (xs : ℕ → ℕ → ℕ) (p : Port) (a w : ℕ) : Type 0 where
+  pub offer : p.offer a w
+  pub low : p.ack a ≡ false
+  pub rules : Rules p a (a + 68) w
+  pub quiet : (k : ℕ) → a ≤ k → k ≤ a + 4420 → (Inputs σ xs k).host-stb ≡ false
+  pub full : (k : ℕ) → a ≤ k → k < a + 68 → p.ready k ≡ false → (Inputs σ xs k).cpu-rdy ≡ true
+  pub wire : (k : ℕ) → a ≤ k → k < a + 68 → p.take k ≡ Take σ xs k
+  pub track : (k : ℕ) → a ≤ k → k ≤ a + 68 → p.put k ≡ true → p.value k ≡ w → Tracked σ xs k w
+
+pub deliver : (σ : ℕ → ℕ) (xs : ℕ → ℕ → ℕ) → ResetThenRun σ xs → (p : Port) (a w : ℕ)
+    → Presented σ xs p a w → Delivery σ xs p a w
+deliver σ xs rr p a w h = dispatch σ xs rr p a w h.rules h.quiet h.full h.wire h.track h.offer h.low

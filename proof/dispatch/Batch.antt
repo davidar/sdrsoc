@@ -1,0 +1,44 @@
+-- SPDX-License-Identifier: MIT
+-- Each visit either stops or consumes one unit of a finite budget.
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌, ◌≤◌
+from std.Bool use Bool, false, true
+from std.Path use refl, ◌≡◌
+
+pub record Round (I E : ℕ → Type 0) (rank : ℕ → ℕ) (t : ℕ → ℕ) (span j : ℕ) : Type 0 where
+  pub next : ℕ
+  pub more : Bool
+  pub later : more ≡ true → rank j < rank next
+  pub by : t next ≤ t j + span
+  pub again : more ≡ true → I next
+  pub done : more ≡ false → E next
+
+pub record Result (E : ℕ → Type 0) (t : ℕ → ℕ) (bound : ℕ) : Type 0 where
+  pub index : ℕ
+  pub reached : E index
+  pub by : t index ≤ bound
+
+unfoldable pub ticks : ℕ → ℕ → ℕ
+ticks zero span = 0
+ticks (suc n) span = span + ticks n span
+
+pub run : (I E : ℕ → Type 0) (rank : ℕ → ℕ) (t : ℕ → ℕ) (span : ℕ)
+    → ((j : ℕ) → I j → Round I E rank t span j)
+    → (fuel j : ℕ) → I j → (limit : ℕ) → ((k : ℕ) → I k → rank k < limit)
+    → limit ≤ rank j + fuel
+    → Result E t (t j + ticks fuel span)
+unfolding ticks
+run I E rank t span visit zero j h limit cap bound =
+  record { index = j; reached = grind only (cap j h, bound); by = grind only (cap j h, bound) }
+run I E rank t span visit (suc n) j h limit cap bound =
+  choose (run I E rank t span visit n v.next) v.more refl
+  where
+    v : Round I E rank t span j
+    v = visit j h
+    choose : (I v.next → (l : ℕ) → ((k : ℕ) → I k → rank k < l) → l ≤ rank v.next + n
+          → Result E t (t v.next + ticks n span))
+        → (b : Bool) → v.more ≡ b → Result E t (t j + ticks (suc n) span)
+    choose recurse true e =
+      let r = recurse (v.again e) limit cap (grind only (bound, v.later e)) in
+      record { index = r.index; reached = r.reached; by = grind only (r.by, v.by) }
+    choose recurse false e =
+      record { index = v.next; reached = v.done e; by = grind only (v.by) }

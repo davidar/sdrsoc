@@ -1,0 +1,5 @@
+{
+  "cmd": {"minimum": 2, "tail": ["lui", "sw", "jr"], "store": "0x80003000", "address": "0x80003004", "ready": "nonzero", "provider": "room"},
+  "hw_wait": {"tail": ["jr"], "address": "0x80007024", "ready": "set", "mask": 2},
+  "soc_ccm_pdu": {"address": "0x80007054", "ready": "clear", "mask": 1}
+}

@@ -1,0 +1,35 @@
+-- SPDX-License-Identifier: MIT
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌*◌, ◌≤◌
+from std.Path use ◌≡◌
+from core.Slice use Flow, access
+from core.Batch use Result
+from core.Rv32 use Cpu, load
+use core.Callback
+use core.Driver
+use core.Receive
+
+-- All three windows refer to one trace, including the boundary states.
+pub service : (s : ℕ → Cpu) (ld t : ℕ → ℕ) (gap : ℕ)
+    → Flow Callback.code s ld t Callback.lo Callback.hi gap
+    → Flow Driver.code (λ j. s (9 + j)) (λ j. ld (9 + j)) (λ j. t (9 + j)) Driver.lo Driver.hi gap
+    → Flow Receive.code (λ j. s (15 + j)) (λ j. ld (15 + j)) (λ j. t (15 + j)) Receive.lo Receive.hi gap
+    → (s 0).pc ≡ Callback.lo → (s 0).x 0 ≡ 0 → (s 0).x 2 % 4 ≡ 0
+    → Result (Receive.Out (λ j. s (15 + j)) (λ j. ld (15 + j))) (λ j. t (15 + j)) (t 0 + 470 * gap)
+service s ld t gap event drivers receive pc x aligned =
+  let a = Callback.advance s ld t gap event pc x aligned in
+  let b = Driver.advance (λ j. s (9 + j)) (λ j. ld (9 + j)) (λ j. t (9 + j)) gap drivers a.0 a.1.0 a.1.1.0 in
+  let c = Receive.progress (λ j. s (15 + j)) (λ j. ld (15 + j)) (λ j. t (15 + j)) gap receive b.0 b.1.0 b.1.1.0 in
+  record { index = c.index; reached = c.reached; by = grind only (a.1.1.1, b.1.1.1, c.by) }
+
+pub first : (s : ℕ → Cpu) (ld t : ℕ → ℕ) (gap : ℕ)
+    → Flow Callback.code s ld t Callback.lo Callback.hi gap
+    → Flow Driver.code (λ j. s (9 + j)) (λ j. ld (9 + j)) (λ j. t (9 + j)) Driver.lo Driver.hi gap
+    → Flow Receive.code (λ j. s (15 + j)) (λ j. ld (15 + j)) (λ j. t (15 + j)) Receive.lo Receive.hi gap
+    → (s 0).pc ≡ Callback.lo → (s 0).x 0 ≡ 0 → (s 0).x 2 % 4 ≡ 0
+    → (access Receive.code (s 22) ≡ load 2147521024 4) × (t 22 ≤ t 0 + 22 * gap)
+first s ld t gap event drivers receive pc x aligned =
+  let a = Callback.advance s ld t gap event pc x aligned in
+  let b = Driver.advance (λ j. s (9 + j)) (λ j. ld (9 + j)) (λ j. t (9 + j)) gap drivers a.0 a.1.0 a.1.1.0 in
+  let c = Receive.enter (λ j. s (15 + j)) (λ j. ld (15 + j)) (λ j. t (15 + j)) gap receive b.0 b.1.0 b.1.1.0 in
+  (Receive.read (λ j. s (15 + j)) (λ j. ld (15 + j)) 7 c.0,
+   grind only (a.1.1.1, b.1.1.1, c.1.1))

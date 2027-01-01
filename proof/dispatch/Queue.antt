@@ -1,0 +1,50 @@
+-- SPDX-License-Identifier: MIT
+-- Index dispatches by i. Slot zero is the event handed to the dispatcher.
+-- An event behind the head can move further forward if others are cancelled.
+from Prim.Native.Nat use ℕ, suc, zero, ◌+◌, ◌<◌, ◌≤◌
+from std.Path use ◌≡◌, refl
+from std.Bool use Bool, true, false
+from native.Bool use eqb
+from core.Batch use ticks
+
+pub record Advance (slot : ℕ → ℕ → ℕ) (time : ℕ → ℕ) (target span i k : ℕ) : Type 0 where
+  pub next : ℕ
+  pub forward : next ≤ k
+  pub kept : slot (suc i) next ≡ target
+  pub later : time i < time (suc i)
+  pub by : time (suc i) ≤ time i + span
+
+abbrev pub Ordered : (ℕ → ℕ → ℕ) → (ℕ → ℕ) → ℕ → ℕ → Type 0
+Ordered slot time target span = (i k : ℕ) → slot i (suc k) ≡ target
+    → eqb (slot i 0) target ≡ false → Advance slot time target span i k
+
+pub record Selected (slot : ℕ → ℕ → ℕ) (time : ℕ → ℕ) (target i fuel span : ℕ) : Type 0 where
+  pub index : ℕ
+  pub start : i ≤ index
+  pub turns : index ≤ i + fuel
+  pub event : slot index 0 ≡ target
+  pub after : time i ≤ time index
+  pub by : time index ≤ time i + ticks fuel span
+
+pub select : (slot : ℕ → ℕ → ℕ) (time : ℕ → ℕ) (target span : ℕ)
+    → Ordered slot time target span → (fuel i k : ℕ) → k ≤ fuel → slot i k ≡ target
+    → Selected slot time target i fuel span
+unfolding ticks
+select slot time target span order zero i k cap at =
+  record { index = i; start = omega; turns = omega; event = grind only (cap, at)
+         ; after = omega; by = omega }
+select slot time target span order (suc n) i zero cap at =
+  record { index = i; start = omega; turns = omega; event = at; after = omega; by = omega }
+select slot time target span order (suc n) i (suc k) cap at =
+  choose (select slot time target span order n (suc i)) (eqb (slot i 0) target) refl
+  where
+    choose : ((j : ℕ) → j ≤ n → slot (suc i) j ≡ target → Selected slot time target (suc i) n span)
+        → (b : Bool) → eqb (slot i 0) target ≡ b → Selected slot time target i (suc n) span
+    choose more true same =
+      record { index = i; start = omega; turns = omega; event = grind only (same)
+             ; after = omega; by = omega }
+    choose more false other =
+      let a = order i k at other in
+      let r = more a.next (grind only (cap, a.forward)) a.kept in
+      record { index = r.index; start = grind only (r.start); turns = grind only (r.turns)
+             ; event = r.event; after = grind only (a.later, r.after); by = grind only (a.by, r.by) }

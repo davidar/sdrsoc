@@ -1,0 +1,12 @@
+-- SPDX-License-Identifier: MIT
+-- For finite routes that cross disjoint linked functions. No PC assumptions.
+from Prim.Native.Nat use ℕ, suc, ◌+◌, ◌<◌, ◌≤◌
+from std.Path use ◌≡◌
+from std.Bool use true
+from core.Rv32 use Cpu, step, defined
+
+pub record Window (code : ℕ → ℕ) (s : ℕ → Cpu) (ld t : ℕ → ℕ) (size gap : ℕ) : Type 0 where
+  pub advance : (j : ℕ) → j < size → defined code (s j) ≡ true
+      → s (suc j) ≡ step code (s j) (ld j)
+  pub pace : (j : ℕ) → j < size → defined code (s j) ≡ true
+      → (t j < t (suc j)) × (t (suc j) ≤ t j + gap)
